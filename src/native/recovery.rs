@@ -1,4 +1,4 @@
-//! Recover one failed isochronous stream without throwing away the camera
+//! Recover failed isochronous transfers without throwing away the camera
 //! handle or the accumulated room. The outer watchdog owns whole-device loss.
 use super::{
     control::Control,
@@ -27,7 +27,11 @@ impl Recovery {
             return Ok(None);
         };
         if let Some((endpoint, start)) = self.pending {
-            let last = if endpoint == DEPTH_ENDPOINT { d } else { c };
+            let last = if endpoint == DEPTH_ENDPOINT {
+                d.min(c)
+            } else {
+                c
+            };
             if last > start {
                 self.pending = None;
             } else if now.duration_since(start) > ATTEMPT {
@@ -38,7 +42,7 @@ impl Recovery {
                 return Ok(None);
             }
         }
-        let stale = if now.duration_since(d) >= STALE && now.duration_since(c) < ACTIVE {
+        let stale = if now.duration_since(d) >= STALE {
             DEPTH_ENDPOINT
         } else if now.duration_since(c) >= STALE && now.duration_since(d) < ACTIVE {
             VIDEO_ENDPOINT
@@ -66,9 +70,9 @@ impl Recovery {
             return Ok(false);
         };
         let affected = if endpoint == DEPTH_ENDPOINT {
-            depth
+            &*depth
         } else {
-            color
+            &*color
         };
         if std::env::var_os("KINECTIC_USB_STATS").is_some() {
             eprintln!(
@@ -81,9 +85,11 @@ impl Recovery {
         control.set_stream(camera, VIDEO_ENDPOINT, false)?;
         if endpoint == DEPTH_ENDPOINT {
             control.set_stream(camera, DEPTH_ENDPOINT, false)?;
+            camera.restart_endpoint(DEPTH_ENDPOINT)?;
+            depth.discard();
         }
-        camera.restart_endpoint(endpoint)?;
-        affected.discard();
+        camera.restart_endpoint(VIDEO_ENDPOINT)?;
+        color.discard();
         if endpoint == DEPTH_ENDPOINT {
             control.set_stream(camera, DEPTH_ENDPOINT, true)?;
         }
@@ -99,12 +105,15 @@ impl Recovery {
 mod tests {
     use super::*;
     #[test]
-    fn single_stream_rearm_is_bounded_and_ignores_startup_or_both_stalled() {
+    fn restart_is_bounded_and_covers_both_stalled_streams_after_startup() {
         let old = Instant::now();
         let now = old + STALE;
         let mut r = Recovery::default();
         assert_eq!(r.action(now, None, Some(old)).unwrap(), None);
-        assert_eq!(r.action(now, Some(old), Some(old)).unwrap(), None);
+        assert_eq!(
+            r.action(now, Some(old), Some(old)).unwrap(),
+            Some(DEPTH_ENDPOINT)
+        );
         assert_eq!(
             r.action(now, Some(old), Some(now)).unwrap(),
             Some(DEPTH_ENDPOINT)
@@ -152,6 +161,7 @@ mod tests {
                 (VIDEO_ENDPOINT, false),
                 (DEPTH_ENDPOINT, false),
                 (VIDEO_ENDPOINT, true),
+                (DEPTH_ENDPOINT, true),
                 (VIDEO_ENDPOINT, false),
             ] {
                 let start = Instant::now();
@@ -162,8 +172,8 @@ mod tests {
                         if partial
                             && pause.is_some()
                             && !restarted
-                            && ep == endpoint
-                            && p.get(5).is_some_and(|&n| n == 42)
+                            && (ep == endpoint || endpoint == DEPTH_ENDPOINT)
+                            && p.get(5).is_some_and(|&n| n % 64 == 42)
                         {
                             return;
                         }
