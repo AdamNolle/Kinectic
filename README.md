@@ -34,6 +34,8 @@ Building from source? Windows needs Visual Studio 2022 C++ Build Tools, CMake, G
 
 **Tilt has a separate setup.** The Windows camera helper binds WinUSB to the camera only. Model 1473 may need Microsoft Kinect SDK v1.8 audio firmware again after power loss. See [motor requirements](docs/motor.md).
 
+**Keeping a Kinect working offline?** The [preservation guide](docs/preservation.md) shows how to archive a runnable Windows build, the native USB sources and all locked Rust dependencies. It also identifies what the operating system and the tilt controller still need.
+
 ## Make your first scan
 
 | Subject | Start here | Watch for |

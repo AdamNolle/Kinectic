@@ -80,6 +80,10 @@ impl Support {
             return;
         }
         let up = right.cross(forward);
+        if self.last_frame.is_none() {
+            self.cells.reserve(CELL_LIMIT);
+            self.insertion_order.reserve(CELL_LIMIT);
+        }
         self.last_frame = Some(photo.frame);
         self.view = View::default();
         let x_step = frame.width.div_ceil(32);
