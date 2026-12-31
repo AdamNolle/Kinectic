@@ -212,10 +212,16 @@ impl App {
         let Some(photos) = self.photos.photos.clone() else {
             return;
         };
+        let root = scan_dir();
+        let stem = if self.settings.body {
+            "HD body"
+        } else {
+            "HD scan"
+        };
         let Some(path) = rfd::FileDialog::new()
-            .set_directory(scan_dir())
+            .set_directory(&root)
             .set_title("Save a new PLY and a private photo folder")
-            .set_file_name("HD scan.ply")
+            .set_file_name(saving::suggested_name(&root, stem, "ply"))
             .add_filter("PLY", &["ply"])
             .save_file()
         else {
@@ -238,8 +244,12 @@ impl App {
                 crate::upright::rotate_photos(&mut photos, r);
                 crate::export::save_new(&path, &crate::upright::oriented(&model, r))
                     .map_err(|e| e.to_string())?;
-                crate::photo_set::save(&folder, &photos)
-                    .map_err(|e| format!("Saved mesh only. {e}"))?;
+                if let Err(e) = crate::photo_set::save(&folder, &photos) {
+                    return Ok(format!(
+                        "Saved {}. HD photos failed to save. {e} Try Export again with a new name.",
+                        path.display()
+                    ));
+                }
                 Ok(format!("Saved {} and its HD photo folder.", path.display()))
             };
             let _ = tx.send(work());

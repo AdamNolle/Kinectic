@@ -143,6 +143,7 @@ pub(super) fn stream(
     extra_depth: bool,
     emit: &mut impl FnMut(Frame, Vec<[u8; 3]>),
     observe: &mut impl FnMut(UsbPhase),
+    report_failure: &mut impl FnMut(&str),
 ) -> Result<(), String> {
     use std::sync::mpsc::{self, TrySendError};
     let mut camera = usb::Camera::open()?;
@@ -232,6 +233,9 @@ pub(super) fn stream(
         }
         Ok(())
     })();
+    if let Err(error) = &result {
+        report_failure(error);
+    }
     drop(submit);
     drop(ready);
     if std::env::var_os("KINECTIC_USB_STATS").is_some() {
@@ -243,7 +247,11 @@ pub(super) fn stream(
             dropped
         );
     }
-    let stopped = protocol.stop(&camera);
+    let stopped = if result.as_ref().is_err_and(|error| super::usb_absent(error)) {
+        Ok(())
+    } else {
+        protocol.stop(&camera)
+    };
     let drained = camera.stop_streams();
     let decoded = decoder
         .join()

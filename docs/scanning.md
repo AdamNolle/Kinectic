@@ -147,6 +147,18 @@ Follow the angle ring. Revisit the sides and underarms from a different height. 
 
 For one timed portrait, choose **Person → Still**, keep the **15-second timer** checked and select **Capture still**. On Windows a tone marks the start and two tones mark the end. Only the visible side can be measured.
 
+**Closer views.** Center the torso and use the vertical span shown beside the preview. At about 1 m the camera sees roughly 0.83 m from top to bottom. To keep the full figure, start farther back and move in gradually with overlapping views. If tracking pauses, return to the last part of the person you scanned. The app checks each new view against earlier body surfaces before adding it to the mesh.
+
+**Saving.** Handheld and Still save a colored PLY in **Kinectic Sessions** when you finish. Open **Library** to find it. Clear **Save body mesh on finish** before scanning to keep the mesh in memory. **Save as…** makes a copy. To save original photos too, choose **Export → Save mesh with HD photos** and keep the private photo folder beside the PLY.
+
+**After a USB interruption.** Leave the Kinect powered. Kinectic retries for up to 90 seconds while holding your scan. If retries stop, choose **Reconnect** to resume in the same mesh or **Finish partial scan** to keep the surface already captured.
+
+**Recover a person from a recording.** In Review, open **Photos**, browse to the handheld recording and choose **Recover person**. Kinectic checks the recorded depth and poses, skips disconnected surfaces and saves a separate PLY in **Kinectic Sessions**. Choose **Compare recovered scans** to inspect it. This requires a recording with tracked views. A PLY alone cannot supply missing depth. The equivalent command accepts a voxel size in millimeters.
+
+```sh
+kinectic --rebuild-body RECORDING body-replay.ply 6
+```
+
 ## Inspect print and surface shading
 
 Use **Sharper color** and approach a book gradually. Keep the cover facing the sensor in diffuse light. Pause briefly when the lettering is centered. A closer, front-facing view can improve the stored mesh color while more distant depth still helps tracking. Close-up works best with a separate object and a visible border. If a flat cover fills the frame and the mask drops it, back away or use Object.

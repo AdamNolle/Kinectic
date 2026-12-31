@@ -25,6 +25,7 @@ type SoloFit = std::thread::JoinHandle<Result<(Vec<PathBuf>, String), String>>;
 mod leveling;
 mod projection;
 mod range;
+mod saving;
 mod slides;
 
 fn capture_actions(profile: usize) -> (CaptureAction, CaptureAction) {
@@ -346,6 +347,7 @@ struct App {
     level: leveling::Level,
     inside: render::room::Interior,
     person_mode: usize,
+    autosave_person: bool,
     solo_clear: bool,
     solo: Option<crate::solo::Task>,
     solo_fit: Option<SoloFit>,
@@ -501,6 +503,7 @@ impl App {
             level: Default::default(),
             inside: Default::default(),
             person_mode: 0,
+            autosave_person: true,
             solo_clear: false,
             solo: None,
             solo_fit: None,
@@ -844,7 +847,10 @@ impl App {
         self.review_page = 0;
         self.inside = Default::default();
         let span = self.bounds[1] - self.bounds[0];
-        if span.x.max(span.z) > 2.0 && render::room::surrounds_sensor(&self.model) {
+        if !self.settings.body
+            && span.x.max(span.z) > 2.0
+            && render::room::surrounds_sensor(&self.model)
+        {
             self.clip_height = render::room::cut_height(self.bounds);
             self.clip = true;
             self.orbit.pitch = 1.;
@@ -855,10 +861,12 @@ impl App {
         self.points.clear();
         self.focus_uv = None;
         self.section = None;
-        self.show_section = self.settings.body;
-        if self.show_section {
-            self.section = self.horizontal_section()
-        }
+        self.show_section = false;
+    }
+    fn camera_waiting(&self) -> bool {
+        self.cam
+            .as_ref()
+            .is_some_and(|c| c.recovering.lock().unwrap().is_some())
     }
     fn poll(&mut self, ctx: &Context) {
         self.poll_photos(ctx);
@@ -866,7 +874,10 @@ impl App {
             self.finish_recording();
         }
         if let Some((end, m)) = self.timer {
-            if Instant::now() >= end {
+            if self.camera_waiting() {
+                self.timer = None;
+                self.notice = "Timer cancelled while the camera reconnects.".into();
+            } else if Instant::now() >= end {
                 if self.settings.body {
                     crate::sweep::cue(false);
                 }
@@ -1097,14 +1108,33 @@ impl App {
                         u.center
                     };
                     self.distance.observe(Instant::now(), reading, u.depth_fx);
+                    self.distance.vertical_span = u.vertical_span;
                 }
                 self.tracking = u.message;
                 if let Some(m) = u.model {
                     if self.mode == Mode::Review {
-                        self.review(m)
+                        self.review(m);
+                        if self.autosave_person
+                            && self.settings.body
+                            && self.path.is_none()
+                            && self.playback.is_none()
+                            && !self.model.indices.is_empty()
+                        {
+                            self.save_person();
+                        }
                     } else {
                         if self.profile == 1 && self.mode == Mode::Live {
                             self.level.observe(&m, false);
+                        }
+                        if self.settings.body
+                            && self.mode == Mode::Live
+                            && self.follow
+                            && !m.indices.is_empty()
+                        {
+                            let first = self.model.indices.is_empty();
+                            self.bounds = render::bounds(&m);
+                            self.orbit
+                                .follow(self.bounds, self.viewport.aspect_ratio(), first);
                         }
                         self.shaded = None;
                         self.model = Arc::new(m);
@@ -1176,11 +1206,15 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(100));
             match rx.try_recv() {
                 Ok(Ok(paths)) => {
-                    self.notice = format!(
-                        "Saved {} meshes in {}.",
-                        paths.len(),
-                        paths[0].parent().unwrap().display()
-                    );
+                    self.notice = if paths.len() == 1 {
+                        format!("Saved {}", paths[0].display())
+                    } else {
+                        format!(
+                            "Saved {} meshes in {}.",
+                            paths.len(),
+                            paths[0].parent().unwrap().display()
+                        )
+                    };
                     self.recovered = paths;
                     self.recovery = None;
                 }
@@ -1214,7 +1248,8 @@ impl App {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.saving_project = None;
-                    self.notice = "Photo export ended unexpectedly. Please retry.".into();
+                    self.notice =
+                        "Save stopped unexpectedly. Keep this scan open and try again.".into();
                     self.writing = None;
                     self.close_after_recording = false;
                 }
@@ -1331,11 +1366,18 @@ impl App {
         }
     }
     fn capture(&mut self, ui: &mut Ui) {
-        if let Some(cam) = &self.cam {
-            if let Some(reason) = cam.recovering.lock().unwrap().as_ref() {
+        if self.error.is_empty() && self.camera_waiting() {
+            if let Some(cam) = &self.cam {
+                let reason = cam.recovering.lock().unwrap().clone().unwrap_or_default();
                 ui.colored_label(LILAC, reason);
                 if self.mode == Mode::Fuse && (self.good > 0 || self.room_index > 0) {
                     note(ui, "Finish scan keeps the geometry already tracked.");
+                }
+                if matches!(self.mode, Mode::Live | Mode::Fuse)
+                    && self.motor.is_none()
+                    && action(ui, "Retry now", false)
+                {
+                    cam.reconnect();
                 }
             }
         }
@@ -1365,10 +1407,14 @@ impl App {
                 0 => "Frame the object from 0.8–1.2 m. Move around it slowly, keeping its edges in view.",
                 1 => "Start at a corner or furniture. Pan slowly and overlap each view.",
 2 if self.person_mode==1=>"Place the Kinect level at waist height on a stable surface. Leave 2.5–3 m to stand and turn.",
-2 if self.person_mode==2=>"One front view. Keep your head and feet visible.",
-                2 => "Start 2.5–3 m away. Ask them to stay still with arms apart. Walk around them with their torso centered.",
+2 if self.person_mode==2=>"For a full figure, check for space above the head and below the feet.",
+2 => "Center the torso. Start 2.5–3 m away for a full figure or closer for upper-body detail.",
                 _ => "Center a matte object at 0.8–1.1 m. Move in a small arc. For print, keep the cover facing the camera."
             });
+            if self.settings.body && self.person_mode != 1 {
+                ui.checkbox(&mut self.autosave_person, "Save body mesh on finish")
+                    .on_hover_text("Saves a colored PLY in Kinectic Sessions, visible in Library. Original camera photos stay separate.");
+            }
         }
         if !self.error.is_empty() {
             ui.colored_label(LILAC, &self.error);
@@ -1386,19 +1432,29 @@ impl App {
                 ui.spinner();
                 return;
             }
-            if self.mode == Mode::Fuse && (self.good > 0 || self.room_index > 0) {
-                note(
-                    ui,
-                    "Finish the partial scan before reconnecting to preserve the mesh.",
-                );
-                return;
-            }
-            if self.hd && action(ui, "Switch to standard color", false) {
+            if self.mode == Mode::Live && self.hd && action(ui, "Switch to standard color", false) {
                 self.hd = false;
                 self.reset();
+                return;
+            }
+            if self.mode == Mode::Burst && action(ui, "Cancel still", false) {
+                self.command(Mode::Live);
+                return;
+            }
+            if self.mode == Mode::Fuse && self.good > 0 {
+                note(
+                    ui,
+                    "Reconnect keeps this mesh. Resume from the last camera angle.",
+                );
             }
             if action(ui, "Reconnect", false) {
-                self.reset()
+                if let Some(c) = self.cam.as_ref().filter(|_| self.playback.is_none()) {
+                    c.reconnect();
+                    self.error.clear();
+                    self.distance = Default::default();
+                } else {
+                    self.reset()
+                }
             }
             return;
         }
@@ -1447,7 +1503,9 @@ impl App {
             let elapsed = self.start_time.map_or(0, |t| t.elapsed().as_secs());
             stat(
                 ui,
-                if self.paused {
+                if self.camera_waiting() {
+                    "Mesh held · Reconnecting"
+                } else if self.paused {
                     "Paused"
                 } else if self.tracking.is_empty() {
                     "Scanning"
@@ -1666,7 +1724,8 @@ impl App {
         }
         rule(ui);
         let room = self.profile == 1;
-        let enabled = self.motor.is_none()
+        let enabled = !self.camera_waiting()
+            && self.motor.is_none()
             && self.writing.is_none()
             && !self.model.indices.is_empty()
             && (!self.settings.detail || self.tracking.is_empty());
@@ -1687,6 +1746,7 @@ impl App {
             if ui
                 .add_enabled_ui(
                     self.solo_clear
+                        && !self.camera_waiting()
                         && self.photo.is_some()
                         && self.motor.is_none()
                         && self.writing.is_none(),
@@ -1738,6 +1798,7 @@ impl App {
                 },
             );
             let solo = self.settings.body
+                && !self.camera_waiting()
                 && self.delay
                 && self.photo.is_some()
                 && self.motor.is_none()
@@ -1761,6 +1822,9 @@ impl App {
             if still_active {
                 let mut still_panel = still_panel;
                 still_panel(ui);
+                if !self.tracking.is_empty() {
+                    ui.colored_label(LILAC, &self.tracking);
+                }
             }
         } else {
             ui.collapsing("Timed still", still_panel);
@@ -2029,33 +2093,7 @@ impl App {
         }
         self.path = Some(path);
     }
-    fn save(&mut self, ext: &str) {
-        let default = scan_dir();
-        let dialog = rfd::FileDialog::new()
-            .set_directory(default)
-            .set_file_name(format!("scan.{ext}"))
-            .add_filter(ext, [ext].as_slice());
-        if let Some(mut path) = dialog.save_file() {
-            if path.extension().is_none() {
-                path.set_extension(ext);
-            }
-            match export::save(
-                &path,
-                &crate::upright::oriented(&self.model, self.display_rotation()),
-            ) {
-                Ok(()) => {
-                    self.notice = format!("Saved {}", path.display());
-                    if path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("ply"))
-                    {
-                        self.saved_ply(path);
-                    }
-                }
-                Err(e) => self.notice = e.to_string(),
-            }
-        }
-    }
+
     fn open_set(&mut self, paths: Vec<PathBuf>, index: usize) {
         let Some(path) = paths.get(index) else { return };
         match export::load(path) {
@@ -2130,26 +2168,52 @@ impl App {
                 if self.recovery.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Recovering room sections…");
+                        ui.label("Rebuilding from recorded views…");
                     });
                 } else if self.recovered.is_empty() {
-                    if ui.button("Recover room sections").on_hover_text("Rebuild separate meshes from recorded color and depth at 10 mm voxel spacing. Each section has its own coordinates.").clicked(){
-                    let input=browser.folder().to_owned();
-                    let (tx,rx)=mpsc::channel();
-                    self.recovery=Some(rx);
-                    std::thread::spawn(move||{
-                        let result=std::fs::create_dir_all(crate::library::sessions()).map_err(|e|e.to_string()).and_then(|_|{
-                            let output=crate::library::sessions().join(format!("Room sections-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
-                            crate::replay::recover(&input,&output,10.)
+                    let room = ui.button("Recover room sections")
+                        .on_hover_text("Rebuild separate sections from recorded color and depth at 10 mm voxel spacing.")
+                        .clicked();
+                    let body = ui.button("Recover person")
+                        .on_hover_text("Recheck recorded handheld views for a centered person. Save a new mesh in Kinectic Sessions.")
+                        .clicked();
+                    if room || body {
+                        let input = browser.folder().to_owned();
+                        let (tx, rx) = mpsc::channel();
+                        self.recovery = Some(rx);
+                        std::thread::spawn(move || {
+                            let root = crate::library::sessions();
+                            let result = std::fs::create_dir_all(&root)
+                                .map_err(|e| e.to_string())
+                                .and_then(|_| {
+                                    let stamp = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_millis();
+                                    if body {
+                                        let output = root.join(format!("Body replay-{stamp}.ply"));
+                                        crate::replay::rebuild_body(
+                                            &input,
+                                            &output,
+                                            crate::preset("body")?.voxel,
+                                        )?;
+                                        Ok(vec![output])
+                                    } else {
+                                        crate::replay::recover(
+                                            &input,
+                                            &root.join(format!("Room sections-{stamp}")),
+                                            10.,
+                                        )
+                                    }
+                                });
+                            let _ = tx.send(result);
                         });
-                        let _=tx.send(result);
-                    });
-                }
+                    }
                 } else {
                     if ui
                         .add_enabled(
-                            self.path.is_some(),
-                            Button::new(format!("Compare {} room sections", self.recovered.len())),
+                            self.path.is_some() && self.writing.is_none(),
+                            Button::new("Compare recovered scans"),
                         )
                         .clicked()
                     {
@@ -2160,15 +2224,9 @@ impl App {
                         self.open_set(files, 0);
                     }
                     if self.path.is_none() {
-                        note(
-                            ui,
-                            "Save your current mesh as PLY before comparing sections.",
-                        );
+                        note(ui, "Save your current mesh as PLY before comparing scans.");
                     } else {
-                        note(
-                        ui,
-                        "Each section has its own origin. Measure within one section at a time.",
-                    );
+                        note(ui, "Measure within one mesh at a time.");
                     }
                 }
             } else if ui.small_button("Browse recording folder…").clicked() {
@@ -2929,7 +2987,9 @@ impl App {
                 painter.text(
                     caption.left_center() + vec2(8., 0.),
                     Align2::LEFT_CENTER,
-                    if self.camera_large {
+                    if self.camera_waiting() || !self.error.is_empty() {
+                        "Last camera frame"
+                    } else if self.camera_large {
                         "Camera    /    Reduce"
                     } else {
                         "Camera    /    Enlarge"
@@ -2964,7 +3024,9 @@ impl App {
                     .cam
                     .as_ref()
                     .is_some_and(|c| c.recovering.lock().unwrap().is_some());
-                let text = if recovering {
+                let text = if !self.error.is_empty() {
+                    "Offline · Mesh held"
+                } else if recovering {
                     "Camera recovering"
                 } else if self.paused {
                     "Paused"
@@ -3069,7 +3131,10 @@ impl App {
         self.clip = false;
         self.inside = Default::default();
         self.follow = true;
-        if self.mode == Mode::Review || (self.mode == Mode::Fuse && self.shown > 0) {
+        if self.mode == Mode::Live && self.settings.body && !self.model.indices.is_empty() {
+            self.orbit
+                .fit(render::bounds(&self.model), self.viewport.aspect_ratio());
+        } else if self.mode == Mode::Review || (self.mode == Mode::Fuse && self.shown > 0) {
             self.orbit
                 .fit_scan(self.bounds, self.viewport.aspect_ratio());
             self.auto_angle = true;
@@ -3259,6 +3324,14 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         if !self.confirm && !self.library.visible && !ctx.wants_keyboard_input() {
+            if self.mode == Mode::Review
+                && self.writing.is_none()
+                && ctx.input_mut(|i| {
+                    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S))
+                })
+            {
+                self.save("ply");
+            }
             if ctx.input(|i| i.key_pressed(Key::F)) {
                 self.fit();
             }
@@ -3271,6 +3344,7 @@ impl eframe::App for App {
                 if self.mode == Mode::Fuse {
                     self.command(Mode::Finish)
                 } else if self.mode == Mode::Live
+                    && !self.camera_waiting()
                     && (!self.settings.body || self.person_mode != 1)
                     && self.error.is_empty()
                     && !self.model.indices.is_empty()
@@ -3340,6 +3414,8 @@ impl eframe::App for App {
                     ui.add_space(5.);
                     let (status, tint) = if !self.error.is_empty() {
                         ("OFFLINE", LILAC)
+                    } else if self.camera_waiting() {
+                        ("RECONNECTING", LILAC)
                     } else {
                         match self.mode {
                             Mode::Live if self.photo.is_none() => ("CONNECTING", MUTED),
@@ -3369,7 +3445,7 @@ impl eframe::App for App {
                         }
                     } else if let Some(p) = &self.path {
                         ui.add_sized(
-                            [(ui.available_width() - 328.).clamp(64., 290.), 26.],
+                            [(ui.available_width() - 424.).clamp(64., 290.), 26.],
                             Label::new(
                                 RichText::new(p.file_name().unwrap().to_string_lossy()).size(15.),
                             )
@@ -3390,15 +3466,36 @@ impl eframe::App for App {
                         {
                             self.library.refresh();
                         }
+                        if review && self.writing.is_some() {
+                            ui.spinner();
+                            ui.label("Saving…");
+                        }
                         if review
                             && self.writing.is_none()
-                            && ui.add(Button::new("+  New scan").fill(ROYAL)).clicked()
+                            && self.recovery.is_none()
+                            && ui.add(Button::new("+ New scan")).clicked()
                         {
                             self.closing = false;
                             if self.path.is_some() {
                                 self.reset()
                             } else {
                                 self.confirm = true;
+                            }
+                        }
+                        if review && self.writing.is_none() {
+                            let name = if self.path.is_some() {
+                                "Save as…"
+                            } else {
+                                "Save scan…"
+                            };
+                            if ui
+                                .add(Button::new(name).fill(ROYAL))
+                                .on_hover_text(
+                                    "Save a colored PLY. To include camera photos, use Export.",
+                                )
+                                .clicked()
+                            {
+                                self.save("ply");
                             }
                         }
                         if ui
@@ -3587,6 +3684,11 @@ impl eframe::App for App {
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
+                    if self.mode == Mode::Review && ui.button("Save PLY…").clicked() {
+                        self.closing = false;
+                        self.confirm = false;
+                        self.save("ply");
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Keep scan").clicked() {
                             self.closing = false;

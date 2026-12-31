@@ -1,5 +1,5 @@
 use crate::{fusion::Model, Frame};
-use glam::{Vec2, Vec3};
+use glam::{Mat3, Vec2, Vec3};
 use std::collections::{HashMap, HashSet};
 
 pub struct Section {
@@ -18,6 +18,7 @@ const NO_HANDHELD_SUBJECT: &str =
 pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
     validate_frame(frame, near, far)?;
     let (width, height) = (frame.width, frame.height);
+    let background = Background::new(frame, near, far);
 
     // When the crosshair falls between a person's arm and torso, the
     // strongest center depth may be the wall. Try nearby chest positions.
@@ -27,7 +28,7 @@ pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
         (width * 5 / 8, height / 3),
         (width * 3 / 8, height / 3),
     ] {
-        if isolate_at(frame, near, far, center).is_ok() {
+        if isolate_at(frame, near, far, center, &background).is_ok() {
             return Ok(());
         }
     }
@@ -54,14 +55,14 @@ fn validate_frame(frame: &Frame, near: u16, far: u16) -> Result<(), String> {
 /// Keep a torso-sized connected foreground without assuming which side faces the camera.
 pub fn isolate_handheld(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
     validate_frame(frame, near, far)?;
+    let background = Background::new(frame, near, far);
     let sampling = frame.width.div_ceil(160);
     let columns = frame.width.div_ceil(sampling);
     let rows = frame.height.div_ceil(sampling);
-    let floor = estimate_floor(frame, near, far, far);
     let usable = |x, y, depth| {
         depth != 0
             && (near..=far).contains(&depth)
-            && floor.is_none_or(|plane| plane.distance(camera_point(frame, x, y, depth)) > 0.022)
+            && background.contains(camera_point(frame, x, y, depth))
     };
     let mut grid = vec![0; columns * rows];
     for (y, row) in grid.chunks_mut(columns).enumerate() {
@@ -78,7 +79,7 @@ pub fn isolate_handheld(frame: &mut Frame, near: u16, far: u16) -> Result<(), St
     let mut winner = Vec::new();
     let mut bounds = [0; 4];
     let mut best_score = f32::NEG_INFINITY;
-    let up = floor.map_or(Vec3::Y, |plane| plane.normal);
+    let up = background.floor.map_or(Vec3::Y, |plane| plane.normal);
     let across = up.cross(Vec3::X.cross(up)).normalize();
     // Scan the middle of the image for seeds. Each component can grow to the
     // edges, which preserves an arm, head or feet near the frame boundary.
@@ -99,6 +100,9 @@ pub fn isolate_handheld(frame: &mut Frame, near: u16, far: u16) -> Result<(), St
                     // Bridge a single missing sample, but never jump across
                     // recorded foreground or background.
                     let next = if grid[adjacent] == 0 {
+                        if frame.depth[ny * sampling * frame.width + nx * sampling] != 0 {
+                            continue;
+                        }
                         let dx = nx as isize - (i % columns) as isize;
                         let dy = ny as isize - (i / columns) as isize;
                         let x = nx.wrapping_add_signed(dx);
@@ -206,6 +210,10 @@ fn handheld_candidate(
     let (mut left, mut right, mut top, mut bottom) = (columns, 0, rows, 0);
     let mut row_width = vec![0.; rows];
     let mut area = 0.;
+    let mut centered = 0;
+    let mut core = 0;
+    let mut torso_candidates = 0;
+    let mut border_rows = 0;
     for &i in component {
         let (x, y) = (i % columns, i / columns);
         left = left.min(x);
@@ -219,6 +227,13 @@ fn handheld_candidate(
         let sample_width = -point.z * sampling as f32 / frame.fx;
         row_width[y] += sample_width;
         area += sample_width * (-point.z * sampling as f32 / frame.fy);
+        if (rows / 4..rows * 3 / 4).contains(&y) {
+            torso_candidates += 1;
+            let offset = ((x * sampling) as f32 - frame.cx).abs() / frame.width as f32;
+            centered += usize::from(offset <= 0.20);
+            core += usize::from(offset <= 0.065);
+        }
+        border_rows += usize::from(x <= 1 || x + 2 >= columns);
     }
     let spans = max - min;
     let middle_depth = -(min.z + max.z) * 0.5;
@@ -230,12 +245,30 @@ fn handheld_candidate(
         * row_height;
     let bounds_area = (bottom - top + 1) * (right - left + 1);
     let fills_rectangle = component.len() * 100 >= bounds_area * 92;
-    if !(0.50..=2.40).contains(&spans.y)
-        || !(0.17..=1.55).contains(&spans.x)
+    if !(0.38..=2.40).contains(&spans.y)
+        || !(0.17..=2.25).contains(&spans.x)
+        || (spans.x > 1.55 && component.len() * 3 >= bounds_area)
         || spans.z > 0.85
         || area < 0.095
         || torso_height < 0.22
-        || (fills_rectangle && spans.z < 0.065 && top > 0 && bottom + 1 < rows)
+        || centered < 8
+        || centered * 100 < torso_candidates * 32
+        || core < 5
+        || core * 100 < torso_candidates * 8
+        || (border_rows > rows / 3 && (left <= 1 || right + 2 >= columns))
+        || (fills_rectangle && spans.z < 0.08)
+        || (spans.z > 0.27
+            && thin_surface(
+                component.iter().map(|&i| {
+                    camera_point(
+                        frame,
+                        i % columns * sampling,
+                        i / columns * sampling,
+                        grid[i],
+                    )
+                }),
+                middle_depth,
+            ))
     {
         return None;
     }
@@ -253,6 +286,7 @@ fn isolate_at(
     near: u16,
     far: u16,
     center: (usize, usize),
+    background: &Background,
 ) -> Result<(), String> {
     let (width, height) = (frame.width, frame.height);
     let radius = (width.div_ceil(24), height.div_ceil(24));
@@ -260,7 +294,10 @@ fn isolate_at(
     for y in center.1 - radius.1..=center.1 + radius.1 {
         for x in center.0 - radius.0..=center.0 + radius.0 {
             let depth = frame.depth[y * width + x];
-            if depth != 0 && (near..=far).contains(&depth) {
+            if depth != 0
+                && (near..=far).contains(&depth)
+                && background.contains(camera_point(frame, x, y, depth))
+            {
                 central_depths.push(depth);
             }
         }
@@ -274,20 +311,22 @@ fn isolate_at(
         .find(|group| group[cluster_size - 1] - group[0] <= 120)
         .map(|group| group[cluster_size / 2])
         .ok_or(NO_SUBJECT)?;
-    let floor = estimate_floor(frame, near, far, torso_depth);
     let torso = camera_point(frame, center.0, center.1, torso_depth);
     // A standing subject follows the floor normal even when the motor tilts.
     // Limit the front-to-back band to avoid connecting into furniture or a wall.
-    let forward = floor.map_or(Vec3::Z, |plane| Vec3::X.cross(plane.normal).normalize());
+    let forward = background
+        .floor
+        .map_or(Vec3::Z, |plane| Vec3::X.cross(plane.normal).normalize());
     let mut candidates = vec![false; frame.depth.len()];
     for (i, (&depth, candidate)) in frame.depth.iter().zip(&mut candidates).enumerate() {
         if depth == 0 || !(near..=far).contains(&depth) {
             continue;
         }
         let point = camera_point(frame, i % width, i / width, depth);
-        *candidate = (point - torso).dot(forward).abs() < 0.215
+        let offset = (point - torso).dot(forward);
+        *candidate = (-0.40..=0.30).contains(&offset)
             && (point.x - torso.x).abs() <= 1.35
-            && floor.is_none_or(|plane| plane.distance(point) > 0.022);
+            && background.contains(point);
     }
 
     let mut seeds = Vec::new();
@@ -369,6 +408,20 @@ fn isolate_at(
             && (center == (width / 2, height / 2)
                 || (bottom - top >= height / 2 && bottom - top > right - left))
         {
+            let range = queue.iter().fold([u16::MAX, 0], |[lo, hi], &i| {
+                [lo.min(frame.depth[i]), hi.max(frame.depth[i])]
+            });
+            if range[1] - range[0] > 270
+                && thin_surface(
+                    queue
+                        .iter()
+                        .step_by(11)
+                        .map(|&i| camera_point(frame, i % width, i / width, frame.depth[i])),
+                    f32::from(torso_depth) * 0.001,
+                )
+            {
+                continue;
+            }
             let mut isolated = vec![0; frame.depth.len()];
             for i in queue {
                 isolated[i] = frame.depth[i];
@@ -382,6 +435,9 @@ fn isolate_at(
 
 /// Assess only the connected foreground after isolation.
 pub fn framing(frame: &Frame) -> Option<&'static str> {
+    if frame.width == 0 {
+        return None;
+    }
     let top = frame.depth.iter().position(|&d| d != 0)? / frame.width;
     let bottom = frame.depth.iter().rposition(|&d| d != 0)? / frame.width;
     let margin = (frame.height / 60).max(1);
@@ -391,6 +447,15 @@ pub fn framing(frame: &Frame) -> Option<&'static str> {
         (false, true) => Some("Feet near the bottom edge. Tilt down slightly or step back."),
         _ if bottom - top < frame.height / 2 => {
             Some("Partial view. Check that your head and both feet are visible.")
+        }
+        _ if frame
+            .depth
+            .chunks_exact(frame.width)
+            .filter(|row| row[0] != 0 || row[frame.width - 1] != 0)
+            .count()
+            > frame.height / 24 =>
+        {
+            Some("Body near a side edge. Recenter or step back to include the arms.")
         }
         _ => None,
     }
@@ -405,6 +470,31 @@ fn camera_point(frame: &Frame, x: usize, y: usize, depth: u16) -> Vec3 {
     )
 }
 
+fn thin_surface(points: impl Iterator<Item = Vec3>, depth: f32) -> bool {
+    let mut mean = Vec3::ZERO;
+    let mut sum = Mat3::ZERO;
+    let mut count = 0;
+    for p in points {
+        mean += p;
+        sum += Mat3::from_cols(p * p.x, p * p.y, p * p.z);
+        count += 1;
+    }
+    if count < 24 {
+        return true;
+    }
+    let scale = (count as f32).recip();
+    mean *= scale;
+    let cov = sum * scale - Mat3::from_cols(mean * mean.x, mean * mean.y, mean * mean.z);
+    let inverse = (cov + Mat3::from_diagonal(Vec3::splat(1e-5))).inverse();
+    let mut normal = Vec3::Z;
+    for _ in 0..6 {
+        normal = (inverse * normal).normalize_or_zero();
+    }
+    // At longer ranges quantized depth alone can spread a flat wall by
+    // a centimeter. Accepted bodies need measurable thickness beyond that.
+    normal.dot(cov * normal) < (0.011 + 0.0008 * depth * depth).powi(2)
+}
+
 #[derive(Clone, Copy)]
 struct Floor {
     normal: Vec3,
@@ -415,6 +505,136 @@ impl Floor {
     fn distance(self, point: Vec3) -> f32 {
         self.normal.dot(point) + self.offset
     }
+}
+
+struct Background {
+    floor: Option<Floor>,
+    room: Vec<Floor>,
+}
+
+impl Background {
+    fn new(frame: &Frame, near: u16, far: u16) -> Self {
+        let floor = estimate_floor(frame, near, far, far);
+        let step = frame.width.div_ceil(36);
+        let samples: Vec<_> = (step / 2..frame.height)
+            .step_by(step)
+            .flat_map(|y| (step / 2..frame.width).step_by(step).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                let d = frame.depth[y * frame.width + x];
+                let point = camera_point(frame, x, y, d);
+                (d != 0
+                    && (near..=far).contains(&d)
+                    && floor.is_none_or(|plane| plane.distance(point) > 0.018))
+                .then_some(BackgroundSample {
+                    point,
+                    side: x < frame.width / 13 || x >= frame.width * 12 / 13,
+                    top: y < frame.height / 7,
+                })
+            })
+            .collect();
+        let up = floor.map_or(Vec3::Y, |plane| plane.normal);
+        let mut room: Vec<Floor> = Vec::new();
+        let mut random = 71_u32;
+        for _ in 0..3 {
+            let points: Vec<_> = samples
+                .iter()
+                .filter(|sample| {
+                    room.iter()
+                        .all(|plane| plane.distance(sample.point).abs() > 0.034)
+                })
+                .collect();
+            if points.len() < 45 {
+                break;
+            }
+            let mut choose = || {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                points[((u64::from(random) * points.len() as u64) >> 32) as usize].point
+            };
+            let mut best = None;
+            let mut best_support = 0.;
+            for _ in 0..145 {
+                let start = choose();
+                let cross = (choose() - start).cross(choose() - start);
+                if cross.length_squared() < 0.025 {
+                    continue;
+                }
+                let normal = cross.normalize();
+                let vertical = normal.dot(up).abs();
+                if vertical > 0.30 && vertical < 0.90 {
+                    continue;
+                }
+                let plane = Floor {
+                    normal,
+                    offset: -normal.dot(start),
+                };
+                if let Some(support) = room_plane(&points, plane, up, step as f32 / frame.fx) {
+                    if support > best_support {
+                        best_support = support;
+                        best = Some(plane);
+                    }
+                }
+            }
+            if let Some(plane) = best {
+                room.push(plane);
+            } else {
+                break;
+            }
+        }
+        Self { floor, room }
+    }
+
+    fn contains(&self, point: Vec3) -> bool {
+        self.floor.is_none_or(|plane| plane.distance(point) > 0.018)
+            && self.room.iter().all(|plane| {
+                plane.distance(point).abs() > (0.018 + 0.0015 * point.z * point.z).min(0.048)
+            })
+    }
+}
+
+struct BackgroundSample {
+    point: Vec3,
+    side: bool,
+    top: bool,
+}
+
+fn room_plane(points: &[&BackgroundSample], plane: Floor, up: Vec3, ray_step: f32) -> Option<f32> {
+    let horizontal = plane.normal.dot(up).abs() > 0.90;
+    let tangent = if horizontal {
+        plane.normal.cross(Vec3::X).normalize()
+    } else {
+        plane.normal.cross(up).normalize()
+    };
+    let across = plane.normal.cross(tangent);
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    let mut count = 0;
+    let mut outer = 0;
+    let mut area = 0.;
+    for point in points {
+        let p = point.point;
+        if plane.distance(p).abs() > (0.013 + 0.0008 * p.z * p.z).min(0.031) {
+            continue;
+        }
+        if horizontal && p.dot(up) < 0.30 {
+            continue;
+        }
+        let coords = Vec2::new(p.dot(tangent), p.dot(across));
+        min = min.min(coords);
+        max = max.max(coords);
+        count += 1;
+        outer += usize::from(if horizontal { point.top } else { point.side });
+        area += (ray_step * p.z).powi(2);
+    }
+    // True room surfaces have support beyond central torso and measurable
+    // area in both axes. Plane alignment by itself would remove flat clothes.
+    let span = max - min;
+    (count >= 28
+        && outer >= 14
+        && area >= 0.28
+        && span.x >= if horizontal { 0.75 } else { 0.42 }
+        && span.y >= if horizontal { 0.75 } else { 0.90 }
+        && area * 5. >= span.x * span.y)
+        .then_some(area)
 }
 
 fn estimate_floor(frame: &Frame, near: u16, far: u16, torso_depth: u16) -> Option<Floor> {
@@ -739,6 +959,93 @@ mod tests {
         let original = frame.depth.clone();
         assert!(isolate_handheld(&mut frame, 800, 4000).is_err());
         assert_eq!(frame.depth, original);
+    }
+
+    #[test]
+    fn close_centered_body_keeps_measured_arms_and_legs_with_room_visible() {
+        let mut frame = test_frame();
+        for y in 0..120 {
+            for x in 0..160 {
+                // A sloped back wall and partial overhead ceiling.
+                let wall = 2.25 / (1. + 0.24 * (x as f32 - frame.cx) / frame.fx);
+                let ceiling = 0.88 * frame.fy / (frame.cy - y as f32);
+                frame.depth[y * 160 + x] =
+                    (if y < 40 { wall.min(ceiling) } else { wall } * 1000.) as u16;
+            }
+        }
+        let mut measured = Vec::new();
+        for (left, right, top, bottom, offset) in [
+            (68_usize, 87, 1, 23, -14_i32),
+            (74, 82, 23, 32, 2),
+            (59, 101, 31, 84, 0),
+            (44, 62, 35, 82, 28),
+            (97, 115, 38, 77, 20),
+            (43, 51, 81, 102, 16),
+            (110, 119, 75, 97, 20),
+            (59, 77, 81, 120, 30),
+            (85, 101, 80, 120, 25),
+        ] {
+            for y in top..bottom {
+                for x in left..right {
+                    let d = (1280 + offset + x.abs_diff(81) as i32 / 2) as u16;
+                    frame.depth[y * 160 + x] = d;
+                    measured.push(y * 160 + x);
+                }
+            }
+        }
+        for isolate in [super::isolate, isolate_handheld] {
+            let mut clipped = frame.clone();
+            isolate(&mut clipped, 600, 3400).unwrap();
+            assert!(
+                measured.iter().filter(|&&i| clipped.depth[i] != 0).count() * 100
+                    >= measured.len() * 98
+            );
+            assert!(clipped
+                .depth
+                .iter()
+                .zip(&frame.depth)
+                .all(|(&d, &original)| d == 0 || d == original));
+            assert_eq!(clipped.depth[4 * 160 + 10], 0, "ceiling remained");
+            assert_eq!(clipped.depth[60 * 160 + 9], 0, "back wall remained");
+            assert_eq!(clipped.depth[100 * 160 + 48], frame.depth[100 * 160 + 48]);
+            assert_eq!(clipped.depth[118 * 160 + 64], frame.depth[118 * 160 + 64]);
+            let warning = framing(&clipped).unwrap().to_ascii_lowercase();
+            assert!(warning.contains("feet") || warning.contains("step back"));
+        }
+    }
+
+    #[test]
+    fn extended_arms_can_span_more_than_a_meter_and_a_half() {
+        let mut frame = test_frame();
+        for y in 11..109 {
+            let range = if (32..39).contains(&y) {
+                31..130
+            } else {
+                70..90
+            };
+            frame.depth[y * 160 + range.start..y * 160 + range.end].fill(2400);
+        }
+        isolate_handheld(&mut frame, 600, 3400).unwrap();
+        assert_eq!(frame.depth[35 * 160 + 31], 2400);
+        assert_eq!(frame.depth[35 * 160 + 129], 2400);
+    }
+
+    #[test]
+    fn rejects_off_center_sloped_wall_even_when_a_large_fragment_has_person_dimensions() {
+        let mut frame = test_frame();
+        for y in 0..120 {
+            for x in 93..150 {
+                if (x + y) % 19 == 0 {
+                    continue;
+                }
+                frame.depth[y * 160 + x] =
+                    (2300. / (1. + 0.38 * (x as f32 - 109.) / frame.fx)) as u16;
+            }
+        }
+        let before = frame.depth.clone();
+        assert!(isolate_handheld(&mut frame, 600, 3400).is_err());
+        assert!(isolate(&mut frame, 600, 3400).is_err());
+        assert_eq!(frame.depth, before);
     }
 
     #[test]

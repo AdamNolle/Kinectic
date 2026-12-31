@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 pub(super) struct Guide {
     history: VecDeque<(Instant, u16)>,
     fx: f32,
+    pub(super) vertical_span: f32,
 }
 
 impl Guide {
@@ -94,6 +95,13 @@ impl Guide {
         }
         response.on_hover_text(format!("Depth limits  {}–{} mm. Sample spacing estimates the width of one depth pixel on a flat surface facing the camera. It does not describe measurement accuracy.",settings.near, settings.far));
         if let Some(d) = range.filter(|_| self.fx > 0.) {
+            if body_scan && self.vertical_span.is_finite() && self.vertical_span > 0. {
+                let height = f32::from(d) * 0.001 * self.vertical_span;
+                note(
+                    ui,
+                    &format!("About {height:.2} m fits vertically at this distance."),
+                );
+            }
             let target = if body_scan { "Torso" } else { "Center" };
             note(
                 ui,

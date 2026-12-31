@@ -648,7 +648,7 @@ impl Camera {
             let packet_sizes = api.packet_sizes(device, alt)?;
             return Ok((descriptor.product_id, packet_sizes));
         }
-        Err("No Kinect v1 camera detected. Check the powered USB adapter and camera driver.".into())
+        Err(super::super::CAMERA_ABSENT.into())
     }
 
     pub(super) fn packet_sizes(&self) -> [usize; 2] {

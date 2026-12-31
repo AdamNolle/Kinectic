@@ -660,19 +660,58 @@ impl Fusion {
         frame: &Frame,
         near: u16,
         far: u16,
+        body: bool,
     ) -> Result<(), String> {
         debug_assert!(scene.tracking_only && scene.accepted > 0);
+        self.integrate_masked(frame, scene.pose, near, far, body)?;
+        self.revisits = scene.revisits;
+        self.refinements = scene.refinements;
+        Ok(())
+    }
+
+    fn integrate_masked(
+        &mut self,
+        frame: &Frame,
+        pose: Pose,
+        near: u16,
+        far: u16,
+        body: bool,
+    ) -> Result<(), String> {
         let map = DepthMap::from_frame(frame, near, far).ok_or("Invalid subject depth map.")?;
         if map.normal_count < 32 {
             return Err("Center the subject for more depth.".into());
         }
-        self.integrate_at(frame, &map, scene.pose)?;
+        if body && !self.blocks.is_empty() && !self.overlaps_body(&map, pose) {
+            return Err(
+                "Person out of view. Return to the last scanned area and center the torso.".into(),
+            );
+        }
+        self.integrate_at(frame, &map, pose)?;
         self.previous = Arc::from([map]);
-        self.pose = scene.pose;
-        self.revisits = scene.revisits;
-        self.refinements = scene.refinements;
+        self.pose = pose;
         self.accepted += 1;
         Ok(())
+    }
+
+    // Tracking the room can succeed even when the body mask switches to a wall.
+    // Check the entire volume so a return to an earlier pose also counts.
+    fn overlaps_body(&self, map: &DepthMap, pose: Pose) -> bool {
+        let block_size = self.voxel * BLOCK as f32;
+        let mut samples = 0;
+        let mut matches = 0;
+        for y in (0..map.camera.height).step_by(4) {
+            for x in (0..map.camera.width).step_by(4) {
+                let i = y * map.camera.width + x;
+                if map.depth[i] == 0.0 {
+                    continue;
+                }
+                let world = pose.rotation * map.points[i] + pose.translation.vector;
+                let block: Grid = world.map(|p| (p / block_size).floor() as i32).into();
+                samples += 1;
+                matches += usize::from(self.blocks.contains_key(&block));
+            }
+        }
+        matches >= 4 && matches * 20 >= samples
     }
 
     pub fn up(&self) -> [f32; 3] {
@@ -1118,6 +1157,28 @@ impl Fusion {
         forward: [f32; 3],
         up: [f32; 3],
     ) -> Result<(), String> {
+        let pose = Self::recorded_pose(position, forward, up)?;
+        let map = DepthMap::from_frame(frame, 700, 4000).ok_or("Invalid room depth map.")?;
+        self.integrate_at(frame, &map, pose)?;
+        self.previous = Arc::from([map]);
+        self.pose = pose;
+        Ok(())
+    }
+
+    pub(crate) fn replay_body(
+        &mut self,
+        frame: &mut Frame,
+        position: [f32; 3],
+        forward: [f32; 3],
+        up: [f32; 3],
+    ) -> Result<(), String> {
+        let settings = crate::preset("body")?;
+        let pose = Self::recorded_pose(position, forward, up)?;
+        crate::body::isolate_handheld(frame, settings.near, settings.far)?;
+        self.integrate_masked(frame, pose, settings.near, settings.far, true)
+    }
+
+    fn recorded_pose(position: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> Result<Pose, String> {
         let pos = Vec3::from(position);
         let dir = Vec3::from(forward);
         let vertical = Vec3::from(up);
@@ -1134,12 +1195,10 @@ impl Fusion {
             return Err("Invalid recorded camera pose.".into());
         }
         let rotation = UnitQuaternion::face_towards(&-dir, &vertical);
-        let pose = normalized_pose(Pose::from_parts(Translation3::from(pos), rotation));
-        let map = DepthMap::from_frame(frame, 700, 4000).ok_or("Invalid room depth map.")?;
-        self.integrate_at(frame, &map, pose)?;
-        self.previous = Arc::from([map]);
-        self.pose = pose;
-        Ok(())
+        Ok(normalized_pose(Pose::from_parts(
+            Translation3::from(pos),
+            rotation,
+        )))
     }
 
     fn integrate_at(&mut self, frame: &Frame, map: &DepthMap, pose: Pose) -> Result<(), String> {
@@ -1754,6 +1813,32 @@ mod tests {
             cx: camera.cx,
             cy: camera.cy,
         }
+    }
+
+    #[test]
+    fn body_requires_world_overlap_and_can_resume_after_a_wall() {
+        let mut volume = Fusion::new(6.);
+        let mut tracker = Fusion::scene_tracker();
+        tracker.accepted = 1;
+        let mut torso = scene(Pose::identity(), false);
+        torso.depth.fill(1150);
+        volume
+            .integrate_subject(&tracker, &torso, 600, 3400, true)
+            .unwrap();
+        let blocks = volume.blocks.len();
+        let mut wall = torso.clone();
+        wall.depth.fill(2950);
+        assert!(volume
+            .integrate_subject(&tracker, &wall, 600, 3400, true)
+            .is_err());
+        assert_eq!(volume.blocks.len(), blocks);
+        assert_eq!(volume.accepted, 1);
+        tracker.pose = Pose::translation(0.12, 0., -0.35);
+        torso.depth.fill(800);
+        volume
+            .integrate_subject(&tracker, &torso, 600, 3400, true)
+            .unwrap();
+        assert_eq!(volume.accepted, 2);
     }
 
     #[test]

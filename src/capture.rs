@@ -67,6 +67,7 @@ pub struct Update {
     pub fps: f32,
     pub center: Option<u16>,
     pub depth_fx: f32,
+    pub vertical_span: f32,
 }
 type Slot<T> = Arc<Mutex<Option<T>>>;
 
@@ -183,6 +184,91 @@ pub struct Preview {
     pub model: Model,
 }
 type TiltRequest = (i32, Sender<Result<f32, String>>);
+
+const HEALTHY_FRAMES: usize = 60;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(90);
+
+enum CameraFailure {
+    Absent,
+    Interrupted,
+    Configuration,
+}
+
+impl CameraFailure {
+    fn classify(message: &str) -> Self {
+        if freenect::usb_absent(message) {
+            return Self::Absent;
+        }
+        let message = message.to_ascii_lowercase();
+        if message.contains("could not load libusb")
+            || message.contains("could not load libfreenect")
+            || message.contains("must be auto, native or openkinect")
+            || message.contains("incompatible windows kinect bridge protocol")
+        {
+            Self::Configuration
+        } else {
+            Self::Interrupted
+        }
+    }
+}
+
+#[derive(Default)]
+struct RetryWindow {
+    started: Option<Instant>,
+    attempts: usize,
+}
+
+impl RetryWindow {
+    fn next(&mut self, now: Instant, healthy: usize, error: &str) -> Option<(Duration, String)> {
+        if healthy >= HEALTHY_FRAMES {
+            *self = Self::default();
+        }
+        let failure = CameraFailure::classify(error);
+        if matches!(failure, CameraFailure::Configuration) {
+            return None;
+        }
+        let elapsed = now.duration_since(*self.started.get_or_insert(now));
+        let remaining = RECOVERY_WINDOW.checked_sub(elapsed)?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let delays = match failure {
+            CameraFailure::Absent => &[1, 2, 3, 5, 8][..],
+            CameraFailure::Interrupted => &[1, 1, 2, 3, 5][..],
+            CameraFailure::Configuration => unreachable!(),
+        };
+        let delay = Duration::from_secs(delays[self.attempts.min(delays.len() - 1)]).min(remaining);
+        self.attempts += 1;
+        let status = match failure {
+            CameraFailure::Absent => "Waiting for the Kinect to return on USB.",
+            CameraFailure::Interrupted => "Camera stream interrupted. Reopening USB.",
+            CameraFailure::Configuration => unreachable!(),
+        };
+        Some((
+            delay,
+            format!(
+                "{status} Retry {} in {} s. {error}",
+                self.attempts,
+                delay.as_secs().max(1)
+            ),
+        ))
+    }
+}
+
+fn wait_camera(delay: Duration, quit: &AtomicBool, interrupt: &AtomicBool) {
+    let started = Instant::now();
+    loop {
+        if quit.load(Ordering::Relaxed) || interrupt.load(Ordering::Relaxed) {
+            break;
+        }
+        let remaining = delay.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
 pub struct Camera {
     pub room_folder: Slot<std::path::PathBuf>,
     pub section: Arc<AtomicUsize>,
@@ -190,6 +276,7 @@ pub struct Camera {
     pub received: Arc<AtomicUsize>,
     tilt: Sender<TiltRequest>,
     interrupt: Arc<AtomicBool>,
+    reopen: Arc<AtomicBool>,
     pub archive: Slot<crate::archive::Archive>,
     pub recovering: Slot<String>,
     pub picture: Slot<crate::photos::Pixels>,
@@ -352,7 +439,7 @@ impl SubjectTracker {
             return Err(e);
         }
         tracked?;
-        volume.integrate_subject(&self.scene, frame, s.near, s.far)
+        volume.integrate_subject(&self.scene, frame, s.near, s.far, s.body)
     }
 }
 
@@ -372,6 +459,14 @@ fn torso_depth(frame: &Frame) -> Option<u16> {
 }
 
 impl Camera {
+    /// Reopen USB without replacing the active scan worker or its mesh.
+    pub fn reconnect(&self) {
+        self.error.lock().unwrap().take();
+        *self.recovering.lock().unwrap() = Some("Reopening the Kinect on USB.".into());
+        self.reopen.store(true, Ordering::Release);
+        self.interrupt.store(true, Ordering::Release);
+    }
+
     pub fn take_matched(&self) -> Option<(u64, usize, crate::photos::Photo)> {
         let mut matched = self.matched.lock().unwrap();
         matched.take().map(|(sequence, photo)| {
@@ -443,6 +538,8 @@ impl Camera {
         let (tilt, requests) = mpsc::channel::<TiltRequest>();
         let interrupt = Arc::new(AtomicBool::new(false));
         let pause_usb = interrupt.clone();
+        let reopen = Arc::new(AtomicBool::new(false));
+        let reconnect = reopen.clone();
         let received = Arc::new(AtomicUsize::new(0));
         let counter = received.clone();
         let room_folder: Slot<std::path::PathBuf> = Arc::default();
@@ -458,6 +555,8 @@ impl Camera {
             let quit = halt.clone();
             let failed = err.clone();
             let auxiliary_ready = Arc::new(AtomicBool::new(false));
+            let recovery_epoch = Arc::new(AtomicUsize::new(0));
+            let stream_epoch = Arc::clone(&recovery_epoch);
             let receive_auxiliary = auxiliary_ready.clone();
             let sensor_extra = use_extra.clone();
             let sensor_hold = hold.clone();
@@ -487,12 +586,23 @@ impl Camera {
                     }
                     return;
                 }
-                let mut attempt = 0;
+                let mut recovery = RetryWindow::default();
+                let mut needs_request = false;
                 loop {
                     if quit.load(Ordering::SeqCst) {
                         break;
                     }
-                    if pause_usb.swap(false, Ordering::SeqCst) {
+                    let interrupted = pause_usb.swap(false, Ordering::AcqRel);
+                    let restart = interrupted && reconnect.swap(false, Ordering::AcqRel);
+                    if restart {
+                        failed.lock().unwrap().take();
+                        recovery = RetryWindow::default();
+                        needs_request = false;
+                        receive_auxiliary.store(false, Ordering::Relaxed);
+                        buffer.lock().unwrap().0.clear();
+                        stream_epoch.fetch_add(1, Ordering::Release);
+                    }
+                    if interrupted {
                         if quit.load(Ordering::SeqCst) {
                             break;
                         }
@@ -502,11 +612,16 @@ impl Camera {
                             receive_auxiliary.store(false, Ordering::Relaxed);
                             buffer.lock().unwrap().0.clear();
                             let result = crate::motor::set(target);
-                            thread::sleep(Duration::from_millis(750));
+                            wait_camera(Duration::from_millis(750), &quit, &pause_usb);
                             let _ = reply.send(result);
-                            attempt = 0;
+                            recovery = RetryWindow::default();
+                            needs_request = false;
                             continue;
                         }
+                    }
+                    if needs_request {
+                        wait_camera(Duration::from_secs(1), &quit, &pause_usb);
+                        continue;
                     }
                     let mut healthy_frames = 0;
                     let receive = |f: Frame, rgb: Vec<[u8; 3]>| {
@@ -524,6 +639,9 @@ impl Camera {
                         }
                         healthy_frames += 1;
                         counter.fetch_add(1, Ordering::Relaxed);
+                        if healthy_frames == 1 {
+                            failed.lock().unwrap().take();
+                        }
                         retry.lock().unwrap().take();
                         let raw = Arc::new(rgb);
                         if interactive {
@@ -544,39 +662,33 @@ impl Camera {
                     if pause_usb.load(Ordering::SeqCst) {
                         continue;
                     }
-                    // The hub and motor can take several seconds to re-enumerate.
-                    // Require sustained good data before granting a fresh retry budget.
-                    if healthy_frames >= 60 {
-                        attempt = 0;
-                    }
                     if let Err(error) = &result {
                         receive_auxiliary.store(false, Ordering::Relaxed);
                         buffer.lock().unwrap().0.clear();
-                        if let Some(writer) = monitor.lock().unwrap().as_ref() {
-                            writer.stream_error(error);
+                        stream_epoch.fetch_add(1, Ordering::Release);
+                        if healthy_frames > 0 || recovery.started.is_none() {
+                            if let Some(writer) = monitor.lock().unwrap().as_ref() {
+                                writer.stream_error(error);
+                            }
                         }
                     }
-                    let delays = [8, 15, 25, 35, 50];
                     match result {
                         Ok(()) => break,
-                        Err(e) if attempt >= delays.len() || !interactive => {
+                        Err(e) if !interactive => {
                             retry.lock().unwrap().take();
                             *failed.lock().unwrap() = Some(e);
                             break;
                         }
                         Err(e) => {
-                            *retry.lock().unwrap() = Some(format!(
-                                "Reopening camera ({} of {}). Hold still. {e}",
-                                attempt + 1,
-                                delays.len()
-                            ));
-                            let delay = delays[attempt];
-                            attempt += 1;
-                            for _ in 0..delay {
-                                if quit.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                thread::sleep(Duration::from_millis(100));
+                            if let Some((delay, status)) =
+                                recovery.next(Instant::now(), healthy_frames, &e)
+                            {
+                                *retry.lock().unwrap() = Some(status);
+                                wait_camera(delay, &quit, &pause_usb);
+                            } else {
+                                retry.lock().unwrap().take();
+                                *failed.lock().unwrap() = Some(e);
+                                needs_request = true;
                             }
                         }
                     }
@@ -597,7 +709,17 @@ impl Camera {
             let mut start = Instant::now();
             let mut fps = 0.;
             let mut count = 0;
+            let mut last_epoch = 0;
             while !halt.load(Ordering::Relaxed) {
+                let epoch = recovery_epoch.load(Ordering::Acquire);
+                if epoch != last_epoch {
+                    last_epoch = epoch;
+                    if mode == Mode::Burst {
+                        burst.clear();
+                        good = 0;
+                        burst_start = Instant::now();
+                    }
+                }
                 while let Ok((next, settings)) = rx.try_recv() {
                     if let Some((cancel, _)) = &mesher {
                         cancel.store(true, Ordering::Relaxed);
@@ -692,6 +814,7 @@ impl Camera {
                         fps,
                         center: None,
                         depth_fx: 0.,
+                        vertical_span: 0.,
                     });
                     continue;
                 }
@@ -721,6 +844,9 @@ impl Camera {
                         continue;
                     }
                 } else {
+                    if last_frame.elapsed() > Duration::from_secs(7) {
+                        watchdog.lock().unwrap().take();
+                    }
                     last_frame = Instant::now();
                 }
                 let initial_good = good;
@@ -737,6 +863,7 @@ impl Camera {
                 }
                 distances[..n].sort_unstable();
                 let depth_fx = f.fx;
+                let vertical_span = f.height as f32 / f.fy;
                 let mut center = (n >= 12).then_some(distances[n / 2]);
                 let coverage = f
                     .depth
@@ -1100,6 +1227,7 @@ impl Camera {
                     fps,
                     center,
                     depth_fx,
+                    vertical_span,
                 });
             }
             // A USB driver can block in teardown after a disconnect. Its thread
@@ -1122,6 +1250,7 @@ impl Camera {
             new_room,
             tilt,
             interrupt,
+            reopen,
             archive,
             recovering,
             picture,
@@ -1175,6 +1304,57 @@ fn track_with_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_usb_retries_past_the_old_limit_and_stops_at_the_deadline() {
+        let start = Instant::now();
+        let mut retry = RetryWindow::default();
+        let absent = "The Kinect camera disconnected from USB.";
+        let (delay, message) = retry.next(start, 12, absent).unwrap();
+        assert_eq!(delay, Duration::from_secs(1));
+        assert!(message.contains("Waiting for the Kinect"));
+        for time in [1, 3, 6, 11, 19, 27, 35, 43] {
+            assert!(retry
+                .next(start + Duration::from_secs(time), 0, absent)
+                .is_some());
+        }
+        let (delay, _) = retry
+            .next(start + Duration::from_secs(89), 0, absent)
+            .unwrap();
+        assert_eq!(delay, Duration::from_secs(1));
+        assert!(retry.next(start + RECOVERY_WINDOW, 0, absent).is_none());
+    }
+
+    #[test]
+    fn only_sustained_frames_replenish_retry_budget_and_fatal_errors_do_not_retry() {
+        let now = Instant::now();
+        let mut retry = RetryWindow::default();
+        let stalled = "Windows camera stopped servicing USB transfers.";
+        let (_, message) = retry.next(now, 0, stalled).unwrap();
+        assert!(message.contains("Camera stream interrupted"));
+        assert!(retry
+            .next(now + RECOVERY_WINDOW, HEALTHY_FRAMES - 1, stalled)
+            .is_none());
+        assert!(retry
+            .next(now + RECOVERY_WINDOW, HEALTHY_FRAMES, stalled)
+            .is_some());
+        assert!(retry
+            .next(now, 0, "Incompatible Windows Kinect bridge protocol")
+            .is_none());
+    }
+
+    #[test]
+    fn retry_delay_honors_reconnect_and_shutdown_requests() {
+        let quit = AtomicBool::new(false);
+        let reconnect = AtomicBool::new(true);
+        let start = Instant::now();
+        wait_camera(Duration::from_secs(8), &quit, &reconnect);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        reconnect.store(false, Ordering::Relaxed);
+        quit.store(true, Ordering::Relaxed);
+        wait_camera(Duration::from_secs(8), &quit, &reconnect);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     fn sample(id: u16, color: bool) -> Input {
         let rgb = if color { vec![[1, 2, 3]] } else { vec![] };

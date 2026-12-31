@@ -14,15 +14,27 @@ const MAX_METADATA_BYTES: u64 = 16 * 1024;
 const MAX_PNG_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn rebuild(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String> {
-    run(folder, output, voxel_mm, false)
+    run(folder, output, voxel_mm, Replay::Room)
+}
+
+pub fn rebuild_body(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String> {
+    run(folder, output, voxel_mm, Replay::Body)
+}
+
+#[derive(PartialEq)]
+enum Replay {
+    Room,
+    Retrack,
+    Body,
 }
 
 /// Ignore the stored extrinsics, including any corrupted by older trackers.
 pub fn retrack(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String> {
-    run(folder, output, voxel_mm, true)
+    run(folder, output, voxel_mm, Replay::Retrack)
 }
 
-fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(), String> {
+fn run(folder: &Path, output: &Path, voxel_mm: f32, mode: Replay) -> Result<(), String> {
+    let retrack = mode == Replay::Retrack;
     if !voxel_mm.is_finite() || !(2.0..=100.0).contains(&voxel_mm) {
         return Err("Choose a voxel size between 2 and 100 mm.".into());
     }
@@ -57,9 +69,13 @@ fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(),
             if metadata.accepted_frame.is_some() && metadata.accepted_frame == last_accepted_frame {
                 return Err("This accepted frame has already been replayed.".into());
             }
-            let frame = load_observation(&view.path, metadata.intrinsics, view.depth_only)?;
+            let mut frame = load_observation(&view.path, metadata.intrinsics, view.depth_only)?;
             if let Some(pose) = metadata.pose {
-                fusion.replay(&frame, pose.position, pose.forward, pose.up)?;
+                if mode == Replay::Body {
+                    fusion.replay_body(&mut frame, pose.position, pose.forward, pose.up)?;
+                } else {
+                    fusion.replay(&frame, pose.position, pose.forward, pose.up)?;
+                }
                 last_accepted_frame = metadata.accepted_frame;
                 return Ok(());
             }
@@ -108,6 +124,9 @@ fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(),
     }
     let model = fusion.model();
     if model.indices.is_empty() {
+        if mode == Replay::Body {
+            return Err("No overlapping body surface found in this recording.".into());
+        }
         return Err(format!("The replay produced no room surface between 0.7 and 4 meters ({integrated} integrated, {skipped} skipped)."));
     }
     export::save_new(output, &model).map_err(|error| format!("Save replay mesh: {error}"))?;
@@ -827,6 +846,53 @@ mod tests {
         fs::write(folder.join("uv-01.png"), b"truncated").unwrap();
         assert!(photo(&folder, 1).is_err());
     }
+    #[test]
+    fn body_replay_skips_a_wall_and_a_disconnected_second_subject() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let mut archive = Archive::start(&root).unwrap();
+        for (frame, x) in [(1, 0.), (2, 0.), (3, 2.)] {
+            let mut depth = vec![2900; WIDTH * HEIGHT];
+            if frame != 2 {
+                for y in 32..HEIGHT {
+                    let half = if y < 110 { 38 } else { 90 };
+                    for x in 320 - half..320 + half {
+                        depth[y * WIDTH + x] = 1220 + x.abs_diff(320) as u16 / 3;
+                    }
+                }
+            }
+            let pixels = vec![[32, 64, 90]; WIDTH * HEIGHT];
+            archive.submit(Photo {
+                pixels: Arc::new(pixels.clone()),
+                observation: Arc::new(Frame {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    depth,
+                    rgb: pixels,
+                    color_uv: vec![],
+                    fx: 580.,
+                    fy: 580.,
+                    cx: 320.,
+                    cy: 240.,
+                }),
+                up: [0., 1., 0.],
+                position: [x, 0., 0.],
+                forward: [0., 0., -1.],
+                frame,
+            });
+        }
+        archive.finish().unwrap();
+        let output = temp.path().join("body.ply");
+        rebuild_body(&root, &output, 6.).unwrap();
+        let model = export::load(&output).unwrap();
+        assert!(!model.indices.is_empty());
+        assert!(model
+            .vertices
+            .iter()
+            .all(|v| v.position[0].abs() < 0.3 && v.position[2] > -1.4));
+        assert!(rebuild_body(&root, &output, 6.).is_err());
+    }
+
     #[test]
     fn rebuilds_completed_views_from_an_interrupted_archive() {
         let temp = tempfile::tempdir().unwrap();

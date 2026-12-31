@@ -122,7 +122,7 @@ fn preset(name: &str) -> Result<Settings, String> {
         }),
         "body" => Ok(Settings {
             crop: 100,
-            near: 800,
+            near: 600,
             far: 3400,
             voxel: 6.,
             body: true,
@@ -366,6 +366,7 @@ fn main() -> Result<(), String> {
             println!("Restored {angle:.1} degrees.");
             result
         },
+        Some("--rebuild-body") if args.len()==4=>replay::rebuild_body(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
         Some("--rebuild-room") if args.len()==4=>replay::rebuild(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
         Some("--recover-sections") if args.len()==4=>replay::recover(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?).map(|_|()),
         Some("--retrack-room") if args.len()==4=>replay::retrack(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
@@ -423,7 +424,7 @@ fn main() -> Result<(), String> {
         None => ui::launch(),
         _ => Err(concat!(
             "Usage: kinectic [--record-raw SECONDS FILE.kraw | --verify-raw SECONDS | --develop-raw FILE.kraw FOLDER VOXEL_MM | --raw-photo FILE.kraw NUMBER FILE.png | --device-info | --firmware-info | --probe | --probe-hd | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
-            "--photo-4k SCAN.ply RECORDING SECTION NEW_DIRECTORY | --level ROOM.ply NEW.ply | --slideshow NEW_DIRECTORY PLY... | --stack-color RECORDING VIEW NEW.png | --recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
+            "--photo-4k SCAN.ply RECORDING SECTION NEW_DIRECTORY | --level ROOM.ply NEW.ply | --slideshow NEW_DIRECTORY PLY... | --stack-color RECORDING VIEW NEW.png | --recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --rebuild-body RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),
     }

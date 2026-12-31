@@ -41,6 +41,8 @@ The Windows helper binds WinUSB to the camera. Tilt control has a separate setup
 | **Object** | Stand 0.8–1.2 m away with the whole object in view. | Move in a shallow arc. Keep part of the last view visible. |
 | **Close-up** | Center one matte object at 0.8–1.1 m. | Approach slowly. Back up if depth starts disappearing. |
 
+**Person scans** save a colored mesh in **Library** when you finish. For close detail, watch the vertical span as you move toward the torso. [Recover a person from a recording](docs/scanning.md#scan-a-person) if a previous scan included walls.
+
 **Scanning yourself?** Choose **Person → Solo**. Set your motor-ready Kinect level at waist height on a stable surface. Clear space for the head, cable and your turn. Click **Start solo scan**. You have 12 seconds to face the sensor. Turn 45° right on two rising tones and hold on the high tone. Kinectic adjusts tilt as needed and saves individual views alongside any [verified reconstruction](docs/scanning.md#solo-body-scan).
 
 **Want clearer color?** Choose **Sharper color** for 1280 × 960 photos. Keep **Fuse between photos** enabled for intermediate depth samples. For quicker movement, **Smooth motion** captures 640 × 480 color at up to 30 fps. Both use 640 × 480 depth. [Keep original sensor samples](docs/scanning.md#keep-the-original-sensor-samples) to rebuild a room later.

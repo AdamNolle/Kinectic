@@ -30,6 +30,15 @@ const DEPTH_PACKED: c_int = 2;
 const PACKED_BYTES: usize = PIXELS * 11 / 8;
 const LOG_WARNING: c_int = 2;
 const USB_INTERRUPTED: c_int = -10;
+const USB_NO_DEVICE: c_int = -4;
+const CAMERA_ABSENT: &str =
+    "No Kinect v1 camera detected. Check the powered USB adapter and camera driver.";
+
+pub(crate) fn usb_absent(message: &str) -> bool {
+    message.contains(CAMERA_ABSENT)
+        || message.contains("camera disconnected from USB")
+        || message.contains("LIBUSB_ERROR_NO_DEVICE")
+}
 pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_DEPTH_SAMPLES: usize = 64;
 const PAIR_TOLERANCE: Duration = Duration::from_millis(45);
@@ -529,6 +538,13 @@ fn check(status: c_int, action: &str) -> Result<(), String> {
         return Ok(());
     }
     let detail = LAST_LOG.with(|log| log.borrow_mut().take());
+    if status == USB_NO_DEVICE
+        || detail.as_deref().is_some_and(|log| {
+            log.contains("USB camera marked dead") || log.contains("USB device disappeared")
+        })
+    {
+        return Err("The Kinect camera disconnected from USB.".into());
+    }
     let detail = detail.map_or_else(String::new, |log| format!(" {log}"));
     Err(format!(
         "libfreenect could not {action} (error {status}).{detail}"
@@ -615,25 +631,40 @@ fn stream_mode(
     }
     let mut startup_error = None;
     if backend != "openkinect" {
-        let mut received = false;
+        let received = Cell::new(false);
+        let mut reported = false;
         let result = native::stream(
             stop,
             hd,
             extra_depth,
             &mut |frame, pixels| {
-                received = true;
+                received.set(true);
                 emit(frame, pixels);
             },
             &mut observe,
+            &mut |error| {
+                if backend != "auto" || received.get() || usb_absent(error) {
+                    report_error(error);
+                    reported = true;
+                }
+            },
         );
         match result {
             Ok(()) => return Ok(()),
-            Err(error) if backend == "auto" && !received && !stop.load(Ordering::Relaxed) => {
+            Err(error) if usb_absent(&error) => {
+                if !reported {
+                    report_error(&error);
+                }
+                return Err(error);
+            }
+            Err(error) if backend == "auto" && !received.get() && !stop.load(Ordering::Relaxed) => {
                 eprintln!("Native camera could not start. Trying OpenKinect. {error}");
                 startup_error = Some(error);
             }
             Err(e) => {
-                report_error(&e);
+                if !reported {
+                    report_error(&e);
+                }
                 return Err(e);
             }
         }
@@ -700,10 +731,7 @@ fn stream_session(
         let count = (api.freenect_num_devices)(context);
         check(count, "enumerate devices")?;
         if count == 0 {
-            return Err(
-                "No Kinect v1 camera detected. Check the powered USB adapter and camera driver."
-                    .to_string(),
-            );
+            return Err(CAMERA_ABSENT.to_owned());
         }
 
         check(
