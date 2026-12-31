@@ -160,8 +160,8 @@ pub fn process(f: &mut Frame, s: Settings) -> Result<(), String> {
     Ok(())
 }
 impl Camera {
-    pub fn start(initial: Settings) -> Self {
-        Self::create(initial, false, false)
+    pub fn start(initial: Settings, hd: bool) -> Self {
+        Self::create(initial, false, hd)
     }
     pub fn interactive(initial: Settings, hd: bool) -> Self {
         Self::create(initial, true, hd)
@@ -359,7 +359,7 @@ impl Camera {
                                 match fusion.integrate(&f, s.near, s.far) {
                                     Ok(()) => {
                                         good += 1;
-                                        if interactive {
+                                        if interactive || hd {
                                             observation = Some(Arc::new(f));
                                         }
                                         if interactive

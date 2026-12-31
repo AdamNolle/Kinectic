@@ -29,7 +29,7 @@ pub(crate) fn cue(end: bool) {
     }
 }
 
-pub fn record(profile: &str, seconds: u64, file: &Path) -> Result<(), String> {
+pub fn record(profile: &str, seconds: u64, file: &Path, hd: bool) -> Result<(), String> {
     if !(2..=180).contains(&seconds) {
         return Err("Use a duration between 2 and 180 seconds.".into());
     }
@@ -41,7 +41,12 @@ pub fn record(profile: &str, seconds: u64, file: &Path) -> Result<(), String> {
         return Err("Specify a new .ply path.".into());
     }
     let settings = preset(profile)?;
-    let camera = Camera::start(settings);
+    let folder = file.with_extension("photos");
+    if hd && folder.exists() {
+        return Err("Choose a new location for the sweep photos.".into());
+    }
+    let mut views = Vec::new();
+    let camera = Camera::start(settings, hd);
     let epoch = Instant::now();
     let mut started = None;
     let mut finishing = false;
@@ -73,6 +78,12 @@ pub fn record(profile: &str, seconds: u64, file: &Path) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             println!("Capture ended. Building mesh.");
         }
+        if hd {
+            let matched = camera.matched.lock().unwrap().take();
+            if let Some((_, photo)) = matched {
+                photo.retain(&mut views);
+            }
+        }
         let event = camera.latest.lock().unwrap().take();
         let Some(u) = event else {
             thread::sleep(Duration::from_millis(4));
@@ -99,9 +110,23 @@ pub fn record(profile: &str, seconds: u64, file: &Path) -> Result<(), String> {
                 }
             }
             Mode::Review => {
+                if hd {
+                    if let Some((_, photo)) = camera.matched.lock().unwrap().take() {
+                        photo.retain(&mut views);
+                    }
+                }
+                drop(camera);
                 let model = u.model.ok_or("No mesh received.")?;
                 export::save_new(file, &model).map_err(|e| e.to_string())?;
                 println!("{} vertices, {} triangles, {} tracked, {} rejected. Estimated max camera offset {span:.3} m, turn {angle:.1} degrees.",model.vertices.len(),model.indices.len()/3,u.good,u.rejected);
+                if hd {
+                    if views.is_empty() {
+                        return Err("Mesh saved, but no matching photos arrived.".into());
+                    }
+                    crate::photos::save_all(&views, &folder)
+                        .map_err(|e| format!("Mesh saved. Photo export failed. {e}"))?;
+                    println!("Saved {} matched color and depth views.", views.len());
+                }
                 return Ok(());
             }
             Mode::Live if finishing => return Err("No usable surface tracked.".into()),

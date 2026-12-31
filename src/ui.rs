@@ -240,6 +240,7 @@ struct App {
     tilt: i32,
     measured: Option<i32>,
     motor: Option<Receiver<Result<f32, String>>>,
+    tilt_scan: Option<crate::tilt_scan::Task>,
     motor_msg: String,
     timer: Option<(Instant, Mode)>,
     delay: bool,
@@ -319,6 +320,7 @@ impl App {
             tilt: 0,
             measured: None,
             motor: None,
+            tilt_scan: None,
             motor_msg: String::new(),
             timer: None,
             delay: false,
@@ -699,6 +701,10 @@ impl App {
                     "Move slowly. Keep the same corners in view as you reveal new surfaces.",
                 );
             }
+            ui.collapsing("Motor tilt", |ui| {
+                note(ui,"Keep the base fixed. Use small adjustments and check tracking before moving again.");
+                self.motor_panel(ui);
+            });
             ui.checkbox(&mut self.show_gaps, "Highlight open edges");
             if self.show_gaps {
                 note(
@@ -772,6 +778,16 @@ impl App {
         );
         rule(ui);
         self.motor_panel(ui);
+        if self.profile <= 1 && self.measured.is_some() {
+            ui.collapsing("Three-angle scan", |ui| {
+                note(ui,"Clear the head and keep the base fixed. Saves three full-frame HD views in Kinectic Sessions, then returns to the starting tilt.");
+                if ui.add_enabled(self.motor.is_none(),Button::new("Capture here, +8° and −8°")).clicked() {
+                    self.cam.take();
+                    self.tilt_scan=Some(crate::tilt_scan::Task::start(self.settings));
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
         if !self.tracking.is_empty() {
             ui.colored_label(LILAC, &self.tracking);
         }
@@ -843,7 +859,7 @@ impl App {
     }
     fn tilt_command(&mut self, target: Option<i32>) {
         if self.motor.is_some()
-            || !matches!(self.mode, Mode::Live | Mode::Review)
+            || !matches!(self.mode, Mode::Live | Mode::Review | Mode::Fuse)
             || self.timer.is_some()
         {
             return;
@@ -1461,6 +1477,59 @@ pub fn scan_dir() -> PathBuf {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if let Some(task) = self.tilt_scan.as_ref() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                task.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !task.worker.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(80));
+                CentralPanel::default()
+                    .frame(Frame::new().fill(PANEL))
+                    .show(ctx, |ui| {
+                        ui.add_space((ui.available_height() * 0.4).max(10.));
+                        ui.vertical_centered(|ui| {
+                            ui.heading("Three-angle scan");
+                            ui.add_space(14.);
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(task.status.lock().unwrap().clone())
+                                    .color(LILAC)
+                                    .size(18.),
+                            );
+                            ui.add_space(14.);
+                            if task.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                note(ui, "Stopping after the current step…");
+                            } else if ui.button("Stop and return").clicked() {
+                                task.cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
+                    });
+                return;
+            }
+            let task = self.tilt_scan.take().unwrap();
+            match task
+                .worker
+                .join()
+                .unwrap_or_else(|_| Err("Scan interrupted. Check motor angle.".into()))
+            {
+                Ok(paths) => {
+                    self.open_set(paths, 0);
+                    if self.mode == Mode::Review {
+                        self.notice =
+                            "Three views saved in Kinectic Sessions. Use Next to compare.".into()
+                    } else {
+                        self.error = "Could not open the saved views. Reconnect to resume.".into();
+                    }
+                }
+                Err(e) => {
+                    self.reset();
+                    self.notice = e;
+                }
+            }
+        }
         self.poll(ctx);
         if let Some((start, frames)) = &mut self.benchmark {
             let t = start.elapsed().as_secs_f32();

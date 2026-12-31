@@ -19,6 +19,12 @@ For a Windows download, extract the entire ZIP and open **Set up camera.cmd** be
 - **Inspect → Original photos** keeps up to 24 distinct views, preferring sharper images from similar viewpoints. Choose **Save photos + depth** before starting another scan. The folder includes full color originals, corresponding 16-bit depth PNGs in millimeters (zero means invalid), aligned RGB, depth intrinsics and camera poses in the original capture coordinate frame. The exported depth images reflect any masking applied before fusion. The exported source data stays in the original scale when you rescale a mesh. They include the background, even when the mesh is cropped. PLY stores vertex colors only. No room images are sent to the assistant automatically.
 - **Library** lists saved meshes from Kinectic Sessions and Kinectic Scans. Only the configured MCP root is shared with an MCP client.
 
+### Scanning with the tilt motor
+
+For a stationary object or room, place the Kinect on a level, fixed base with the head clear. Open **Three-angle scan** below the motor controls. The app waits for motor feedback before each HD still, uses the full frame with the selected depth limits, and attempts to restore the starting angle after capture, cancellation or failure. **Stop and return** finishes the current step before returning. The three independent meshes, measured angles and RGB-D folders are saved under **Kinectic Sessions**. Tilt changes framing but cannot see behind an object. The recorded angles alone are insufficient to register fine geometry.
+
+During a multi-view scan, expand **Motor tilt** for manual adjustments. Large moves can break tracking. For timed sweeps, `--sweep-hd` saves up to 24 sharp views with aligned color, depth in millimeters and the estimated camera poses. It does not move the motor.
+
 ### Comparing scans
 
 Choose **Open PLY…** and select multiple files, or run `kinectic --open first.ply second.ply`. Use **Previous** and **Next** in Inspect scan. Each view keeps its own geometry. Save any scale adjustment to a new PLY before switching views.
@@ -47,6 +53,7 @@ cargo run --release -- --probe
 cargo run --release -- --verify
 cargo run --release -- --verify-hd 45
 cargo run --release -- --capture-hd room room.ply
+cargo run --release -- --sweep-hd object 30 object-sweep.ply
 cargo run --release -- --benchmark room.ply
 cargo run --release -- --tilt
 cargo run --release -- --capture object part.ply

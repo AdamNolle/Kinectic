@@ -59,6 +59,7 @@ mod pixels;
 mod render;
 mod studio;
 mod sweep;
+mod tilt_scan;
 mod ui;
 use capture::Settings;
 use std::path::Path;
@@ -104,7 +105,9 @@ pub fn scan_once(path: &Path, preset_name: &str) -> Result<String, String> {
     capture_file(path, preset_name, false)
 }
 fn capture_file(path: &Path, preset_name: &str, hd: bool) -> Result<String, String> {
-    let s = preset(preset_name)?;
+    capture_with_settings(path, preset(preset_name)?, hd)
+}
+fn capture_with_settings(path: &Path, s: Settings, hd: bool) -> Result<String, String> {
     if path.exists() {
         return Err("Choose a new file for the scan.".into());
     }
@@ -299,7 +302,7 @@ fn main() -> Result<(), String> {
         Some("--mcp") if args.len()==1=>mcp::serve(ui::scan_dir()),
         Some("--mcp") if args.len() == 2 => mcp::serve(args[1].clone().into()),
         Some("--cad") if args.len() == 3 => cad::bundle(Path::new(&args[1]), Path::new(&args[2])),
-        Some("--sweep") if args.len()==4=>sweep::record(&args[1],args[2].parse().map_err(|_|"Use whole seconds")?,Path::new(&args[3])),
+        Some("--sweep"|"--sweep-hd") if args.len()==4=>sweep::record(&args[1],args[2].parse().map_err(|_|"Use whole seconds")?,Path::new(&args[3]),args[0]=="--sweep-hd"),
         Some("--verify"|"--verify-hd") if args.len()<=2 => {
             let seconds=args.get(1).map(|x|x.parse::<u64>()).transpose().map_err(|_|"Expected whole seconds")?.unwrap_or(0);
             if seconds>600 {return Err("Choose up to 600 seconds.".into())}
@@ -317,7 +320,7 @@ fn main() -> Result<(), String> {
         None => ui::launch(),
         _ => Err(concat!(
             "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | ",
-            "--capture[-hd] close|object|room|body NEW.ply | --sweep PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
+            "--capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),
     }
