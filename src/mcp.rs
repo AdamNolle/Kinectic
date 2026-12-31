@@ -223,7 +223,7 @@ impl Server {
                 let files = self.files().map_err(server_error)?;
                 page(params, "resources", files, |file| {
                     json!({
-                        "uri": format!("{URI_PREFIX}{file}"), "name": file,
+                        "uri": format!("{URI_PREFIX}{}", file.replace(' ', "%20")), "name": file,
                         "description": "Metric mesh summary", "mimeType": "application/json"
                     })
                 })
@@ -234,8 +234,9 @@ impl Server {
                 let name = uri
                     .strip_prefix(URI_PREFIX)
                     .ok_or_else(|| resource_error(uri))?;
-                let model = self.load(name).map_err(|_| resource_error(uri))?;
-                let text = describe(name, &model).to_string();
+                let name = name.replace("%20", " ");
+                let model = self.load(&name).map_err(|_| resource_error(uri))?;
+                let text = describe(&name, &model).to_string();
                 Ok(json!({"contents":[{"uri":uri, "mimeType":"application/json", "text":text}]}))
             }
             "prompts/list" => Ok(json!({"prompts":[
@@ -547,19 +548,20 @@ fn filename(name: &str, extensions: &[&str]) -> Result<(), String> {
             .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_alphanumeric)
-        || name.ends_with('.')
+        || name.ends_with(['.', ' '])
         || !name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_. ".contains(&byte))
     {
         return Err(
-            "Use a single filename with letters, digits, periods, underscores or hyphens.".into(),
+            "Use a single filename with letters, digits, internal spaces, periods, underscores or hyphens.".into(),
         );
     }
     let base = name
         .split('.')
         .next()
         .unwrap_or_default()
+        .trim_end()
         .to_ascii_uppercase();
     if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (base.len() == 4
@@ -830,9 +832,13 @@ mod tests {
             "NUL.ply",
             "LPT1.ply",
             "foo.ply.",
+            "NUL .ply",
+            "foo.ply ",
+            "foo%20bar.ply",
         ] {
             assert!(filename(name, &["ply"]).is_err(), "{name}");
         }
+        assert!(filename("Room filtered.ply", &["ply"]).is_ok());
         assert!(filename("multi-part_012.PLY", &["ply"]).is_ok());
         let items: Vec<_> = (0..=MAX_RESULTS).map(|i| format!("{i}.ply")).collect();
         let first_page = page(&Value::Null, "scans", items.clone(), Value::String).unwrap();

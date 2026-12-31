@@ -9,7 +9,7 @@ import tempfile
 
 exe = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as folder:
-    scan = "vessel.ply"
+    scan = "test vessel.ply"
     subprocess.run([sys.executable, Path(__file__).with_name("fixture.py"), Path(folder)/scan], check=True)
     requests = []
     def send(method, params, notice=False):
@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as folder:
     send("notifications/initialized", {}, True)
     send("tools/list", {})
     send("resources/list", {})
-    send("resources/read", {"uri":"kinectic://scans/vessel.ply"})
+    send("resources/read", {"uri":"kinectic://scans/test%20vessel.ply"})
     send("prompts/list", {})
     send("prompts/get", {"name":"review_scan","arguments":{"scan":scan}})
     for name, args in [
@@ -44,6 +44,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert len(responses)==len(requests)-1
     for r in responses:
         assert "result" in r and not r["result"].get("isError"),str(r)[:500]
+    assert responses[2]["result"]["resources"][0]["uri"] == "kinectic://scans/test%20vessel.ply"
     tools=responses[1]["result"]["tools"]
     assert len(tools)==9 and all(t["name"]!="capture_scan" for t in tools)
     nearest = responses[-7]["result"]["structuredContent"]

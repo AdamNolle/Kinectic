@@ -40,6 +40,6 @@ The MCP client can also list scan resources and read a mesh summary from `kinect
 
 ## File access
 
-Inputs must be Kinectic binary PLY files up to 128 MiB. Use single names starting with a letter or digit and containing only ASCII letters, digits, periods, underscores, or hyphens. The server operates inside the configured scan directory, rejects symlink inputs, and publishes exports only under new names. Single-file exports and captures require a filesystem that supports hard links so a finished file can be published without replacing an existing path.
+Inputs must be Kinectic binary PLY files up to 128 MiB. Use single names starting with a letter or digit and containing only ASCII letters, digits, internal spaces, periods, underscores, or hyphens. Use normal spaces in tool arguments and `%20` for spaces in resource URIs. The server operates inside the configured scan directory, rejects symlink inputs, and publishes exports only under new names. Single-file exports and captures require a filesystem that supports hard links so a finished file can be published without replacing an existing path.
 
 The server uses local stdio. With capture enabled, WSL can launch the explicitly configured Windows camera bridge. Blender and OpenSCAD setup files are written for you to open separately. When deciding which directory to give an MCP client, account for the mesh data and previews that client can request.
