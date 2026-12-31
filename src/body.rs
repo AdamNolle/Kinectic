@@ -144,7 +144,9 @@ pub fn isolate_handheld(frame: &mut Frame, near: u16, far: u16) -> Result<(), St
     }
 
     let [left, right, top, bottom] = bounds;
-    let pad = sampling * 2;
+    // A narrow hand or strand of hair can fall between the coarse seed rays.
+    // Give full-resolution growth room to follow those measured surfaces.
+    let pad = sampling * 5;
     let [left, right] = [left.saturating_sub(pad), (right + pad).min(frame.width - 1)];
     let [top, bottom] = [
         top.saturating_sub(pad),
@@ -165,12 +167,116 @@ pub fn isolate_handheld(frame: &mut Frame, near: u16, far: u16) -> Result<(), St
                 continue;
             }
             let next = y * frame.width + x;
+            if isolated[next] != 0 {
+                continue;
+            }
+            let Some(next) = foreground_neighbor(frame, i, x, y) else {
+                continue;
+            };
+            let (x, y) = (next % frame.width, next / frame.width);
             let depth = frame.depth[next];
-            if isolated[next] == 0 && depth.abs_diff(isolated[i]) <= 45 && usable(x, y, depth) {
+            if isolated[next] == 0
+                && (left..=right).contains(&x)
+                && (top..=bottom).contains(&y)
+                && usable(x, y, depth)
+            {
                 isolated[next] = depth;
                 fill.push(next);
             }
         }
+    }
+    retain_floor_contacts(frame, near, far, &background, &mut isolated);
+    frame.depth = isolated;
+    Ok(())
+}
+
+/// Recover a partial observation only with support from the existing body surface.
+pub(crate) fn isolate_anchored(
+    frame: &mut Frame,
+    near: u16,
+    far: u16,
+    supported: impl Fn(Vec3) -> bool,
+) -> Result<(), String> {
+    validate_frame(frame, near, far)?;
+    let (width, height) = (frame.width, frame.height);
+    let background = Background::new(frame, near, far);
+    let eligible: Vec<_> = frame
+        .depth
+        .iter()
+        .enumerate()
+        .map(|(i, &depth)| {
+            depth != 0
+                && (near..=far).contains(&depth)
+                && background.contains(camera_point(frame, i % width, i / width, depth))
+        })
+        .collect();
+    let step = width.div_ceil(160);
+    let mut visited = vec![false; frame.depth.len()];
+    let mut isolated = vec![0; frame.depth.len()];
+    let mut component = Vec::new();
+    let mut anchors = Vec::new();
+    for seed in 0..eligible.len() {
+        if !eligible[seed] || visited[seed] {
+            continue;
+        }
+        component.clear();
+        anchors.clear();
+        component.push(seed);
+        visited[seed] = true;
+        let mut cursor = 0;
+        let mut sampled = 0;
+        while let Some(&i) = component.get(cursor) {
+            cursor += 1;
+            let (x, y) = (i % width, i / width);
+            let depth = frame.depth[i];
+            if x % step == 0 && y % step == 0 {
+                sampled += 1;
+                if supported(camera_point(frame, x, y, depth)) {
+                    anchors.push(i);
+                }
+            }
+            for (x, y) in neighbors(x, y, width, height) {
+                let j = y * width + x;
+                if eligible[j] && !visited[j] && frame.depth[j].abs_diff(depth) <= 45 {
+                    visited[j] = true;
+                    component.push(j);
+                }
+            }
+        }
+        if anchors.len() < 8 || anchors.len() * 8 < sampled {
+            continue;
+        }
+        let furthest_depth = anchors.iter().map(|&i| frame.depth[i]).max().unwrap_or(far);
+        let reach = (0.12 * 1000. * frame.fx.min(frame.fy) / f32::from(furthest_depth))
+            .ceil()
+            .clamp(1., 80.) as usize;
+        for &i in &anchors {
+            isolated[i] = frame.depth[i];
+        }
+        let mut cursor = 0;
+        for _ in 0..reach {
+            let front = anchors.len();
+            while cursor < front {
+                let i = anchors[cursor];
+                cursor += 1;
+                for (x, y) in neighbors(i % width, i / width, width, height) {
+                    let j = y * width + x;
+                    if eligible[j]
+                        && isolated[j] == 0
+                        && frame.depth[j].abs_diff(frame.depth[i]) <= 45
+                    {
+                        isolated[j] = frame.depth[j];
+                        anchors.push(j);
+                    }
+                }
+            }
+            if anchors.len() == front {
+                break;
+            }
+        }
+    }
+    if isolated.iter().all(|&depth| depth == 0) {
+        return Err(NO_HANDHELD_SUBJECT.into());
     }
     frame.depth = isolated;
     Ok(())
@@ -195,6 +301,36 @@ fn neighbors(
     .into_iter()
     .map(move |(dx, dy)| (x.wrapping_add_signed(dx), y.wrapping_add_signed(dy)))
     .filter(move |&(x, y)| x < width && y < height)
+}
+
+fn foreground_neighbor(frame: &Frame, from: usize, x: usize, y: usize) -> Option<usize> {
+    let adjacent = y * frame.width + x;
+    let depth = frame.depth[from];
+    let next = frame.depth[adjacent];
+    if next != 0 {
+        return (next.abs_diff(depth) <= 45).then_some(adjacent);
+    }
+    // Kinect can leave several invalid rays at a measured limb transition.
+    // Only cross short gaps and stop at the first recorded depth.
+    let (from_x, from_y) = (from % frame.width, from / frame.width);
+    let dx = x as isize - from_x as isize;
+    let dy = y as isize - from_y as isize;
+    let limit = (0.022 * frame.fx.min(frame.fy) * 1000. / f32::from(depth))
+        .round()
+        .clamp(2., 6.) as isize;
+    for distance in 2..=limit {
+        let x = from_x.wrapping_add_signed(dx * distance);
+        let y = from_y.wrapping_add_signed(dy * distance);
+        if x >= frame.width || y >= frame.height {
+            break;
+        }
+        let i = y * frame.width + x;
+        let next = frame.depth[i];
+        if next != 0 {
+            return (next.abs_diff(depth) <= 30).then_some(i);
+        }
+    }
+    None
 }
 
 fn handheld_candidate(
@@ -257,7 +393,7 @@ fn handheld_candidate(
         || core * 100 < torso_candidates * 8
         || (border_rows > rows / 3 && (left <= 1 || right + 2 >= columns))
         || (fills_rectangle && spans.z < 0.08)
-        || (spans.z > 0.27
+        || ((fills_rectangle || spans.z > 0.27)
             && thin_surface(
                 component.iter().map(|&i| {
                     camera_point(
@@ -363,34 +499,8 @@ fn isolate_at(
             bottom = bottom.max(y);
             left = left.min(x);
             right = right.max(x);
-            for (dx, dy) in [
-                (-1, -1),
-                (0, -1),
-                (1, -1),
-                (-1, 0),
-                (1, 0),
-                (-1, 1),
-                (0, 1),
-                (1, 1),
-            ] {
-                let nx = x.wrapping_add_signed(dx);
-                let ny = y.wrapping_add_signed(dy);
-                if nx >= width || ny >= height {
-                    continue;
-                }
-                let neighbor = ny * width + nx;
-                let (next, tolerance) = if frame.depth[neighbor] == 0 {
-                    // Kinect depth shadows can leave a one-pixel gap along a limb.
-                    let nx = nx.wrapping_add_signed(dx);
-                    let ny = ny.wrapping_add_signed(dy);
-                    if nx >= width || ny >= height {
-                        continue;
-                    }
-                    (ny * width + nx, 45)
-                } else {
-                    (neighbor, 45)
-                };
-                if candidates[next] && frame.depth[next].abs_diff(frame.depth[i]) <= tolerance {
+            for (x, y) in neighbors(x, y, width, height) {
+                if let Some(next) = foreground_neighbor(frame, i, x, y).filter(|&j| candidates[j]) {
                     candidates[next] = false;
                     queue.push(next);
                 }
@@ -426,6 +536,7 @@ fn isolate_at(
             for i in queue {
                 isolated[i] = frame.depth[i];
             }
+            retain_floor_contacts(frame, near, far, background, &mut isolated);
             frame.depth = isolated;
             return Ok(());
         }
@@ -441,6 +552,8 @@ pub fn framing(frame: &Frame) -> Option<&'static str> {
     let top = frame.depth.iter().position(|&d| d != 0)? / frame.width;
     let bottom = frame.depth.iter().rposition(|&d| d != 0)? / frame.width;
     let margin = (frame.height / 60).max(1);
+    let side_margin = (frame.width / 60).max(1);
+    let side_rows = (frame.height / 160).max(2);
     match (top < margin, bottom + margin >= frame.height) {
         (true, true) => Some("Step back until there is space above your head and below your feet."),
         (true, false) => Some("Head near the top edge. Tilt up slightly or step back."),
@@ -451,9 +564,14 @@ pub fn framing(frame: &Frame) -> Option<&'static str> {
         _ if frame
             .depth
             .chunks_exact(frame.width)
-            .filter(|row| row[0] != 0 || row[frame.width - 1] != 0)
-            .count()
-            > frame.height / 24 =>
+            .filter(|row| {
+                row[..side_margin]
+                    .iter()
+                    .chain(&row[frame.width - side_margin..])
+                    .any(|&d| d != 0)
+            })
+            .nth(side_rows - 1)
+            .is_some() =>
         {
             Some("Body near a side edge. Recenter or step back to include the arms.")
         }
@@ -584,10 +702,68 @@ impl Background {
     }
 
     fn contains(&self, point: Vec3) -> bool {
-        self.floor.is_none_or(|plane| plane.distance(point) > 0.018)
-            && self.room.iter().all(|plane| {
-                plane.distance(point).abs() > (0.018 + 0.0015 * point.z * point.z).min(0.048)
-            })
+        self.floor.is_none_or(|plane| plane.distance(point) > 0.018) && self.clear_of_room(point)
+    }
+
+    fn clear_of_room(&self, point: Vec3) -> bool {
+        self.room.iter().all(|plane| {
+            plane.distance(point).abs() > (0.018 + 0.0015 * point.z * point.z).min(0.048)
+        })
+    }
+}
+
+fn retain_floor_contacts(
+    frame: &Frame,
+    near: u16,
+    far: u16,
+    background: &Background,
+    isolated: &mut [u16],
+) {
+    let Some(floor) = background.floor else {
+        return;
+    };
+    let (width, height) = (frame.width, frame.height);
+    let mut edges: Vec<_> = isolated
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &depth)| {
+            (depth != 0 && floor.distance(camera_point(frame, i % width, i / width, depth)) < 0.055)
+                .then_some(i)
+        })
+        .collect();
+    let Some(furthest_depth) = edges.iter().map(|&i| isolated[i]).max() else {
+        return;
+    };
+    let reach = (22. * frame.fx.min(frame.fy) / f32::from(furthest_depth)).clamp(1., 4.) as usize;
+    let mut cursor = 0;
+    for _ in 0..reach {
+        let front = edges.len();
+        while cursor < front {
+            let i = edges[cursor];
+            cursor += 1;
+            for (x, y) in neighbors(i % width, i / width, width, height) {
+                let j = y * width + x;
+                let depth = frame.depth[j];
+                if isolated[j] != 0
+                    || depth == 0
+                    || !(near..=far).contains(&depth)
+                    || depth.abs_diff(isolated[i]) > 30
+                {
+                    continue;
+                }
+                let point = camera_point(frame, x, y, depth);
+                let clearance = floor.distance(point);
+                let noise_margin = (0.007 + 0.0007 * point.z * point.z).min(0.017);
+                if clearance > noise_margin && clearance <= 0.018 && background.clear_of_room(point)
+                {
+                    isolated[j] = depth;
+                    edges.push(j);
+                }
+            }
+        }
+        if edges.len() == front {
+            break;
+        }
     }
 }
 
@@ -694,7 +870,34 @@ fn estimate_floor(frame: &Frame, near: u16, far: u16, torso_depth: u16) -> Optio
             best = Some(plane);
         }
     }
-    best
+    best.map(|plane| {
+        // Center the floor fit on the consensus rays so the retained shoe
+        // edge does not depend on the three random rays that proposed it.
+        let mut normal_matrix = Mat3::ZERO;
+        let mut heights = Vec3::ZERO;
+        for &(p, _) in &points {
+            if plane.distance(p).abs() <= 0.023 {
+                let row = Vec3::new(p.x, p.z, 1.);
+                normal_matrix += Mat3::from_cols(row * row.x, row * row.y, row);
+                heights += row * p.y;
+            }
+        }
+        let fit = normal_matrix.inverse() * heights;
+        let normal = Vec3::new(-fit.x, 1., -fit.y);
+        let length = normal.length();
+        let refined = Floor {
+            normal: normal / length,
+            offset: -fit.z / length,
+        };
+        if refined.normal.x.abs() <= 0.18
+            && refined.normal.y >= 0.85
+            && (0.35..=2.25).contains(&refined.offset)
+        {
+            refined
+        } else {
+            plane
+        }
+    })
 }
 
 pub fn section(model: &Model, fraction: f32) -> Option<Section> {
@@ -946,6 +1149,110 @@ mod tests {
         assert_eq!(frame.depth[62 * 160 + 58], 0);
     }
 
+    fn full_resolution_handheld_person() -> Frame {
+        let (small, person) = handheld_person(0, false);
+        Frame {
+            width: 640,
+            height: 480,
+            depth: (0..480)
+                .flat_map(|y| {
+                    let depth = &small.depth;
+                    let person = &person;
+                    (0..640).map(move |x| {
+                        let i = y / 4 * 160 + x / 4;
+                        if y >= 356 && !person[i] {
+                            (0.84 * 540_000. / (y as f32 - 240.)).round().min(3060.) as u16
+                        } else {
+                            depth[i]
+                        }
+                    })
+                })
+                .collect(),
+            rgb: Vec::new(),
+            color_uv: Vec::new(),
+            fx: small.fx * 4.,
+            fy: small.fy * 4.,
+            cx: small.cx * 4.,
+            cy: small.cy * 4.,
+        }
+    }
+
+    #[test]
+    fn handheld_mask_recovers_thin_surfaces_between_seed_rays() {
+        let mut frame = full_resolution_handheld_person();
+        for y in 35..52 {
+            frame.depth[y * 640 + 349] = 2240;
+        }
+        for y in 174..176 {
+            frame.depth[y * 640 + 436..y * 640 + 440].fill(0);
+            frame.depth[y * 640 + 440..y * 640 + 450].fill(2250);
+            frame.depth[y * 640 + 451..y * 640 + 457].fill(2250);
+        }
+        isolate_handheld(&mut frame, 800, 4000).unwrap();
+        assert_eq!(frame.depth[35 * 640 + 349], 2240);
+        assert_eq!(frame.depth[174 * 640 + 449], 2250);
+        assert_eq!(frame.depth[174 * 640 + 438], 0, "missing rays stay missing");
+        assert_eq!(
+            frame.depth[174 * 640 + 454],
+            0,
+            "recorded background prevents a jump"
+        );
+    }
+
+    #[test]
+    fn warns_when_a_hand_reaches_the_kinect_depth_margin() {
+        let mut frame = full_resolution_handheld_person();
+        isolate_handheld(&mut frame, 800, 4000).unwrap();
+        assert_eq!(framing(&frame), None);
+        for y in 174..177 {
+            frame.depth[y * 640 + 631] = 2250;
+        }
+        assert!(framing(&frame).unwrap().contains("arms"));
+    }
+
+    #[test]
+    fn mask_keeps_measured_shoe_edge_above_floor() {
+        let mut frame = full_resolution_handheld_person();
+        for y in 432..=441 {
+            frame.depth[y * 640 + 321..y * 640 + 346].fill(2230);
+        }
+        let background = Background::new(&frame, 800, 4000);
+        let sole = camera_point(&frame, 330, 440, 2230);
+        assert!(
+            !background.contains(sole),
+            "strict floor margin covers sole"
+        );
+        for isolate in [super::isolate, isolate_handheld] {
+            let mut isolated = frame.clone();
+            isolate(&mut isolated, 800, 4000).unwrap();
+            assert_eq!(isolated.depth[440 * 640 + 330], 2230);
+            assert_eq!(isolated.depth[442 * 640 + 330], 0);
+            assert_eq!(isolated.depth[440 * 640 + 318], 0);
+        }
+    }
+
+    #[test]
+    fn anchored_mask_accepts_partial_subject_and_limits_growth_to_existing_surface() {
+        let mut frame = test_frame();
+        frame.depth.fill(3100);
+        for y in 70..84 {
+            frame.depth[y * 160 + 97..y * 160 + 130].fill(1800);
+            frame.depth[y * 160 + 41..y * 160 + 60].fill(1800);
+        }
+        let original = frame.depth.clone();
+        assert!(isolate_handheld(&mut frame, 800, 4000).is_err());
+        assert!(isolate_anchored(&mut frame, 800, 4000, |_| false).is_err());
+        assert_eq!(frame.depth, original);
+        isolate_anchored(&mut frame, 800, 4000, |point| {
+            (0.25..0.43).contains(&point.x) && (-1.85..-1.75).contains(&point.z)
+        })
+        .unwrap();
+        assert_eq!(frame.depth[77 * 160 + 115], 1800);
+        assert_eq!(frame.depth[77 * 160 + 126], 0, "too far from support");
+        assert_eq!(frame.depth[77 * 160 + 50], 0, "separate foreground");
+        assert_eq!(frame.depth[77 * 160 + 90], 0, "wall");
+    }
+
     #[test]
     fn handheld_mask_rejects_small_foreground_and_vertical_clutter() {
         let mut frame = test_frame();
@@ -1046,6 +1353,20 @@ mod tests {
         assert!(isolate_handheld(&mut frame, 600, 3400).is_err());
         assert!(isolate(&mut frame, 600, 3400).is_err());
         assert_eq!(frame.depth, before);
+    }
+
+    #[test]
+    fn rejects_rectangular_room_fragment_with_moderate_depth_variation() {
+        let mut frame = test_frame();
+        for y in 27..96 {
+            for x in 58..108 {
+                frame.depth[y * 160 + x] =
+                    (2300. / (1. + 0.19 * (x as f32 - frame.cx) / frame.fx)) as u16;
+            }
+        }
+        let original = frame.depth.clone();
+        assert!(isolate_handheld(&mut frame, 800, 4000).is_err());
+        assert_eq!(frame.depth, original);
     }
 
     #[test]

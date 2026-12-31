@@ -221,7 +221,13 @@ impl Room {
         {
             return;
         }
-        let mut job = self.pending.take().unwrap();
+        self.join_save();
+    }
+
+    fn join_save(&mut self) {
+        let Some(mut job) = self.pending.take() else {
+            return;
+        };
         let cancelled = job.cancel.load(Ordering::Relaxed);
         let result = job.thread.take().unwrap().join();
         if cancelled {
@@ -311,11 +317,6 @@ impl Room {
             return false;
         };
         probe.fallback |= fallback;
-        let losses = if self.views < SHORT_ROOM_VIEWS {
-            SHORT_ROOM_LOSSES
-        } else {
-            AUTO_LOSSES
-        };
         if self.staged.is_none() && self.pending.is_none() && probe.views >= 2 {
             let snapshot = volume.snapshot();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -340,21 +341,66 @@ impl Room {
             self.discard_probe();
             return false;
         }
-        let required = if probe.fallback {
-            FALLBACK_VIEWS
-        } else {
-            VERIFIED_VIEWS
-        };
-        if probe.views < required || (!manual && self.failures < losses) || self.staged.is_none() {
+        if !self.verified() || self.staged.is_none() {
             if let Some(pixels) = photo {
-                self.discarded.extend(probe.hold(pixels));
+                self.discarded
+                    .extend(self.probe.as_mut().unwrap().hold(pixels));
                 self.held_photo = true;
             }
             return false;
         }
+        self.commit_handoff(volume)
+    }
+
+    fn verified(&self) -> bool {
+        let losses = if self.views < SHORT_ROOM_VIEWS {
+            SHORT_ROOM_LOSSES
+        } else {
+            AUTO_LOSSES
+        };
+        self.probe.as_ref().is_some_and(|probe| {
+            let required = if probe.fallback {
+                FALLBACK_VIEWS
+            } else {
+                VERIFIED_VIEWS
+            };
+            probe.views >= required && (self.manual || self.failures >= losses)
+        })
+    }
+
+    // Finish may arrive after verification but before the previous mesh reaches
+    // disk. Complete that handoff without requiring one more camera frame.
+    pub fn settle(&mut self, volume: &mut Fusion) -> usize {
+        if self.error.is_some() || !self.verified() {
+            return 0;
+        }
+        self.join_save();
+        if self.error.is_some() {
+            return 0;
+        }
+        if self.staged.is_none() {
+            let Some(folder) = &self.folder else { return 0 };
+            match stage(folder, volume, &AtomicBool::new(false)) {
+                Ok(Some(staged)) => self.staged = Some(staged),
+                Ok(None) => return 0,
+                Err(e) => {
+                    self.error = Some(e);
+                    return 0;
+                }
+            }
+        }
+        let count = self.probe.as_ref().unwrap().views;
+        if self.commit_handoff(volume) {
+            count
+        } else {
+            0
+        }
+    }
+
+    fn commit_handoff(&mut self, volume: &mut Fusion) -> bool {
         // Keep the active tracking volume until both the new anchor and the
         // previous section's destination are ready.
-        let path = section_path(&folder, self.index + 1);
+        let path = section_path(self.folder.as_ref().unwrap(), self.index + 1);
         let staged = self.staged.take().unwrap();
         if let Err(error) = staged.mesh.persist_noclobber(&path) {
             self.error = Some(format!("Could not publish {}. {error}", path.display()));
@@ -477,6 +523,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(4));
         }
         false
+    }
+
+    #[test]
+    fn finish_keeps_a_verified_room_without_another_exposure() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = crate::preset("room").unwrap();
+        let (mut room, mut volume) = tracked_room(dir.path(), settings, SHORT_ROOM_VIEWS);
+        let first = view(2.3, 0.);
+        let mut probe = Probe::seed(&first, settings, false).unwrap();
+        let mut discarded = Vec::new();
+        for _ in 1..VERIFIED_VIEWS {
+            assert!(probe.follow(&first, settings));
+            discarded.extend(probe.hold(Arc::new(vec![[42, 0, 0]])));
+        }
+        assert!(discarded.is_empty());
+        room.probe = Some(probe);
+        room.failures = AUTO_LOSSES - 1;
+        assert_eq!(room.settle(&mut volume), 0);
+        assert_eq!(room.index, 0);
+        room.failures += 1;
+        assert_eq!(room.settle(&mut volume), VERIFIED_VIEWS);
+        assert_eq!(room.take_recovered().len(), VERIFIED_VIEWS - 1);
+        assert_eq!(room.settle(&mut volume), 0);
+        let mut mesh = volume.model();
+        let paths = room.finish(&mut mesh);
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| p.is_file()));
     }
 
     #[test]

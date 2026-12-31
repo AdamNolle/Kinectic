@@ -36,6 +36,37 @@ fn save_mesh(path: &Path, model: &Model, new: bool) -> Result<String, String> {
 }
 
 impl App {
+    pub(super) fn save_smoothed(&mut self) {
+        use crate::smooth::Profile;
+        let profile = [Profile::Object, Profile::Body, Profile::Room][self.smooth_profile];
+        let stem = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem()?.to_str())
+            .unwrap_or("scan");
+        let root = scan_dir();
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_directory(&root)
+            .set_file_name(suggested_name(&root, &format!("{stem}-smooth"), "ply"))
+            .add_filter("Color mesh", &["ply"])
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("ply");
+        }
+        let model = self.model.clone();
+        let rotation = self.display_rotation();
+        let (tx, rx) = mpsc::channel();
+        self.writing = Some(rx);
+        self.notice = "Smoothing a separate copy…".into();
+        std::thread::spawn(move || {
+            let copy = crate::upright::oriented(&model, rotation).into_owned();
+            let _ = tx.send(crate::smooth::save(profile, copy, &path));
+        });
+    }
+
     pub(super) fn save_person(&mut self) {
         let path = crate::library::sessions().join(format!("Body-{}.ply", timestamp()));
         self.write_mesh(path, true, true);

@@ -315,6 +315,7 @@ struct App {
     selected_photo: usize,
     review_photo: Option<TextureHandle>,
     writing: Option<Reply>,
+    smooth_profile: usize,
     photo: Option<TextureHandle>,
     anchor: Option<TextureHandle>,
     anchored_at: usize,
@@ -467,6 +468,7 @@ impl App {
             selected_photo: 0,
             review_photo: None,
             writing: None,
+            smooth_profile: 0,
             photo: None,
             anchor: None,
             anchored_at: 0,
@@ -813,6 +815,13 @@ impl App {
         self.focus_uv = None;
     }
     fn review(&mut self, m: Model) {
+        self.smooth_profile = if self.settings.body {
+            1
+        } else if self.profile == 1 {
+            2
+        } else {
+            0
+        };
         self.history.clear();
         self.finish_recording();
         self.surface = None;
@@ -2172,7 +2181,7 @@ impl App {
                     });
                 } else if self.recovered.is_empty() {
                     let room = ui.button("Recover room sections")
-                        .on_hover_text("Rebuild separate sections from recorded color and depth at 10 mm voxel spacing.")
+                        .on_hover_text("Rebuild room sections at 10 mm. Retry overlapping close views as separate 4 mm detail meshes.")
                         .clicked();
                     let body = ui.button("Recover person")
                         .on_hover_text("Recheck recorded handheld views for a centered person. Save a new mesh in Kinectic Sessions.")
@@ -2592,6 +2601,13 @@ impl App {
             if self.writing.is_none() && action(ui, "Save mesh…", true) {
                 self.save(ext)
             }
+            ui.collapsing("Smooth a copy", |ui| {
+                segments(ui, &mut self.smooth_profile, &["Object", "Person", "Room"]);
+                note(ui, "Reduces surface ripples. Check dimensions against the original before fitting parts.");
+                if self.writing.is_none() && action(ui, "Save smoothed PLY…", false) {
+                    self.save_smoothed();
+                }
+            });
             if self.photos.ready() && self.writing.is_none() {
                 if action(ui, "Save mesh with HD photos…", false) {
                     self.save_photo_project();

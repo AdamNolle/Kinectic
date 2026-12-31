@@ -272,7 +272,7 @@ pub(crate) fn develop(path: &Path, dest: &Path, voxel: f32) -> Result<(), String
     config.voxel = voxel;
     let mut volume = crate::fusion::Fusion::new(voxel);
     let mut accepted = 0;
-    let mut skipped = 0;
+    let mut skipped: usize = 0;
     let mut previous = None;
     let mut anchored = false;
     let mut interrupted = false;
@@ -332,6 +332,9 @@ pub(crate) fn develop(path: &Path, dest: &Path, voxel: f32) -> Result<(), String
             skipped += 1;
         }
     }
+    let settled = room.settle(&mut volume);
+    accepted += settled;
+    skipped = skipped.saturating_sub(settled);
     let mut model = volume.model();
     let paths = room.finish(&mut model);
     if let Some(error) = room.error {

@@ -12,6 +12,7 @@ const HEIGHT: usize = 480;
 const MAX_VIEW_COUNT: usize = 100_000;
 const MAX_METADATA_BYTES: u64 = 16 * 1024;
 const MAX_PNG_BYTES: u64 = 8 * 1024 * 1024;
+const RECOVERY_GAP_VIEWS: usize = 3;
 
 pub fn rebuild(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String> {
     run(folder, output, voxel_mm, Replay::Room)
@@ -169,88 +170,174 @@ pub fn recover(folder: &Path, output: &Path, voxel_mm: f32) -> Result<Vec<PathBu
     }
     let views = view_directories(folder)?;
     fs::create_dir(output).map_err(|e| format!("Create new section folder: {e}"))?;
-    let mut sections = Vec::new();
-    let mut skipped = Vec::new();
-    let mut files = Vec::new();
-    let mut index = 0;
-    while index < views.len() {
-        let mut fusion = Fusion::new(voxel_mm);
-        let mut poses = Vec::new();
-        let mut previous = None;
-        let mut gap = None;
-        let mut unreadable = Vec::new();
-        while index < views.len() {
-            let view = &views[index];
-            let name = view.file_name().unwrap().to_string_lossy();
-            let frame = match load_view(view, true) {
-                Ok((frame, _)) => frame,
-                Err(e) => {
-                    unreadable.push((index, serde_json::json!({"view":name,"error":e})));
-                    index += 1;
-                    continue;
-                }
-            };
-            match crate::capture::track(&mut fusion, previous.as_ref(), &frame, 700, 4000) {
-                Ok(()) => {
-                    if let Some((_, miss)) = gap.take() {
-                        skipped.push(miss);
-                    }
-                    poses.push(serde_json::json!({"view":name,"camera_position_m":fusion.position(),"forward":fusion.orientation(),"up":fusion.up()}));
-                    previous = Some(frame);
-                }
-                Err(e) => {
-                    let miss = serde_json::json!({"view":name,"error":e});
-                    if previous.is_none() {
-                        skipped.push(miss);
-                    } else if let Some((retry, _)) = gap.take() {
-                        index = retry;
-                        break;
-                    } else if index + 1 == views.len() {
-                        break;
-                    } else {
-                        gap = Some((index, miss));
-                    }
-                }
-            }
-            index += 1;
+    let mut report = Recovery::default();
+    report.track_sections(&views, output, voxel_mm, false)?;
+
+    // A close inspection can leave the whole image outside the room range.
+    // Retry only rejected runs, keeping their coordinate systems independent.
+    let rejected: std::collections::HashSet<_> = report
+        .skipped
+        .iter()
+        .filter_map(|e| e["view"].as_str().map(str::to_owned))
+        .collect();
+    let mut details = Recovery::default();
+    for run in views.split(|p| {
+        !p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| rejected.contains(s))
+    }) {
+        if run.len() >= 2 {
+            details.track_sections(run, output, voxel_mm.min(4.), true)?;
         }
-        if let Some((retry, _)) = gap {
-            index = retry;
-        }
-        skipped.extend(
-            unreadable
-                .into_iter()
-                .filter(|(id, _)| *id < index)
-                .map(|(_, e)| e),
-        );
-        if poses.is_empty() {
-            continue;
-        }
-        let model = fusion.model();
-        let filename = format!("Section-{:03}.ply", sections.len() + 1);
-        let triangles = model.indices.len() / 3;
-        let path = output.join(&filename);
-        if triangles > 0 {
-            export::save_new(&path, &model).map_err(|e| format!("Save recovered section: {e}"))?;
-            files.push((triangles, path));
-        }
-        eprintln!(
-            "{}: {} views, {} triangles, processed {}/{}",
-            filename,
-            poses.len(),
-            triangles,
-            index,
-            views.len()
-        );
-        sections.push(serde_json::json!({"file":(triangles>0).then_some(filename),"triangles":triangles,"views":poses}));
     }
+    let restored: std::collections::HashSet<_> = details
+        .sections
+        .iter()
+        .filter_map(|s| s["views"].as_array())
+        .flatten()
+        .filter_map(|v| v["view"].as_str())
+        .collect();
+    report
+        .skipped
+        .retain(|v| !v["view"].as_str().is_some_and(|s| restored.contains(s)));
+    report.sections.extend(details.sections);
+    report.files.extend(details.files);
+    let Recovery {
+        sections,
+        skipped,
+        mut files,
+    } = report;
     let manifest = serde_json::json!({"voxel_mm":voxel_mm,"sections":sections,"skipped":skipped,"total":views.len()});
     fs::write(output.join("sections.json"), manifest.to_string()).map_err(|e| e.to_string())?;
     if files.is_empty() {
-        return Err("No room surfaces found between 0.7 and 4 m.".into());
+        return Err("No usable room surface or overlapping close views found.".into());
     }
     files.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
     Ok(files.into_iter().map(|(_, path)| path).collect())
+}
+
+#[derive(Default)]
+struct Recovery {
+    sections: Vec<Value>,
+    skipped: Vec<Value>,
+    files: Vec<(usize, PathBuf)>,
+}
+
+impl Recovery {
+    fn track_sections(
+        &mut self,
+        views: &[PathBuf],
+        output: &Path,
+        voxel_mm: f32,
+        close: bool,
+    ) -> Result<(), String> {
+        let Self {
+            sections,
+            skipped,
+            files,
+        } = self;
+        let (near, far, label) = if close {
+            (450, 699, "Detail")
+        } else {
+            (700, 4000, "Section")
+        };
+        let mut index = 0;
+        while index < views.len() {
+            let mut fusion = Fusion::new(voxel_mm);
+            let mut poses = Vec::new();
+            let mut previous = None;
+            let mut gap = Vec::new();
+            let mut unreadable = Vec::new();
+            while index < views.len() {
+                let view = &views[index];
+                let name = view.file_name().unwrap().to_string_lossy();
+                let frame = match load_view(view, true) {
+                    Ok((frame, _)) => frame,
+                    Err(e) => {
+                        unreadable.push((index, serde_json::json!({"view":name,"error":e})));
+                        index += 1;
+                        continue;
+                    }
+                };
+                // Require at least 2% coverage before trying the short range.
+                if close
+                    && frame
+                        .depth
+                        .iter()
+                        .step_by(16)
+                        .filter(|&&d| (near..=far).contains(&d))
+                        .count()
+                        < WIDTH * HEIGHT / 16 / 50
+                {
+                    index += 1;
+                    if previous.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                match crate::capture::track(&mut fusion, previous.as_ref(), &frame, near, far) {
+                    Ok(()) => {
+                        skipped.extend(gap.drain(..).map(|(_, miss)| miss));
+                        poses.push(serde_json::json!({"view":name,"camera_position_m":fusion.position(),"forward":fusion.orientation(),"up":fusion.up()}));
+                        previous = Some(frame);
+                    }
+                    Err(e) => {
+                        let miss = serde_json::json!({"view":name,"error":e});
+                        if previous.is_none() {
+                            skipped.push(miss);
+                        } else {
+                            // Keep trying the last good pose through a brief pan. If
+                            // tracking stays lost, replay the gap in a new section.
+                            gap.push((index, miss));
+                            if gap.len() > RECOVERY_GAP_VIEWS {
+                                break;
+                            }
+                        }
+                    }
+                }
+                index += 1;
+            }
+            if let Some((retry, _)) = gap.first() {
+                index = *retry;
+            }
+            skipped.extend(
+                unreadable
+                    .into_iter()
+                    .filter(|(id, _)| *id < index)
+                    .map(|(_, e)| e),
+            );
+            if poses.is_empty() || (close && poses.len() < 2) {
+                continue;
+            }
+            let model = fusion.model();
+            let filename = format!("{label}-{:03}.ply", sections.len() + 1);
+            let triangles = model.indices.len() / 3;
+            if triangles == 0 {
+                skipped.extend(poses.iter().map(|p| {
+                    serde_json::json!({
+                        "view": p["view"], "error": "No surface at the selected voxel spacing."
+                    })
+                }));
+                continue;
+            }
+            let path = output.join(&filename);
+            export::save_new(&path, &model).map_err(|e| format!("Save recovered section: {e}"))?;
+            files.push((triangles, path));
+            eprintln!(
+                "{}: {} views, {} triangles, processed {}/{}",
+                filename,
+                poses.len(),
+                triangles,
+                index,
+                views.len()
+            );
+            sections.push(serde_json::json!({
+                "file": filename, "triangles": triangles, "views": poses,
+                "voxel_mm": voxel_mm, "range_mm": [near, far]
+            }));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn view_directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
@@ -971,6 +1058,94 @@ mod tests {
             .vertices
             .iter()
             .all(|v| (v.position[2] + 1.6).abs() < 0.05));
+    }
+
+    #[test]
+    fn a_room_return_after_two_rejected_views_keeps_its_coordinate_system() {
+        let (_temp, meshes, report) = room_return(false);
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(report["sections"].as_array().unwrap().len(), 1);
+        assert_eq!(report["sections"][0]["views"][0]["view"], "view-000001");
+        assert_eq!(report["sections"][0]["views"][1]["view"], "view-000004");
+        assert_eq!(report["skipped"][0]["view"], "view-000002");
+        assert_eq!(report["skipped"][1]["view"], "view-000003");
+    }
+
+    #[test]
+    fn overlapping_close_views_recover_separately_without_splitting_the_room() {
+        let (_temp, meshes, report) = room_return(true);
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(report["skipped"], serde_json::json!([]));
+        let parts = &report["sections"];
+        assert_eq!(parts[0]["views"][1]["view"], "view-000004");
+        assert_eq!(parts[1]["file"], "Detail-001.ply");
+        assert_eq!(parts[1]["views"][0]["view"], "view-000002");
+        assert_eq!(parts[1]["views"][1]["view"], "view-000003");
+        assert_eq!(parts[1]["voxel_mm"], 4.0);
+        for path in meshes {
+            let is_detail = path.ends_with("Detail-001.ply");
+            let model = export::load(&path).unwrap();
+            assert!(!model.indices.is_empty());
+            assert!(model
+                .vertices
+                .iter()
+                .all(|v| (v.position[2] > -0.70) == is_detail));
+        }
+    }
+
+    fn room_return(close: bool) -> (tempfile::TempDir, Vec<PathBuf>, Value) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let mut archive = Archive::start(&root).unwrap();
+        let corner: Vec<_> = (0..WIDTH * HEIGHT)
+            .map(|i| {
+                let x = (i % WIDTH) as f32 - 320.;
+                let y = (i / WIDTH) as f32 - 240.;
+                let side = if x < 0. {
+                    -0.54 * 580. / x
+                } else {
+                    f32::INFINITY
+                };
+                let floor = if y > 0. {
+                    0.48 * 580. / y
+                } else {
+                    f32::INFINITY
+                };
+                (1.6_f32.min(side).min(floor) * 1000.).round() as u16
+            })
+            .collect();
+        let turned = if close {
+            corner.iter().map(|&d| (d * 2 / 5).max(460)).collect()
+        } else {
+            vec![3150; WIDTH * HEIGHT]
+        };
+        let color = Arc::new(vec![[80, 92, 126]; WIDTH * HEIGHT]);
+        for (index, depth) in [&corner, &turned, &turned, &corner].into_iter().enumerate() {
+            archive.submit(Photo {
+                frame: index + 1,
+                pixels: Arc::clone(&color),
+                observation: Arc::new(Frame {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    depth: depth.clone(),
+                    rgb: color.as_ref().clone(),
+                    color_uv: Vec::new(),
+                    fx: 580.,
+                    fy: 580.,
+                    cx: 320.,
+                    cy: 240.,
+                }),
+                position: [0.; 3],
+                forward: [0., 0., -1.],
+                up: [0., 1., 0.],
+            });
+        }
+        archive.finish().unwrap();
+        let output = temp.path().join("sections");
+        let meshes = recover(&root, &output, 20.).unwrap();
+        let report: Value =
+            serde_json::from_slice(&fs::read(output.join("sections.json")).unwrap()).unwrap();
+        (temp, meshes, report)
     }
 
     #[test]

@@ -1174,8 +1174,58 @@ impl Fusion {
     ) -> Result<(), String> {
         let settings = crate::preset("body")?;
         let pose = Self::recorded_pose(position, forward, up)?;
-        crate::body::isolate_handheld(frame, settings.near, settings.far)?;
+        self.mask_body(frame, settings.near, settings.far, pose)?;
         self.integrate_masked(frame, pose, settings.near, settings.far, true)
+    }
+
+    pub(crate) fn mask_tracked_body(
+        &self,
+        scene: &Self,
+        frame: &mut Frame,
+        near: u16,
+        far: u16,
+    ) -> Result<(), String> {
+        debug_assert!(scene.tracking_only && scene.accepted > 0);
+        self.mask_body(frame, near, far, scene.pose)
+    }
+
+    fn mask_body(&self, frame: &mut Frame, near: u16, far: u16, pose: Pose) -> Result<(), String> {
+        if let Err(error) = crate::body::isolate_handheld(frame, near, far) {
+            // A cropped limb cannot establish a new subject on its own.
+            if self.blocks.is_empty() {
+                return Err(error);
+            }
+            crate::body::isolate_anchored(frame, near, far, |point| {
+                let world = pose.rotation * Vec3::from(point.to_array()) + pose.translation.vector;
+                self.near_body_surface(world)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn near_body_surface(&self, point: Vec3) -> bool {
+        // Query the measured zero crossing, not just the allocation of a sparse block.
+        let center: Grid = point.map(|v| (v / self.voxel).floor() as i32).into();
+        let stride = (0.012 / self.voxel).round().max(1.) as i32;
+        for z in [0, -stride, stride] {
+            for y in [0, -stride, stride] {
+                for x in [0, -stride, stride] {
+                    let grid = add(center, [x, y, z]);
+                    let key = grid.map(|v| v.div_euclid(BLOCK));
+                    if let Some(block) = self.blocks.get(&key) {
+                        let sample = block[block_index(grid.map(|v| v.rem_euclid(BLOCK)))];
+                        if sample.weight > 0.
+                            && sample.distance.abs() * 3. * self.voxel <= 0.012
+                            && (world_position(grid, self.voxel) - point).norm_squared()
+                                < 0.03_f32.powi(2)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn recorded_pose(position: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> Result<Pose, String> {
@@ -1771,6 +1821,22 @@ fn preview_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_support_requires_measured_depth_even_inside_a_known_block() {
+        let mut volume = Fusion::new(6.);
+        let grid = [-2, 3, -125];
+        let position = world_position(grid, volume.voxel);
+        let key = grid.map(|v| v.div_euclid(BLOCK));
+        let block = volume
+            .blocks
+            .entry(key)
+            .or_insert_with(|| Arc::new([Voxel::default(); VOXELS_PER_BLOCK]));
+        Arc::make_mut(block)[block_index(grid.map(|v| v.rem_euclid(BLOCK)))].update(0.1, 1., None);
+        assert!(volume.near_body_surface(position));
+        assert!(!volume.near_body_surface(position + Vec3::z() * 0.045));
+        assert!(!volume.near_body_surface(world_position([-8, 3, -125], volume.voxel)));
+    }
 
     fn scene(pose: Pose, corners: bool) -> Frame {
         let width = 128;

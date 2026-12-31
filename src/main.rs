@@ -84,6 +84,7 @@ mod sections;
 mod sensor_session;
 #[cfg(test)]
 mod sim_subjects;
+mod smooth;
 mod solo;
 mod solo_fit;
 mod studio;
@@ -347,6 +348,7 @@ fn verify_stream(hd: bool, seconds: u64, motor: Option<i32>) -> Result<(), Strin
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--smooth") if args.len()==4 => smooth::file(smooth::Profile::parse(&args[1])?,Path::new(&args[2]),Path::new(&args[3])),
         Some("--photo-4k") if args.len()==5 => render::photographic(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Invalid section")?,Path::new(&args[4])),
         Some("--level") if args.len()==3 => upright::save_level(Path::new(&args[1]),Path::new(&args[2])),
         Some("--slideshow") if args.len()>=3 => render::slideshow(Path::new(&args[1]), &args[2..]),
@@ -423,7 +425,7 @@ fn main() -> Result<(), String> {
         Some("--benchmark") if args.len() == 2 => ui::launch(),
         None => ui::launch(),
         _ => Err(concat!(
-            "Usage: kinectic [--record-raw SECONDS FILE.kraw | --verify-raw SECONDS | --develop-raw FILE.kraw FOLDER VOXEL_MM | --raw-photo FILE.kraw NUMBER FILE.png | --device-info | --firmware-info | --probe | --probe-hd | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
+            "Usage: kinectic [--smooth body|room|object INPUT.ply NEW.ply | --record-raw SECONDS FILE.kraw | --verify-raw SECONDS | --develop-raw FILE.kraw FOLDER VOXEL_MM | --raw-photo FILE.kraw NUMBER FILE.png | --device-info | --firmware-info | --probe | --probe-hd | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
             "--photo-4k SCAN.ply RECORDING SECTION NEW_DIRECTORY | --level ROOM.ply NEW.ply | --slideshow NEW_DIRECTORY PLY... | --stack-color RECORDING VIEW NEW.png | --recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --rebuild-body RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),

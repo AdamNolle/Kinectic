@@ -429,7 +429,9 @@ impl SubjectTracker {
             result
         };
         crop(frame, s);
-        let mask = if s.body {
+        let mask = if s.body && tracked.is_ok() {
+            volume.mask_tracked_body(&self.scene, frame, s.near, s.far)
+        } else if s.body {
             body::isolate_handheld(frame, s.near, s.far)
         } else {
             crate::detail::isolate(frame, s.near, s.far)
@@ -767,8 +769,23 @@ impl Camera {
                         let _ = preview.join();
                     }
                     staged.lock().unwrap().take();
+                    if room.settle(&mut fusion) > 0 {
+                        let mut writer = recorder.lock().unwrap();
+                        for mut photo in room.take_recovered() {
+                            good += 1;
+                            rejected -= 1;
+                            photo.frame = good;
+                            if let Some(writer) = writer.as_mut() {
+                                writer.submit_section(photo, room.index);
+                            }
+                        }
+                        section_index.store(room.index, Ordering::Release);
+                    }
                     let returns = fusion.revisits;
                     let refinements = fusion.refinements;
+                    let skipped_foreground = fusion.skipped_foreground;
+                    let position = fusion.position();
+                    let forward = fusion.orientation();
                     let mut m = fusion.model();
                     let paths = room.finish(&mut m);
                     let abandoned = room.take_discarded();
@@ -795,11 +812,11 @@ impl Camera {
                         section_error: room.error.take(),
                         revisits: returns,
                         refinements,
-                        skipped_foreground: fusion.skipped_foreground,
+                        skipped_foreground,
                         live_edges: None,
                         map: None,
-                        position: fusion.position(),
-                        forward: fusion.orientation(),
+                        position,
+                        forward,
                         coverage: 0.,
                         sequence,
                         model: ok.then_some(m),
@@ -889,6 +906,7 @@ impl Camera {
                     if mask.is_ok() {
                         center = torso_depth(&f);
                     } else {
+                        center = None;
                         f.depth.fill(0);
                     }
                     mask

@@ -68,8 +68,10 @@ impl Guide {
                     _ => "In range",
                 }
             }
+        } else if body_scan {
+            "Find the torso"
         } else {
-            "No depth reading"
+            "No center depth"
         };
         ui.horizontal(|ui| {
             let value =
@@ -94,6 +96,12 @@ impl Guide {
             ui.painter().circle_filled(center, 5., LILAC);
         }
         response.on_hover_text(format!("Depth limits  {}–{} mm. Sample spacing estimates the width of one depth pixel on a flat surface facing the camera. It does not describe measurement accuracy.",settings.near, settings.far));
+        if range.is_none() && settings.detail {
+            note(
+                ui,
+                "Center a matte area. Back up slightly or change the viewing angle.",
+            );
+        }
         if let Some(d) = range.filter(|_| self.fx > 0.) {
             if body_scan && self.vertical_span.is_finite() && self.vertical_span > 0. {
                 let height = f32::from(d) * 0.001 * self.vertical_span;
