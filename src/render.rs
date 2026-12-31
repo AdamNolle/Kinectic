@@ -33,7 +33,7 @@ pub struct Renderer {
     vbo: glow::Buffer,
     ibo: glow::Buffer,
     gaps_ibo: glow::Buffer,
-    rgbd: [glow::Texture; 2],
+    rgbd: [glow::Texture; 4],
     observation: Weak<crate::Frame>,
     generation: u64,
     gaps_generation: Option<(u64, Weak<Vec<u32>>)>,
@@ -73,7 +73,12 @@ impl Renderer {
             vbo,
             ibo,
             gaps_ibo,
-            rgbd: [gl.create_texture()?, gl.create_texture()?],
+            rgbd: [
+                gl.create_texture()?,
+                gl.create_texture()?,
+                gl.create_texture()?,
+                gl.create_texture()?,
+            ],
             observation: Weak::new(),
             generation: u64::MAX,
             gaps_generation: None,
@@ -146,26 +151,49 @@ impl Scene {
                 if let Some(p) = projection {
                     let f = &p.observation;
                     let upload = !Weak::ptr_eq(&r.observation, &Arc::downgrade(f));
-                    for (unit, tex) in r.rgbd.iter().enumerate() {
+                    let hd = f.color_uv.len() == 640 * 480
+                        && p.pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT;
+                    gl.uniform_1_i32(loc("native_hd").as_ref(), i32::from(hd));
+                    gl.uniform_1_i32(loc("camera_uv").as_ref(), 2);
+                    gl.uniform_1_i32(loc("camera_original").as_ref(), 3);
+                    for (unit, tex) in r.rgbd.iter().take(if hd { 4 } else { 2 }).enumerate() {
                         gl.active_texture(glow::TEXTURE0 + unit as u32);
                         gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
                         if upload {
-                            let (internal, format, kind, bytes, filter) = if unit == 0 {
-                                (
+                            let (internal, format, kind, bytes, filter) = match unit {
+                                0 => (
                                     glow::RGB8,
                                     glow::RGB,
                                     glow::UNSIGNED_BYTE,
                                     bytemuck::cast_slice(&f.rgb),
                                     glow::LINEAR,
-                                )
-                            } else {
-                                (
+                                ),
+                                1 => (
                                     glow::R16,
                                     glow::RED,
                                     glow::UNSIGNED_SHORT,
                                     bytemuck::cast_slice(&f.depth),
                                     glow::NEAREST,
-                                )
+                                ),
+                                2 => (
+                                    glow::RG16,
+                                    glow::RG,
+                                    glow::UNSIGNED_SHORT,
+                                    bytemuck::cast_slice(&f.color_uv),
+                                    glow::LINEAR,
+                                ),
+                                _ => (
+                                    glow::RGB8,
+                                    glow::RGB,
+                                    glow::UNSIGNED_BYTE,
+                                    bytemuck::cast_slice(&p.pixels),
+                                    glow::LINEAR,
+                                ),
+                            };
+                            let (width, height) = if unit == 3 {
+                                (crate::hires::WIDTH as i32, crate::hires::HEIGHT as i32)
+                            } else {
+                                (640, 480)
                             };
                             for target in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
                                 gl.tex_parameter_i32(glow::TEXTURE_2D, target, filter as i32);
@@ -174,8 +202,8 @@ impl Scene {
                                 glow::TEXTURE_2D,
                                 0,
                                 internal as i32,
-                                640,
-                                480,
+                                width,
+                                height,
                                 0,
                                 format,
                                 kind,
@@ -253,7 +281,12 @@ impl Scene {
                     }
                 }
                 if projection.is_some() {
-                    for unit in [glow::TEXTURE1, glow::TEXTURE0] {
+                    for unit in [
+                        glow::TEXTURE3,
+                        glow::TEXTURE2,
+                        glow::TEXTURE1,
+                        glow::TEXTURE0,
+                    ] {
                         gl.active_texture(unit);
                         gl.bind_texture(glow::TEXTURE_2D, None);
                     }
@@ -313,6 +346,29 @@ impl Orbit {
         self.center = (bounds[0] + bounds[1]) * 0.5;
         let d = bounds[1] - bounds[0];
         self.scale = 1.68 / d.y.max(d.x / aspect).max(0.05);
+    }
+    /// Keep the expanding scan inside the orbit view without changing its rotation.
+    /// Zoom out immediately when the bounds grow, ease recentering to avoid jitter.
+    pub fn follow(&mut self, [low, high]: [Vec3; 2], aspect: f32, first: bool) {
+        if !low.is_finite() || !high.is_finite() || !aspect.is_finite() || aspect <= 0. {
+            return;
+        }
+        self.pan = Vec2::ZERO;
+        let center = (low + high) * 0.5;
+        self.center = if first {
+            center
+        } else {
+            self.center.lerp(center, 0.23)
+        };
+        let rotate =
+            glam::Mat3::from_rotation_x(self.pitch) * glam::Mat3::from_rotation_y(self.yaw);
+        let half = (high - low) * 0.5;
+        let radius = rotate.x_axis.abs() * half.x
+            + rotate.y_axis.abs() * half.y
+            + rotate.z_axis.abs() * half.z
+            + (rotate * (center - self.center)).abs();
+        let fit = 0.84 / radius.y.max(radius.x / aspect).max(0.025);
+        self.scale = if first { fit } else { self.scale.min(fit) };
     }
     pub fn transform(&self, rect: Rect) -> Mat4 {
         Mat4::from_translation(Vec3::new(
@@ -396,6 +452,30 @@ mod tests {
             ..Model::default()
         };
         assert_eq!(open_edges(&model), vec![0, 1, 0, 2, 1, 3, 2, 3]);
+    }
+
+    #[test]
+    fn growing_bounds_fit_after_a_pan_and_rotation() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(570., 730.));
+        let mut orbit = Orbit {
+            yaw: 0.6,
+            pitch: 0.2,
+            ..Orbit::default()
+        };
+        orbit.follow([-Vec3::ONE, Vec3::ONE], rect.aspect_ratio(), true);
+        let original = orbit.scale;
+        let end = Vec3::new(4., 2., 1.);
+        orbit.follow([-Vec3::ONE, end], rect.aspect_ratio(), false);
+        assert!(orbit.scale < original);
+        for x in [-1., end.x] {
+            for y in [-1., end.y] {
+                for z in [-1., end.z] {
+                    assert!(
+                        rect.contains(project(orbit.transform(rect), rect, Vec3::new(x, y, z)).0)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

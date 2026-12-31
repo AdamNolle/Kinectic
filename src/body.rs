@@ -424,6 +424,7 @@ mod tests {
 
     fn test_frame() -> Frame {
         Frame {
+            color_uv: Vec::new(),
             width: 160,
             height: 120,
             depth: vec![0; 160 * 120],

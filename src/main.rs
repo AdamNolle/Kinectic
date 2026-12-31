@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub struct Frame {
+    pub color_uv: Vec<[u16; 2]>,
     pub width: usize,
     pub height: usize,
     pub depth: Vec<u16>,
@@ -53,11 +54,13 @@ mod detail;
 mod export;
 mod hires;
 mod library;
+mod material;
 mod mcp;
 mod motor;
 mod photos;
 mod pixels;
 mod render;
+mod replay;
 mod studio;
 mod sweep;
 mod tilt_scan;
@@ -181,11 +184,22 @@ fn capture_with_settings(path: &Path, s: Settings, hd: bool) -> Result<String, S
     ))
 }
 fn verify(hd: bool, seconds: u64) -> Result<(), String> {
+    verify_stream(hd, seconds, None)
+}
+fn verify_stream(hd: bool, seconds: u64, motor: Option<i32>) -> Result<(), String> {
+    let mut moves = [3, 6, 3, 0, -3, -6, -3, 0]
+        .into_iter()
+        .enumerate()
+        .peekable();
     let settings = preset("room")?;
     let camera = capture::Camera::interactive(settings, hd);
     let mut tracking = std::time::Instant::now();
     let mut elapsed = std::time::Duration::ZERO;
     let mut live = 0;
+    let mut last_second = 0;
+    let mut max_gap = 0;
+    let mut streak = 0;
+    let mut prev_good = 0;
     let mut photos = 0;
     let start = std::time::Instant::now();
     let mut step = 0;
@@ -219,6 +233,37 @@ fn verify(hd: bool, seconds: u64) -> Result<(), String> {
         let update = camera.latest.lock().unwrap().take();
         if let Some(u) = update {
             use capture::Mode::*;
+            if step == 2 && u.mode == Fuse {
+                if let Some(start_angle) = motor {
+                    if moves
+                        .peek()
+                        .is_some_and(|(i, _)| tracking.elapsed().as_secs() >= (*i as u64 + 1) * 8)
+                    {
+                        let (_, step) = moves.next().unwrap();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        camera.tilt(start_angle + step, tx);
+                        let angle = rx
+                            .recv_timeout(std::time::Duration::from_secs(14))
+                            .map_err(|_| "Motor did not respond.")??;
+                        println!(
+                            "Requested {} degrees, measured {angle:.1}",
+                            start_angle + step
+                        );
+                    }
+                }
+                if u.good == prev_good {
+                    streak += 1;
+                } else {
+                    streak = 0;
+                }
+                prev_good = u.good;
+                max_gap = max_gap.max(streak);
+                let elapsed = tracking.elapsed().as_secs();
+                if elapsed != last_second {
+                    last_second = elapsed;
+                    println!("{}s tracked {} rejected {} valid {:.1}% center {:?} max reject streak {} {}",elapsed,u.good,u.rejected,u.coverage*100.,u.center,max_gap,u.message);
+                }
+            }
             let next = match (step, u.mode) {
                 (0, Live) => Burst,
                 (1, Review) => {
@@ -234,7 +279,8 @@ fn verify(hd: bool, seconds: u64) -> Result<(), String> {
                 (2, Fuse)
                     if (tracking.elapsed().as_secs() >= seconds
                         && ((u.good >= 28 && live >= 2) || u.good > 130))
-                        || u.rejected > 45 =>
+                        || (seconds == 0 && u.rejected > 45)
+                        || (seconds > 0 && tracking.elapsed().as_secs() >= seconds) =>
                 {
                     println!(
                         "Tracked {} frames, rejected {}. {}",
@@ -259,7 +305,7 @@ fn verify(hd: bool, seconds: u64) -> Result<(), String> {
                     if live < 2 || photos < 2 {
                         return Err("Missing live mesh or RGB updates.".into());
                     }
-                    if u.good < 2 || elapsed.as_secs() < seconds {
+                    if u.good < 2 || elapsed.as_secs() < seconds || u.rejected > u.good / 4 {
                         return Err("No multi-view tracking.".into());
                     }
                     return Ok(());
@@ -284,6 +330,15 @@ fn main() -> Result<(), String> {
         Some("--bridge-stdio") if args.len() == 1 || (args.len() == 2 && args[1] == "hd") => {
             bridge::serve(args.len() == 2)
         }
+        Some("--verify-tilt-hd"|"--verify-tilt") if args.len()==1=>{
+            let initial=motor::read()?.round() as i32;
+            if initial.abs()>17 {return Err("Level the camera for this test.".into())}
+            let result=verify_stream(args[0]=="--verify-tilt-hd",75,Some(initial));
+            let angle=motor::restore(initial)?;
+            println!("Restored {angle:.1} degrees.");
+            result
+        },
+        Some("--rebuild-room") if args.len()==4=>replay::rebuild(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
         Some("--probe") => probe(),
         Some("--tilt") => {
             let angle = if let Some(arg) = args.get(1) {
@@ -321,7 +376,7 @@ fn main() -> Result<(), String> {
         None => ui::launch(),
         _ => Err(concat!(
             "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | ",
-            "--capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
+            "--rebuild-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),
     }

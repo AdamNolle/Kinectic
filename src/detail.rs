@@ -295,6 +295,7 @@ pub fn stack(frames: &[Frame]) -> Frame {
         .or_else(|| frames.iter().find(|f| valid_size(f)))
     else {
         return Frame {
+            color_uv: Vec::new(),
             width: 0,
             height: 0,
             depth: Vec::new(),
@@ -329,6 +330,7 @@ pub fn stack(frames: &[Frame]) -> Frame {
         (aligned.len() * 3).div_ceil(5)
     };
     let mut output = Frame {
+        color_uv: Vec::new(),
         width: reference.width,
         height: reference.height,
         depth: vec![0; reference.depth.len()],
@@ -386,6 +388,7 @@ mod tests {
 
     fn frame() -> Frame {
         Frame {
+            color_uv: Vec::new(),
             width: 96,
             height: 72,
             depth: vec![0; 96 * 72],

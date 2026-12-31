@@ -23,13 +23,21 @@ For a Windows download, extract the entire ZIP and open **Set up camera.cmd** be
 
 High resolution is the default. For fast movement choose **Fast color**. Enable **Record tracked views locally** before starting a multi-view scan. Each accepted observation is offered to a bounded writer. It saves full camera photos including backgrounds, 16-bit processed depth, aligned color, pose, camera intrinsics and submission times to a new `Kinectic Sessions/Recording-…` folder. No upload or model training happens automatically. When storage falls behind or the 4 GB per-scan limit is reached, the writer counts skipped views instead of blocking tracking. Completed views survive an interruption. The summary is written when recording finishes. Save the mesh separately as PLY. The ordinary photo picker still keeps a small selection of distinct angles.
 
-If the camera returns an error the app attempts two restarts while keeping the reconstruction. Hold the same view until it resumes. Use **Finish partial scan** on a persistent error. A stalled USB driver may still require reconnecting the powered adapter.
+If the camera returns an error the app attempts up to five restarts with progressively longer waits while keeping the reconstruction. Hold the same view until it resumes. Use **Finish partial scan** on a persistent error. A stalled USB driver may still require reconnecting the powered adapter.
 
 ### Scanning with the tilt motor
 
 For a stationary object or room, place the Kinect on a level, fixed base with the head clear. Open **Three-angle scan** below the motor controls. The app waits for motor feedback before each HD still, uses the full frame with the selected depth limits, and attempts to restore the starting angle after capture, cancellation or failure. **Stop and return** finishes the current step before returning. The three independent meshes, measured angles and RGB-D folders are saved under **Kinectic Sessions**. Tilt changes framing but cannot see behind an object. The recorded angles alone are insufficient to register fine geometry.
 
-During a multi-view scan, expand **Motor tilt** for manual adjustments. Large moves can break tracking. For timed sweeps, `--sweep-hd` saves up to 24 sharp views with aligned color, depth in millimeters and the estimated camera poses. It does not move the motor.
+During a multi-view scan, expand **Motor tilt** for manual adjustments. The stream pauses while the head moves and reopens at the new angle, keeping the current mesh. Large moves can break tracking. For timed sweeps, `--sweep-hd` saves up to 24 sharp views with aligned color, depth in millimeters and the estimated camera poses. It does not move the motor.
+
+### Reading the live view
+
+**Keep whole scan in view** recenters and zooms out as the mesh grows. Manual pan or zoom disables it, and **F** restores framing. Click **Full size** in the camera preview for native color pixels. During HD tracking the GPU projects the original color using the registration map and checks depth to avoid painting across occlusions. The live photo and the final PLY have different resolutions.
+
+In **Inspect scan**, click a point and expand **Material hints**. Local color, geometry and coverage provide appearance clues, not a material identification. If a new surface appears in front of previously visible geometry, the scanner waits for four more consistent depth observations before adding it. The check follows camera motion. Movement in the first view, persistent obstructions, moving blades and reflective water can still cause artifacts. The app cannot identify a particular pet or infer a missing water surface.
+
+Use `kinectic --rebuild-room RECORDING_FOLDER NEW.ply 12` to rebuild a room from the saved camera poses and tracked views, including completed views from interrupted recordings. The last argument is the voxel spacing in mm. This command uses the standard 0.7–4 m room range, even when the live depth limits were customized.
 
 ### Comparing scans
 

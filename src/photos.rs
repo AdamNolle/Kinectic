@@ -129,6 +129,7 @@ fn groups_similar_poses_and_keeps_detail() {
         pixels: Arc::new(vec![[0; 3]; 640 * 480]),
         up: [0., 1., 0.],
         observation: Arc::new(crate::Frame {
+            color_uv: Vec::new(),
             width: 2,
             height: 1,
             fx: 2.,

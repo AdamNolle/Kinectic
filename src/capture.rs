@@ -43,6 +43,8 @@ pub enum Mode {
     Review,
 }
 pub struct Update {
+    pub live_color: Option<crate::photos::Photo>,
+    pub skipped_foreground: usize,
     pub live_edges: Option<Arc<Vec<u32>>>,
     pub map: Option<crate::coverage::Map>,
     pub coverage: f32,
@@ -64,7 +66,10 @@ pub struct Preview {
     pub accepted: usize,
     pub model: Model,
 }
+type TiltRequest = (i32, Sender<Result<f32, String>>);
 pub struct Camera {
+    tilt: Sender<TiltRequest>,
+    interrupt: Arc<AtomicBool>,
     pub archive: Slot<crate::archive::Archive>,
     pub recovering: Slot<String>,
     pub picture: Slot<crate::photos::Pixels>,
@@ -80,7 +85,8 @@ pub struct Camera {
 }
 impl Drop for Camera {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -164,6 +170,15 @@ pub fn process(f: &mut Frame, s: Settings) -> Result<(), String> {
     Ok(())
 }
 impl Camera {
+    pub fn tilt(&self, target: i32, reply: Sender<Result<f32, String>>) {
+        if let Err(e) = self.tilt.send((target, reply)) {
+            let _ =
+                e.0 .1
+                    .send(Err("Reconnect the camera before tilting.".into()));
+        } else {
+            self.interrupt.store(true, Ordering::SeqCst);
+        }
+    }
     pub fn start(initial: Settings, hd: bool) -> Self {
         Self::create(initial, false, hd)
     }
@@ -191,17 +206,38 @@ impl Camera {
         let full_preview = Arc::new(AtomicBool::new(hd && interactive));
         let fine = full_preview.clone();
         let hold = paused.clone();
+        let (tilt, requests) = mpsc::channel::<TiltRequest>();
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let pause_usb = interrupt.clone();
         let worker = thread::spawn(move || {
             let input = Arc::new(Mutex::new(None));
             let buffer = input.clone();
             let quit = halt.clone();
             let failed = err.clone();
             let sensor = thread::spawn(move || {
-                for attempt in 0..=2 {
-                    if quit.load(Ordering::Relaxed) {
+                let mut attempt = 0;
+                loop {
+                    if quit.load(Ordering::SeqCst) {
                         break;
                     }
+                    if pause_usb.swap(false, Ordering::SeqCst) {
+                        if quit.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Ok((target, reply)) = requests.try_recv() {
+                            *retry.lock().unwrap() =
+                                Some("Camera paused while the head settles.".into());
+                            buffer.lock().unwrap().take();
+                            let result = crate::motor::set(target);
+                            thread::sleep(Duration::from_millis(750));
+                            let _ = reply.send(result);
+                            attempt = 0;
+                            continue;
+                        }
+                    }
+                    let mut healthy_frames = 0;
                     let receive = |f: Frame, rgb: Vec<[u8; 3]>| {
+                        healthy_frames += 1;
                         retry.lock().unwrap().take();
                         let raw = Arc::new(rgb);
                         if interactive {
@@ -209,28 +245,49 @@ impl Camera {
                         }
                         *buffer.lock().unwrap() = Some((f, raw));
                     };
-                    let result = if hd {
-                        freenect::stream_hd(&quit, receive)
+                    #[cfg(windows)]
+                    let result = if interactive {
+                        crate::bridge::stream(&pause_usb, hd, receive)
+                    } else if hd {
+                        freenect::stream_hd(&pause_usb, receive)
                     } else {
-                        freenect::stream_photos(&quit, receive)
+                        freenect::stream_photos(&pause_usb, receive)
                     };
+                    #[cfg(not(windows))]
+                    let result = if hd {
+                        freenect::stream_hd(&pause_usb, receive)
+                    } else {
+                        freenect::stream_photos(&pause_usb, receive)
+                    };
+                    if pause_usb.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    // The hub and motor can take several seconds to re-enumerate.
+                    // Require sustained good data before granting a fresh retry budget.
+                    if healthy_frames >= 60 {
+                        attempt = 0;
+                    }
+                    let delays = [8, 15, 25, 35, 50];
                     match result {
                         Ok(()) => break,
-                        Err(e) if attempt == 2 || !interactive => {
+                        Err(e) if attempt >= delays.len() || !interactive => {
                             retry.lock().unwrap().take();
                             *failed.lock().unwrap() = Some(e);
                             break;
                         }
                         Err(e) => {
                             *retry.lock().unwrap() = Some(format!(
-                                "Reopening camera ({} of 2). Hold still. {e}",
-                                attempt + 1
+                                "Reopening camera ({} of {}). Hold still. {e}",
+                                attempt + 1,
+                                delays.len()
                             ));
-                            for _ in 0..10 {
+                            let delay = delays[attempt];
+                            attempt += 1;
+                            for _ in 0..delay {
                                 if quit.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                thread::sleep(Duration::from_millis(80));
+                                thread::sleep(Duration::from_millis(100));
                             }
                         }
                     }
@@ -268,6 +325,8 @@ impl Camera {
                     let ok = !m.indices.is_empty();
                     mode = if ok { Mode::Review } else { Mode::Live };
                     *out.lock().unwrap() = Some(Update {
+                        live_color: None,
+                        skipped_foreground: fusion.skipped_foreground,
                         live_edges: None,
                         map: None,
                         position: fusion.position(),
@@ -334,6 +393,7 @@ impl Camera {
 
                 let mut map = None;
                 let mut observation = None;
+                let mut live_color = None;
                 let mut live_edges = None;
                 let model = match if s.detail && mode == Mode::Burst {
                     Ok(())
@@ -443,6 +503,16 @@ impl Camera {
                                     interactive.then_some(&mut edges),
                                 );
                                 live_edges = interactive.then(|| Arc::new(edges));
+                                if interactive && hd {
+                                    live_color = Some(crate::photos::Photo {
+                                        observation: Arc::new(f),
+                                        pixels: raw.clone(),
+                                        frame: 0,
+                                        position: [0.; 3],
+                                        forward: [0., 0., -1.],
+                                        up: [0., 1., 0.],
+                                    });
+                                }
                                 Some(model)
                             }
                             _ => None,
@@ -468,6 +538,8 @@ impl Camera {
                     *accepted_photo.lock().unwrap() = Some((sequence, photo));
                 }
                 *out.lock().unwrap() = Some(Update {
+                    live_color,
+                    skipped_foreground: fusion.skipped_foreground,
                     live_edges,
                     map,
                     position: fusion.position(),
@@ -486,7 +558,7 @@ impl Camera {
             // A USB driver can block in teardown after a disconnect. Its thread
             // retains the library and handles until it returns.
             let wait = Instant::now();
-            while !sensor.is_finished() && wait.elapsed() < Duration::from_millis(1100) {
+            while !sensor.is_finished() && wait.elapsed() < Duration::from_millis(2400) {
                 thread::sleep(Duration::from_millis(10));
             }
             if sensor.is_finished() {
@@ -494,6 +566,8 @@ impl Camera {
             }
         });
         Self {
+            tilt,
+            interrupt,
             archive,
             recovering,
             picture,
@@ -517,6 +591,7 @@ mod tests {
         let mut frames = Vec::new();
         for i in 0..9 {
             frames.push(Frame {
+                color_uv: Vec::new(),
                 width: 2,
                 height: 1,
                 fx: 1.,

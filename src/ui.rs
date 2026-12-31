@@ -205,8 +205,10 @@ struct App {
     anchor: Option<TextureHandle>,
     anchored_at: usize,
     shown: usize,
+    follow: bool,
     library: crate::library::Library,
     camera_large: bool,
+    color_window: bool,
     pattern: Pattern,
     route: Vec<Vec2>,
     forward: Vec2,
@@ -222,6 +224,7 @@ struct App {
     settings: Settings,
     profile: usize,
     material: usize,
+    surface_hint: String,
     model: Arc<Model>,
     generation: u64,
     sequence: u64,
@@ -232,6 +235,7 @@ struct App {
     center: Option<u16>,
     good: usize,
     rejected: usize,
+    foreground: usize,
     tracking: String,
     error: String,
     notice: String,
@@ -286,8 +290,10 @@ impl App {
             anchor: None,
             anchored_at: 0,
             shown: 0,
+            follow: true,
             library: Default::default(),
             camera_large: false,
+            color_window: false,
             pattern: Pattern::new(&cc.egui_ctx),
             route: Vec::new(),
             forward: Vec2::new(0., -1.),
@@ -307,6 +313,7 @@ impl App {
             settings,
             profile: 1,
             material: 0,
+            surface_hint: String::new(),
             model: Arc::default(),
             generation: 0,
             sequence: 0,
@@ -317,6 +324,7 @@ impl App {
             center: None,
             good: 0,
             rejected: 0,
+            foreground: 0,
             tracking: String::new(),
             error: String::new(),
             notice: String::new(),
@@ -384,6 +392,7 @@ impl App {
         }
         if matches!(m, Mode::Live | Mode::Burst | Mode::Fuse) {
             self.shown = 0;
+            self.follow = true;
             self.recent = None;
             self.gaps = None;
             self.map = None;
@@ -538,10 +547,13 @@ impl App {
                     .take()
                     .filter(|m| m.sequence == self.sequence)
                 {
-                    if self.shown == 0 {
-                        let b = bounds(&part.model);
-                        self.orbit.fit(b, self.viewport.aspect_ratio());
-                        self.orbit.scale *= 0.86;
+                    self.bounds = bounds(&part.model);
+                    if self.follow {
+                        self.orbit.follow(
+                            self.bounds,
+                            self.viewport.aspect_ratio(),
+                            self.shown == 0,
+                        );
                     }
                     self.generation += 1;
                     self.shown = part.accepted;
@@ -572,6 +584,7 @@ impl App {
                 }
                 if u.mode == Mode::Live {
                     self.gaps = u.live_edges;
+                    self.recent = u.live_color;
                 }
                 if matches!(u.mode, Mode::Live | Mode::Fuse) {
                     self.valid_fraction = u.coverage;
@@ -590,6 +603,7 @@ impl App {
                 self.fps = u.fps;
                 self.good = u.good;
                 self.rejected = u.rejected;
+                self.foreground = u.skipped_foreground;
                 self.center = u.center;
                 self.tracking = u.message;
                 if let Some(m) = u.model {
@@ -752,7 +766,7 @@ impl App {
                 } else if self.tracking.is_empty() {
                     "Scanning"
                 } else {
-                    "Tracking lost"
+                    "Realign camera"
                 },
                 format!("{:02}:{:02}", elapsed / 60, elapsed % 60),
             );
@@ -764,6 +778,15 @@ impl App {
                         ui.colored_label(LILAC, format!("{dropped} views skipped by the recorder"));
                     }
                 }
+            }
+            if ui
+                .checkbox(&mut self.follow, "Keep whole scan in view")
+                .changed()
+                && self.follow
+                && self.shown > 0
+            {
+                self.orbit
+                    .follow(self.bounds, self.viewport.aspect_ratio(), true);
             }
             if action(ui, "Finish scan", true) {
                 self.command(Mode::Finish);
@@ -813,6 +836,10 @@ impl App {
             }
             stat(ui, "Photos fused", self.good);
             stat(ui, "Skipped", self.rejected);
+            if self.foreground > 800 {
+                stat(ui, "Unconfirmed depth pixels", self.foreground);
+                note(ui,"Changing surfaces detected. Revisit once clear. Fans, moving pets and reflections can leave gaps.");
+            }
             stat(
                 ui,
                 "Mesh preview",
@@ -972,6 +999,10 @@ impl App {
             Some(d) => format!("Moving to {d}°…"),
             None => "Checking angle…".into(),
         };
+        if let (Some(camera), Some(target)) = (&self.cam, target) {
+            camera.tilt(target, tx);
+            return;
+        }
         std::thread::spawn(move || {
             let _ = tx.send(match target {
                 None => crate::motor::read(),
@@ -1212,6 +1243,7 @@ impl App {
                                 *p *= factor;
                             }
                             self.generation += 1;
+                            if let Some(&point)=self.points.last(){self.surface_hint=crate::material::inspect(&self.model,point);}
                             self.bounds = bounds(&self.model);
                             self.orbit.center *= factor;
                             self.orbit.scale /= factor;
@@ -1236,6 +1268,13 @@ impl App {
             ),
         }
         rule(ui);
+        ui.collapsing("Material hints", |ui| {
+            if self.points.is_empty() {
+                note(ui, "Select a point on the mesh to inspect its appearance.");
+            } else {
+                note(ui, &self.surface_hint);
+            }
+        });
         let changed = ui
             .checkbox(&mut self.show_section, "Horizontal cross-section")
             .changed();
@@ -1361,13 +1400,20 @@ impl App {
             let d = response.drag_delta();
             self.orbit.yaw += d.x * 0.008;
             self.orbit.pitch = (self.orbit.pitch + d.y * 0.008).clamp(-1.56, 1.56);
+            if self.mode == Mode::Fuse && self.shown > 0 && self.follow {
+                self.orbit.follow(self.bounds, rect.aspect_ratio(), false);
+            }
         }
         if response.dragged_by(PointerButton::Secondary) {
+            self.follow = false;
             self.orbit.pan += response.drag_delta();
         }
         if response.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            self.orbit.scale = (self.orbit.scale * (dy * 0.0025).exp()).clamp(0.05, 500.);
+            if dy.abs() > 0.01 {
+                self.follow = false;
+                self.orbit.scale = (self.orbit.scale * (dy * 0.0025).exp()).clamp(0.05, 500.);
+            }
         }
         let mat = self.orbit.transform(rect);
         if !self.model.vertices.is_empty() {
@@ -1400,6 +1446,7 @@ impl App {
                     if self.points.len() == 2 {
                         self.points.clear()
                     }
+                    self.surface_hint = crate::material::inspect(&self.model, hit);
                     self.points.push(hit)
                 }
             }
@@ -1487,6 +1534,16 @@ impl App {
                 };
                 painter.rect_filled(frame.expand(2.), 0, border);
                 texture(&painter, frame, photo);
+                let full =
+                    Rect::from_min_size(frame.right_bottom() - vec2(93., 32.), vec2(87., 26.));
+                painter.rect_filled(full, 4., Color32::from_black_alpha(210));
+                painter.text(
+                    full.center(),
+                    Align2::CENTER_CENTER,
+                    "Full size",
+                    FontId::proportional(13.),
+                    PALE,
+                );
                 let caption = Rect::from_min_size(frame.min - vec2(2., 23.), vec2(w + 4., 23.));
                 painter.rect_filled(caption, 0, ROYAL);
                 painter.text(
@@ -1514,14 +1571,22 @@ impl App {
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
                 {
-                    self.camera_large = !self.camera_large;
+                    if ui.input(|i| i.pointer.interact_pos().is_some_and(|p| full.contains(p))) {
+                        self.color_window = true;
+                    } else {
+                        self.camera_large = !self.camera_large;
+                    }
                 }
             }
             if self.mode == Mode::Fuse {
                 let text = if self.paused {
                     "Paused"
                 } else if !self.tracking.is_empty() {
-                    "Return to the last view"
+                    if self.valid_fraction < 0.01 {
+                        "Waiting for depth"
+                    } else {
+                        "Return to the last view"
+                    }
                 } else if self.shown == 0 {
                     "Starting mesh"
                 } else {
@@ -1595,6 +1660,7 @@ impl App {
         );
     }
     fn fit(&mut self) {
+        self.follow = true;
         if self.mode == Mode::Review || (self.mode == Mode::Fuse && self.shown > 0) {
             self.orbit
                 .fit(bounds(&self.model), self.viewport.aspect_ratio());
@@ -1939,6 +2005,31 @@ impl eframe::App for App {
 
                 self.viewport(ui);
             });
+        if self.color_window {
+            let texture = if review {
+                self.review_photo.as_ref()
+            } else {
+                self.photo.as_ref()
+            };
+            if let Some(photo) = texture {
+                let [w, h] = photo.size();
+                Window::new(format!("Original color   {w} × {h}"))
+                    .id(Id::new("full-color"))
+                    .open(&mut self.color_window)
+                    .default_size(vec2(940., 700.))
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ScrollArea::both().show(ui, |ui| {
+                            ui.image((
+                                photo.id(),
+                                vec2(w as f32, h as f32) / ui.ctx().pixels_per_point(),
+                            ));
+                        });
+                    });
+            } else {
+                self.color_window = false;
+            }
+        }
         if let Some((path, model)) = self.library.show(ctx) {
             self.scan_set.clear();
             self.path = Some(path);

@@ -5,7 +5,7 @@ use crate::Frame;
 use std::io::Write;
 use std::io::{self, Read};
 
-const MAGIC: &[u8; 8] = b"KINRGBD1";
+const MAGIC: &[u8; 8] = b"KINRGBD2";
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 const PIXELS: usize = WIDTH * HEIGHT;
@@ -26,6 +26,7 @@ fn write_frame(out: &mut impl Write, frame: Frame, photo: Photo, hd: bool) -> io
         || frame.height != HEIGHT
         || frame.depth.len() != PIXELS
         || frame.rgb.len() != PIXELS
+        || (hd && frame.color_uv.len() != PIXELS)
         || photo.len() != photo_size(hd)
     {
         return Err(io::Error::new(
@@ -49,11 +50,13 @@ fn write_frame(out: &mut impl Write, frame: Frame, photo: Photo, hd: bool) -> io
     }
     out.write_all(&depth)?;
     out.write_all(bytemuck::cast_slice(&frame.rgb))?;
+    if hd {
+        out.write_all(bytemuck::cast_slice(&frame.color_uv))?;
+    }
     out.write_all(bytemuck::cast_slice(&photo))?;
     out.flush()
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn read_frame(input: &mut impl Read, hd: bool) -> io::Result<(Frame, Photo)> {
     let mut header = [0; HEADER];
     input.read_exact(&mut header)?;
@@ -75,6 +78,10 @@ fn read_frame(input: &mut impl Read, hd: bool) -> io::Result<(Frame, Photo)> {
     let mut photo = vec![[0; 3]; photo_size(hd)];
     input.read_exact(&mut depth_bytes)?;
     input.read_exact(bytemuck::cast_slice_mut(&mut rgb))?;
+    let mut color_uv = if hd { vec![[0u16; 2]; PIXELS] } else { vec![] };
+    if hd {
+        input.read_exact(bytemuck::cast_slice_mut(&mut color_uv))?;
+    }
     input.read_exact(bytemuck::cast_slice_mut(&mut photo))?;
     let depth = depth_bytes
         .as_chunks::<2>()
@@ -84,6 +91,7 @@ fn read_frame(input: &mut impl Read, hd: bool) -> io::Result<(Frame, Photo)> {
         .collect();
     Ok((
         Frame {
+            color_uv,
             width: WIDTH,
             height: HEIGHT,
             depth,
@@ -153,9 +161,9 @@ pub fn serve(hd: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+mod client {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::sync::{
@@ -164,10 +172,20 @@ mod linux {
     };
     use std::time::{Duration, Instant};
 
+    #[cfg(target_os = "linux")]
     pub fn enabled() -> bool {
         std::env::var_os("KINECTIC_WINDOWS_EXE").is_some()
     }
 
+    #[cfg(windows)]
+    fn command() -> Result<Command, String> {
+        use std::os::windows::process::CommandExt;
+        let mut process = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        process.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        Ok(process)
+    }
+
+    #[cfg(target_os = "linux")]
     fn command() -> Result<Command, String> {
         let executable = std::env::var_os("KINECTIC_WINDOWS_EXE")
             .map(PathBuf::from)
@@ -252,21 +270,23 @@ mod linux {
             }
         });
         let mut last = Instant::now();
+        let mut received = false;
         let result = loop {
             if stop.load(Ordering::Relaxed) {
                 break Ok(());
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Ok((frame, photo))) => {
+                    received=true;
                     emit(frame, photo);
                     last = Instant::now();
                 }
-                Ok(Err(error)) => break Err(format!("Read Windows Kinect bridge: {error}")),
+                Ok(Err(error)) => break Err(format!("Camera worker stopped sending frames ({error}). Check that no other app is using the Kinect.")),
                 Err(mpsc::RecvTimeoutError::Timeout)
-                    if last.elapsed() >= Duration::from_secs(15) =>
+                    if last.elapsed() >= Duration::from_secs(if received {4} else {10}) =>
                 {
                     break Err(
-                        "Timed out waiting for frames from the Windows Kinect bridge.".into(),
+                        "Camera worker timed out while waiting for paired depth and color.".into(),
                     )
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -281,6 +301,7 @@ mod linux {
         result
     }
 
+    #[cfg(target_os = "linux")]
     pub fn tilt(degrees: Option<i32>) -> Result<f32, String> {
         let mut command = command()?;
         command.arg("--tilt");
@@ -307,8 +328,9 @@ mod linux {
     }
 }
 
+pub use client::stream;
 #[cfg(target_os = "linux")]
-pub use linux::{enabled, stream, tilt};
+pub use client::{enabled, tilt};
 
 #[cfg(test)]
 mod tests {
@@ -321,6 +343,7 @@ mod tests {
             let mut depth = vec![0; PIXELS];
             depth[17] = 1123;
             let frame = Frame {
+                color_uv: vec![[123, 32768]; PIXELS],
                 width: WIDTH,
                 height: HEIGHT,
                 depth: depth.clone(),
@@ -335,6 +358,9 @@ mod tests {
             let (decoded, received) = read_frame(&mut wire.as_slice(), hd).unwrap();
             assert_eq!(decoded.depth, depth);
             assert_eq!(decoded.rgb[12], [5, 50, 240]);
+            if hd {
+                assert_eq!(decoded.color_uv[99], [123, 32768]);
+            }
             assert_eq!(
                 [decoded.fx, decoded.fy, decoded.cx, decoded.cy],
                 [582., 583., 321., 240.]

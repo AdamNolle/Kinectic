@@ -240,6 +240,7 @@ mod tests {
             frame,
             pixels: Arc::new(vec![[3, 4, 5]; 640 * 480]),
             observation: Arc::new(Frame {
+                color_uv: Vec::new(),
                 width: 2,
                 height: 1,
                 depth: vec![0, 1200],

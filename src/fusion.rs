@@ -430,6 +430,8 @@ pub struct Fusion {
     keyframes: VecDeque<Reference>,
     accepted: usize,
     tracked_motion: Pose,
+    pub skipped_foreground: usize,
+    pending: Vec<u8>,
 }
 
 impl Fusion {
@@ -447,6 +449,8 @@ impl Fusion {
             keyframes: VecDeque::new(),
             accepted: 0,
             tracked_motion: Pose::identity(),
+            skipped_foreground: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -473,6 +477,8 @@ impl Fusion {
             keyframes: VecDeque::new(),
             accepted: 0,
             tracked_motion: Pose::identity(),
+            skipped_foreground: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -544,7 +550,88 @@ impl Fusion {
         }
         let maps: Arc<[DepthMap]> = pyramid(depth).into();
         let pose = self.estimate(&maps)?;
-        let map = &maps[0];
+        self.integrate_at(frame, &maps[0], pose)?;
+        let add_keyframe = self.keyframes.back().is_none_or(|reference| {
+            let motion = reference.pose.inverse() * pose;
+            motion.translation.vector.norm() >= 0.17 || motion.rotation.angle() >= 0.20
+        });
+        if add_keyframe {
+            if self.keyframes.len() == KEYFRAME_LIMIT {
+                self.keyframes.pop_front();
+            }
+            self.keyframes.push_back(Reference {
+                maps: maps.clone(),
+                pose,
+            });
+        }
+        self.tracked_motion = self.pose.inverse() * pose;
+        self.pose = pose;
+        self.accepted += 1;
+        self.previous = maps;
+        Ok(())
+    }
+
+    /// Reintegrate a saved observation at its recorded camera-to-world pose.
+    pub fn replay(
+        &mut self,
+        frame: &Frame,
+        position: [f32; 3],
+        forward: [f32; 3],
+        up: [f32; 3],
+    ) -> Result<(), String> {
+        let pos = Vec3::from(position);
+        let dir = Vec3::from(forward);
+        let vertical = Vec3::from(up);
+        if !pos
+            .iter()
+            .chain(dir.iter())
+            .chain(vertical.iter())
+            .all(|x| x.is_finite())
+            || pos.norm() > 1000.
+            || (dir.norm() - 1.).abs() > 0.005
+            || (vertical.norm() - 1.).abs() > 0.005
+            || dir.dot(&vertical).abs() > 0.005
+        {
+            return Err("Invalid recorded camera pose.".into());
+        }
+        let rotation = UnitQuaternion::face_towards(&-dir, &vertical);
+        let pose = Pose::from_parts(Translation3::from(pos), rotation);
+        let map = DepthMap::from_frame(frame, 700, 4000).ok_or("Invalid room depth map.")?;
+        self.integrate_at(frame, &map, pose)?;
+        self.previous = Arc::from([map]);
+        self.pose = pose;
+        Ok(())
+    }
+
+    fn integrate_at(&mut self, frame: &Frame, map: &DepthMap, pose: Pose) -> Result<(), String> {
+        const CONFIRMATIONS: u8 = 4;
+        let mut transient = vec![0u8; map.depth.len()];
+        self.skipped_foreground = 0;
+        if let Some(previous) = self.previous.first() {
+            // A closer surface contradicts a previously observed clear line
+            // of sight. Reproject the countdown so it follows the observed
+            // surface as the camera moves. Changing depth restarts the wait.
+            let relative = self.pose.inverse() * pose;
+            for (i, discard) in transient.iter_mut().enumerate() {
+                if map.depth[i] == 0. {
+                    continue;
+                }
+                let p = relative.rotation * map.points[i] + relative.translation.vector;
+                let Some(j) = previous.camera.project(p) else {
+                    continue;
+                };
+                let prior = previous.depth[j];
+                let margin = 0.045 + 0.005 * p.z * p.z;
+                let remaining = self.pending[j];
+                let delta = prior + p.z;
+                if prior > 0. && (delta > margin || (remaining > 0 && delta.abs() > margin * 0.5)) {
+                    *discard = CONFIRMATIONS;
+                } else {
+                    *discard = remaining.saturating_sub(1);
+                }
+                self.skipped_foreground += usize::from(*discard > 0);
+            }
+        }
         let truncation = 3.0 * self.voxel;
         let block_size = BLOCK as f32 * self.voxel;
         let mut active = HashSet::new();
@@ -554,7 +641,7 @@ impl Fusion {
             let mut last_bounds = None;
             for x in (0..map.camera.width).step_by(2) {
                 let i = y * map.camera.width + x;
-                if map.depth[i] == 0.0 {
+                if map.depth[i] == 0.0 || transient[i] > 0 {
                     continue;
                 }
                 let point = pose.rotation * map.points[i] + pose.translation.vector;
@@ -612,7 +699,7 @@ impl Fusion {
                             let d = map.depth[i];
                             // Free space is positive and the interior is negative.
                             let distance = d + point.z;
-                            if d > 0.0 && distance.abs() <= truncation {
+                            if d > 0.0 && transient[i] == 0 && distance.abs() <= truncation {
                                 let normal = map.normals[i];
                                 let incidence = if normal == Vec3::zeros() {
                                     0.25
@@ -646,23 +733,7 @@ impl Fusion {
                 self.blocks.insert(block, voxels);
             }
         }
-        let add_keyframe = self.keyframes.back().is_none_or(|reference| {
-            let motion = reference.pose.inverse() * pose;
-            motion.translation.vector.norm() >= 0.17 || motion.rotation.angle() >= 0.20
-        });
-        if add_keyframe {
-            if self.keyframes.len() == KEYFRAME_LIMIT {
-                self.keyframes.pop_front();
-            }
-            self.keyframes.push_back(Reference {
-                maps: maps.clone(),
-                pose,
-            });
-        }
-        self.tracked_motion = self.pose.inverse() * pose;
-        self.pose = pose;
-        self.accepted += 1;
-        self.previous = maps;
+        self.pending = transient;
         Ok(())
     }
 
@@ -1019,6 +1090,7 @@ mod tests {
             }
         }
         Frame {
+            color_uv: Vec::new(),
             width,
             height,
             depth,
@@ -1047,6 +1119,31 @@ mod tests {
         assert!(!pairs.is_empty());
         assert_eq!(pairs.as_flattened(), crate::render::open_edges(&model));
         assert_eq!(model.indices, preview(&frame, 500, 5000).indices);
+    }
+
+    #[test]
+    fn moving_foreground_requires_consecutive_stable_views() {
+        let mut f = scene(Pose::identity(), true);
+        let mut volume = Fusion::new(12.);
+        let record = |v: &mut Fusion, frame: &Frame| {
+            v.replay(frame, [0.; 3], [0., 0., -1.], [0., 1., 0.])
+                .unwrap()
+        };
+        record(&mut volume, &f);
+        for row in f.depth.chunks_exact_mut(f.width).skip(40).take(15) {
+            row[55..75].fill(850);
+        }
+        record(&mut volume, &f);
+        assert!(volume.skipped_foreground > 100);
+        for depth in [850, 850, 990, 890, 890, 890, 890] {
+            for row in f.depth.chunks_exact_mut(f.width).skip(40).take(15) {
+                row[55..75].fill(depth);
+            }
+            record(&mut volume, &f);
+            assert!(volume.skipped_foreground > 100);
+        }
+        record(&mut volume, &f);
+        assert_eq!(volume.skipped_foreground, 0);
     }
 
     #[test]
@@ -1221,6 +1318,7 @@ mod tests {
     #[test]
     fn preview_does_not_bridge_a_depth_discontinuity() {
         let frame = Frame {
+            color_uv: Vec::new(),
             width: 4,
             height: 2,
             depth: vec![1000, 1000, 2000, 2000, 1000, 1000, 2000, 2000],

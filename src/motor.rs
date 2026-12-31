@@ -21,6 +21,7 @@ const LIBRARIES: &[&str] = &[
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const LIBRARIES: &[&str] = &["libusb-1.0.so.0", "libusb-1.0.so"];
 
+const MISSING: &str = "Kinect tilt controller was not found on USB.";
 const INTERFACE: c_int = 0;
 const USB_TIMEOUT_MS: c_uint = 350;
 const MIN_TILT: i32 = -25;
@@ -205,7 +206,7 @@ impl Connection {
                 )
                 .map(|_| ())
             }
-            [] => Err("Kinect tilt controller was not found on USB.".into()),
+            [] => Err(MISSING.into()),
             _ => Err("Multiple Kinect tilt controllers found. Connect one Kinect.".into()),
         };
         unsafe { (usb.libusb_free_device_list)(devices, 1) };
@@ -385,6 +386,20 @@ pub fn read() -> Result<f32, String> {
         return crate::bridge::tilt(None);
     }
     Ok(Connection::open()?.feedback()?.angle)
+}
+
+/// Wait through a short USB re-enumeration only when returning home.
+/// Never repeat a command if the motor could have received it.
+pub fn restore(degrees: i32) -> Result<f32, String> {
+    let start = Instant::now();
+    loop {
+        match set(degrees) {
+            Err(e) if e == MISSING && start.elapsed() < Duration::from_secs(12) => {
+                thread::sleep(Duration::from_millis(800));
+            }
+            result => return result,
+        }
+    }
 }
 
 pub fn set(degrees: i32) -> Result<f32, String> {

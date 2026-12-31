@@ -7,6 +7,9 @@ uniform mat4 camera_view;
 uniform vec4 intrinsics;
 uniform sampler2D camera_color;
 uniform sampler2D camera_depth;
+uniform bool native_hd;
+uniform sampler2D camera_uv;
+uniform sampler2D camera_original;
 in float depth;
 uniform int mode;
 uniform bool gap_overlay;
@@ -49,7 +52,14 @@ vec3 reproject(vec3 base) {
     float weight = 1. - smoothstep(tolerance*.45,tolerance,abs(z-measured));
     vec3 color = textureLod(camera_color,uv,0.).rgb;
     if(max(max(color.r,color.g),color.b)<.015) return base;
-    return mix(base,color,.72*weight);
+    if(native_hd) {
+        vec2 registered = textureLod(camera_uv,uv,0.).rg;
+        vec2 nearest = texelFetch(camera_uv,ivec2(uv*vec2(640.,480.)),0).rg;
+        // Never interpolate through an occlusion or invalid registration.
+        if(all(greaterThan(nearest,vec2(0.))) && distance(registered,nearest)<.003)
+            color=textureLod(camera_original,registered,0.).rgb;
+    }
+    return mix(base,color,.82*weight);
 }
 void main(){
 if(gap_overlay){

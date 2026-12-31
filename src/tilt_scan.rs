@@ -97,7 +97,13 @@ fn record(
     let result = sequence(
         start,
         stop,
-        motor::set,
+        |target| {
+            if target == start {
+                motor::restore(target)
+            } else {
+                motor::set(target)
+            }
+        },
         |i, target, measured| {
             thread::sleep(Duration::from_millis(550));
             if stop.load(Ordering::Relaxed) {

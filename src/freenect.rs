@@ -577,8 +577,27 @@ fn stream_mode(
             let mut depth = unpack(&packed, lut);
             let rgb =
                 calibration.register_color(&mut depth, &raw_rgb, &mut mapping, &mut nearest, hd);
+            // Store factory registration coordinates so the GPU can sample the
+            // original Bayer-derived image between neighboring depth samples.
+            let color_uv = if hd {
+                mapping
+                    .iter()
+                    .zip(&depth)
+                    .map(|(&i, &z)| {
+                        if i >= PIXELS || nearest[i] != z {
+                            return [0; 2];
+                        }
+                        let u = ((i % WIDTH) * 2 + 1) * 65535 / crate::hires::WIDTH;
+                        let v = ((i / WIDTH) * 2 + 1) * 65535 / crate::hires::HEIGHT;
+                        [u as u16, v as u16]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             emit(
                 Frame {
+                    color_uv,
                     width: WIDTH,
                     height: HEIGHT,
                     depth,
