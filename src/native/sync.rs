@@ -35,6 +35,10 @@ pub(super) struct Sync {
     sum: u64,
 }
 impl Sync {
+    pub fn reset_history(&mut self) {
+        self.depths.clear();
+        self.photo = None;
+    }
     pub fn depth(&mut self, tick: u32, payload: Vec<u8>) {
         if self.depths.len() == MAX_HISTORY {
             self.depths.pop_front();

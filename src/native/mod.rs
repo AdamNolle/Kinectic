@@ -3,6 +3,7 @@
 mod control;
 mod packets;
 pub(crate) mod raw;
+mod recovery;
 mod sync;
 mod usb;
 
@@ -172,6 +173,7 @@ pub(super) fn stream(
     let result = (|| {
         protocol.start(&camera, hd)?;
         let mut health = StreamHealth::new(Instant::now());
+        let mut recovery = recovery::Recovery::default();
         while !stop.load(Ordering::Relaxed) {
             observe(UsbPhase::Reading);
             camera.poll(|endpoint, packet| match endpoint {
@@ -192,6 +194,15 @@ pub(super) fn stream(
             observe(UsbPhase::Processing);
             if stop.load(Ordering::Relaxed) {
                 break;
+            }
+            if recovery.check(
+                &mut camera,
+                &mut protocol,
+                &mut depth_stream,
+                &mut video_stream,
+            )? {
+                timing.reset_history();
+                continue;
             }
             if let Some(batch) = timing.take(extra_depth) {
                 match submit.try_send(batch) {

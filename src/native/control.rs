@@ -155,6 +155,20 @@ impl Control {
         Ok(())
     }
 
+    pub(super) fn set_stream(
+        &mut self,
+        camera: &impl ControlIo,
+        endpoint: u8,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let (register, value) = match endpoint {
+            super::usb::VIDEO_ENDPOINT => (RGB_STREAM, 1),
+            super::usb::DEPTH_ENDPOINT => (DEPTH_STREAM, 2),
+            _ => return Err("Unknown camera stream.".into()),
+        };
+        self.write_register(camera, register, if enabled { value } else { 0 })
+    }
+
     pub(super) fn stop(&mut self, camera: &impl ControlIo) -> Result<(), String> {
         let video = self.write_register(camera, RGB_STREAM, 0);
         let depth = self.write_register(camera, DEPTH_STREAM, 0);

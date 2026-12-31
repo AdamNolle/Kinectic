@@ -156,6 +156,7 @@ pub(crate) fn record_until(
         control.start(&camera, true)?;
         let start = Instant::now();
         let mut first = None;
+        let mut recovery = super::recovery::Recovery::default();
         while first
             .is_none_or(|time| Instant::now().duration_since(time) < Duration::from_secs(seconds))
         {
@@ -183,6 +184,7 @@ pub(crate) fn record_until(
             if overflow {
                 return Err("Writer fell behind. Stopped to preserve the recorded prefix.".into());
             }
+            recovery.check(&mut camera, &mut control, &mut depth, &mut color)?;
             let now = Instant::now();
             if depth.frames > 0 && color.frames > 0 {
                 first.get_or_insert(now);

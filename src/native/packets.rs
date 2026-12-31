@@ -52,7 +52,7 @@ impl Stream {
             _ => 0.,
         }
     }
-    fn discard(&mut self) {
+    pub(super) fn discard(&mut self) {
         if self.next.take().is_some() {
             self.damaged += 1;
             if self.frames == 0 {

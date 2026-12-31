@@ -763,6 +763,49 @@ impl Camera {
         resources.process_ready(packet)
     }
 
+    // A late WinUSB submission can leave one isochronous pipe out of
+    // sequence. Rebuild only that queue and leave the other pipe owned.
+    pub(super) fn restart_endpoint(&mut self, endpoint: u8) -> Result<(), String> {
+        let resources = self.resources.as_mut().unwrap();
+        let i = ENDPOINTS
+            .iter()
+            .position(|&ep| ep == endpoint)
+            .ok_or("Unknown camera endpoint.")?;
+        if resources.stopping || resources.slots.is_empty() {
+            return Err("Camera queue is inactive.".into());
+        }
+        for slot in resources
+            .slots
+            .iter()
+            .filter(|s| s.endpoint == endpoint && s.pending())
+        {
+            unsafe {
+                (resources.api.libusb_cancel_transfer)(slot.raw);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(550);
+        while resources
+            .slots
+            .iter()
+            .any(|s| s.endpoint == endpoint && s.pending())
+        {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Camera pipe {endpoint:#04x} did not release pending transfers."
+                ));
+            }
+            resources.handle_events()?;
+        }
+        resources.errors[i] = 0;
+        for index in 0..resources.slots.len() {
+            if resources.slots[index].endpoint == endpoint {
+                resources.slots[index].sequence = None;
+                resources.submit(index)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn stop_streams(&mut self) -> Result<(), String> {
         self.resources.as_mut().unwrap().stop()
     }

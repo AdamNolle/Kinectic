@@ -56,6 +56,8 @@ These tests run in memory. They leave the motor position and device firmware unc
 
 Set `KINECTIC_USB_STATS=1` to print packet counts, complete and broken frames, measured delivery rates and clock skew at shutdown. Frame counts include startup. The report separately counts incomplete frames before each stream’s first complete exposure. A failed packet discards its frame. Exposure pairing accepts at most 18 ms of skew across the shared 60 MHz device clock.
 
+If one stream is still healthy but the other stops producing complete frames for 360 ms, Kinectic tries to restart the affected USB queue. A depth restart also pauses color briefly to restore the sensor’s startup order. The driver clears pending matches across this boundary. Recovery is bounded. A failed or immediately repeated stall returns control to the camera supervisor. Missing samples stay missing.
+
 The default `KINECTIC_DRIVER=auto` tries native capture first. It can try OpenKinect when native startup fails before the first usable pair. Set `KINECTIC_DRIVER=native` to test the Rust path alone or `KINECTIC_DRIVER=openkinect` for the compatibility backend. An explicit `KINECT_FREENECT_LIB` selects that library when no driver is specified. The Windows bridge inherits Windows environment settings. Set `KINECTIC_EXTRA_DEPTH=0` to start with paired-only fusion.
 
 On the tested model 1473, each high-speed USB color microframe holds at most 1,920 bytes including a 12-byte packet header. Even with all 8,000 slots per second occupied, the raw Bayer payload fits about 12.4 complete 1280 × 960 images per second. The observed stream runs at 12. The independent depth endpoint delivers about 30 frames per second.
