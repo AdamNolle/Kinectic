@@ -11,8 +11,20 @@ if (!(Test-Path target/usb.7z)) {
     Invoke-WebRequest 'https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.7z' -OutFile target/usb.7z
 }
 if ((Get-FileHash target/usb.7z).Hash -ne '7FB1DFEC805B97983763D7D0AE244320DA12ADD1003D4249C96CC4D586398C79') { throw 'Unexpected libusb archive' }
-tar.exe -xf target/usb.7z -C target/usb
-Assert-ToolSuccess tar
+# Windows Server's inbox tar can lack LZMA support.
+$sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (!$sevenZip) {
+    $candidate = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $sevenZip = $candidate }
+}
+if ($sevenZip) {
+    $usbDirectory = (Resolve-Path -LiteralPath target/usb).Path
+    & $sevenZip x -y "-o$usbDirectory" target/usb.7z
+    Assert-ToolSuccess 7-Zip
+} else {
+    tar.exe -xf target/usb.7z -C target/usb
+    if ($LASTEXITCODE -ne 0) { throw 'Could not extract libusb. Install 7-Zip or use a version of tar with LZMA support.' }
+}
 $revision='09a1f098040d00e6070c18174904547ec31d2774'
 if (!(Test-Path target/libfreenect)) {
     git clone https://github.com/OpenKinect/libfreenect.git target/libfreenect

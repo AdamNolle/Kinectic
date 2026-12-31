@@ -107,7 +107,18 @@ try {
         Copy-Item -LiteralPath (Join-Path $openKinect $license) -Destination (Join-Path $licenses "OpenKinect-$license.txt")
     }
     Copy-Item -LiteralPath (Join-Path $target 'usb/README.txt') -Destination (Join-Path $licenses 'libusb-Windows-README.txt')
-    Invoke-Checked 'tar.exe' @('-xf', $sourceArchive, '-C', $work, 'libusb-1.0.30/COPYING')
+    $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (!$sevenZip) {
+        $candidate = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $sevenZip = $candidate }
+    }
+    if ($sevenZip) {
+        Invoke-Checked $sevenZip @('x', '-y', "-o$work", $sourceArchive) | Out-Null
+        $sourceTar = Join-Path $work 'libusb-1.0.30.tar'
+        Invoke-Checked $sevenZip @('x', '-y', "-o$work", $sourceTar, 'libusb-1.0.30/COPYING') | Out-Null
+    } else {
+        Invoke-Checked 'tar.exe' @('-xf', $sourceArchive, '-C', $work, 'libusb-1.0.30/COPYING')
+    }
     Copy-Item -LiteralPath (Join-Path $work 'libusb-1.0.30/COPYING') -Destination (Join-Path $licenses 'libusb-COPYING.txt')
     $openKinectArchive = Join-Path $sources "libfreenect-$openKinectRevision.zip"
     Invoke-Checked $git @('-C', $openKinect, 'archive', '--format=zip', '--prefix=libfreenect/',
