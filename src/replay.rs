@@ -37,25 +37,38 @@ fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("Check replay output: {error}")),
     }
-    let views = view_directories(folder)?;
+    let views = archive_entries(folder, !retrack)?;
     let total = views.len();
-    eprintln!("Replaying {total} recorded RGB-D views.");
+    let with_supplemental_depth = views.iter().any(|view| view.depth_only);
+    if with_supplemental_depth {
+        eprintln!("Replaying {total} recorded RGB-D and supplemental depth views.");
+    } else {
+        eprintln!("Replaying {total} recorded RGB-D views.");
+    }
+    let views = replay_order(views, retrack, with_supplemental_depth);
     let mut fusion = Fusion::new(voxel_mm);
     let mut integrated = 0;
     let mut skipped = 0;
     let mut last_warning = None;
     let mut previous = None;
-    for (index, view) in views.into_iter().enumerate() {
-        let result = load_view(&view, retrack).and_then(|(frame, pose)| {
-            if let Some(pose) = pose {
-                return fusion.replay(&frame, pose.position, pose.forward, pose.up);
+    let mut last_accepted_frame = None;
+    for (index, ReplayInput { view, metadata }) in views.into_iter().enumerate() {
+        let result = metadata.and_then(|metadata| {
+            if metadata.accepted_frame.is_some() && metadata.accepted_frame == last_accepted_frame {
+                return Err("This accepted frame has already been replayed.".into());
+            }
+            let frame = load_observation(&view.path, metadata.intrinsics, view.depth_only)?;
+            if let Some(pose) = metadata.pose {
+                fusion.replay(&frame, pose.position, pose.forward, pose.up)?;
+                last_accepted_frame = metadata.accepted_frame;
+                return Ok(());
             }
             crate::capture::track(&mut fusion, previous.as_ref(), &frame, 700, 4000)?;
             previous = Some(frame);
             println!(
                 "{}",
                 serde_json::json!({
-                    "view": view.file_name().and_then(|s| s.to_str()),
+                    "view": view.path.file_name().and_then(|s| s.to_str()),
                     "camera_position_m": fusion.position(),
                     "forward": fusion.orientation(),
                     "up": fusion.up()
@@ -70,7 +83,7 @@ fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(),
                     return Err(error);
                 }
                 skipped += 1;
-                let warning = format!("{}: {error}", view.display());
+                let warning = format!("{}: {error}", view.path.display());
                 eprintln!("Warning: skipped {warning}");
                 last_warning = Some(warning);
             }
@@ -83,8 +96,13 @@ fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(),
         }
     }
     if integrated == 0 {
+        let kind = if with_supplemental_depth {
+            "recorded"
+        } else {
+            "RGB-D"
+        };
         return Err(format!(
-            "No usable RGB-D views. Skipped {skipped} of {total}. Last skipped view: {}",
+            "No usable {kind} views. Skipped {skipped} of {total}. Last skipped view: {}",
             last_warning.as_deref().unwrap_or("unknown")
         ));
     }
@@ -99,6 +117,30 @@ fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(),
         model.indices.len() / 3,
     );
     Ok(())
+}
+
+struct ReplayInput {
+    view: ArchiveEntry,
+    metadata: Result<ViewMetadata, String>,
+}
+
+fn replay_order(views: Vec<ArchiveEntry>, retrack: bool, ordered: bool) -> Vec<ReplayInput> {
+    let mut inputs: Vec<_> = views
+        .into_iter()
+        .map(|view| ReplayInput {
+            metadata: load_metadata(&view.path, retrack, view.depth_only, ordered),
+            view,
+        })
+        .collect();
+    if ordered {
+        // Folder names have independent counters. Prefer the color-bearing
+        // observation when both kinds contain the same accepted frame.
+        inputs.sort_by_key(|input| {
+            let frame = input.metadata.as_ref().ok().and_then(|m| m.accepted_frame);
+            (frame.is_none(), frame, input.view.depth_only)
+        });
+    }
+    inputs
 }
 
 /// Recover independent local coordinate systems when a recording has gaps.
@@ -193,12 +235,31 @@ pub fn recover(folder: &Path, output: &Path, voxel_mm: f32) -> Result<Vec<PathBu
 }
 
 pub(crate) fn view_directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(archive_entries(folder, false)?
+        .into_iter()
+        .map(|view| view.path)
+        .collect())
+}
+
+struct ArchiveEntry {
+    path: PathBuf,
+    depth_only: bool,
+}
+
+fn archive_entries(folder: &Path, include_depth: bool) -> Result<Vec<ArchiveEntry>, String> {
     let entries = fs::read_dir(folder).map_err(|error| format!("Open archive: {error}"))?;
     let mut views = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| format!("Read archive directory: {error}"))?;
         let name = entry.file_name();
-        let Some(number) = name.to_str().and_then(|name| name.strip_prefix("view-")) else {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let (number, depth_only) = if let Some(number) = name.strip_prefix("view-") {
+            (number, false)
+        } else if let Some(number) = name.strip_prefix("depth-").filter(|_| include_depth) {
+            (number, true)
+        } else {
             continue;
         };
         if number.len() != 6 || !number.bytes().all(|digit| digit.is_ascii_digit()) {
@@ -207,12 +268,15 @@ pub(crate) fn view_directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
         if views.len() == MAX_VIEW_COUNT {
             return Err("The archive contains too many views to replay.".into());
         }
-        views.push(entry.path());
+        views.push(ArchiveEntry {
+            path: entry.path(),
+            depth_only,
+        });
     }
     if views.is_empty() {
         return Err("The archive has no completed RGB-D views.".into());
     }
-    views.sort_unstable();
+    views.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(views)
 }
 
@@ -220,6 +284,12 @@ struct Pose {
     position: [f32; 3],
     forward: [f32; 3],
     up: [f32; 3],
+}
+
+struct ViewMetadata {
+    accepted_frame: Option<u64>,
+    intrinsics: [f32; 4],
+    pose: Option<Pose>,
 }
 
 pub fn playback_frame(folder: &Path) -> Result<Frame, String> {
@@ -285,6 +355,17 @@ pub fn photo(folder: &Path, index: usize) -> Result<crate::photos::Photo, String
 }
 
 fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), String> {
+    let metadata = load_metadata(folder, retrack, false, false)?;
+    let frame = load_observation(folder, metadata.intrinsics, false)?;
+    Ok((frame, metadata.pose))
+}
+
+fn load_metadata(
+    folder: &Path,
+    retrack: bool,
+    depth_only: bool,
+    ordered: bool,
+) -> Result<ViewMetadata, String> {
     let metadata =
         fs::symlink_metadata(folder).map_err(|error| format!("Read view directory: {error}"))?;
     if !metadata.is_dir() {
@@ -304,10 +385,15 @@ fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), Stri
         .filter(|views| views.len() == 1)
         .and_then(|views| views.first())
         .ok_or("Expected exactly one archived view.")?;
-    if view["depth_mm"] != "depth-01.png"
-        || view["aligned_color"] != "aligned-01.png"
-        || view["invalid_depth"] != 0
-    {
+    let valid_color = if depth_only {
+        view["depth_only"] == true
+            && view.get("aligned_color").is_none()
+            && view.get("image").is_none()
+            && view.get("tracked").is_none_or(|tracked| tracked == true)
+    } else {
+        view["aligned_color"] == "aligned-01.png"
+    };
+    if view["depth_mm"] != "depth-01.png" || view["invalid_depth"] != 0 || !valid_color {
         return Err("Unsupported archive depth or aligned color metadata.".into());
     }
     let intrinsics = &view["depth_intrinsics"];
@@ -326,10 +412,14 @@ fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), Stri
     let pose = if retrack {
         None
     } else {
-        if view["room_section"].as_u64().is_some_and(|n| n > 1) {
+        let section = view["room_section"].as_u64();
+        if section.is_some_and(|n| n > 1) {
             return Err(
                 "This view belongs to a separate room section. Use --recover-sections.".into(),
             );
+        }
+        if depth_only && view.get("room_section").is_some() && section != Some(1) {
+            return Err("Invalid room section in supplemental depth metadata.".into());
         }
         if view["tracked"] == false {
             return Err("No recorded pose. Use --retrack-room to estimate it from depth.".into());
@@ -350,17 +440,33 @@ fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), Stri
         }
         Some(pose)
     };
+    let accepted_frame = if ordered || depth_only {
+        Some(
+            view["accepted_frame"]
+                .as_u64()
+                .filter(|&number| number > 0)
+                .ok_or("Invalid accepted frame number in view metadata.")?,
+        )
+    } else {
+        None
+    };
+    Ok(ViewMetadata {
+        accepted_frame,
+        intrinsics: [fx, fy, cx, cy],
+        pose,
+    })
+}
+
+fn load_observation(
+    folder: &Path,
+    [fx, fy, cx, cy]: [f32; 4],
+    depth_only: bool,
+) -> Result<Frame, String> {
     let depth_png = image(
         &folder.join("depth-01.png"),
         png::ColorType::Grayscale,
         png::BitDepth::Sixteen,
         2,
-    )?;
-    let rgb_png = image(
-        &folder.join("aligned-01.png"),
-        png::ColorType::Rgb,
-        png::BitDepth::Eight,
-        3,
     )?;
     let depth: Vec<_> = depth_png
         .as_chunks::<2>()
@@ -371,26 +477,30 @@ fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), Stri
     if depth.iter().any(|&depth| depth > 10_000) {
         return Err("Depth PNG contains values above the Kinect's 10,000 mm range.".into());
     }
-    let rgb = rgb_png
+    let rgb = if depth_only {
+        Vec::new()
+    } else {
+        image(
+            &folder.join("aligned-01.png"),
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            3,
+        )?
         .as_chunks::<3>()
         .0
-        .iter()
-        .map(|pixel| [pixel[0], pixel[1], pixel[2]])
-        .collect();
-    Ok((
-        Frame {
-            width: WIDTH,
-            height: HEIGHT,
-            depth,
-            rgb,
-            color_uv: vec![],
-            fx,
-            fy,
-            cx,
-            cy,
-        },
-        pose,
-    ))
+        .to_vec()
+    };
+    Ok(Frame {
+        width: WIDTH,
+        height: HEIGHT,
+        depth,
+        rgb,
+        color_uv: vec![],
+        fx,
+        fy,
+        cx,
+        cy,
+    })
 }
 
 fn scalar(value: &Value, name: &str, min: f64, max: f64) -> Result<f32, String> {
@@ -486,6 +596,161 @@ mod tests {
     use super::*;
     use crate::{archive::Archive, photos::Photo};
     use std::sync::Arc;
+
+    fn depth_patch(mm: u16) -> Vec<u16> {
+        let mut depth = vec![0; WIDTH * HEIGHT];
+        for row in depth
+            .as_chunks_mut::<WIDTH>()
+            .0
+            .iter_mut()
+            .skip(160)
+            .take(160)
+        {
+            row[240..400].fill(mm);
+        }
+        depth
+    }
+
+    fn supplemental(path: &Path, frame: u64, x: f32, mm: u16) -> Value {
+        fs::create_dir(path).unwrap();
+        let mut png = png::Encoder::new(
+            File::create(path.join("depth-01.png")).unwrap(),
+            WIDTH as u32,
+            HEIGHT as u32,
+        );
+        png.set_color(png::ColorType::Grayscale);
+        png.set_depth(png::BitDepth::Sixteen);
+        png.write_header()
+            .unwrap()
+            .write_image_data(
+                &depth_patch(mm)
+                    .into_iter()
+                    .flat_map(u16::to_be_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let metadata = serde_json::json!([{
+            "depth_only": true, "depth_mm": "depth-01.png", "invalid_depth": 0,
+            "accepted_frame": frame,
+            "camera_position_m": [x, 0., 0.], "forward": [0., 0., -1.], "up": [0., 1., 0.],
+            "depth_intrinsics": {"size": [WIDTH, HEIGHT], "fx": 580., "fy": 580., "cx": 320., "cy": 240.}
+        }]);
+        fs::write(path.join("views.json"), metadata.to_string()).unwrap();
+        metadata
+    }
+
+    #[test]
+    fn rebuild_merges_supplemental_geometry_in_accepted_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let mut archive = Archive::start(&root).unwrap();
+        let color = [80, 92, 126];
+        let photo = |frame, x, color: Option<[u8; 3]>| {
+            let rgb = color.map_or_else(Vec::new, |pixel| vec![pixel; WIDTH * HEIGHT]);
+            Photo {
+                pixels: Arc::new(rgb.clone()),
+                observation: Arc::new(Frame {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    depth: depth_patch(1600),
+                    rgb,
+                    color_uv: Vec::new(),
+                    fx: 580.,
+                    fy: 580.,
+                    cx: 320.,
+                    cy: 240.,
+                }),
+                position: [x, 0., 0.],
+                forward: [0., 0., -1.],
+                up: [0., 1., 0.],
+                frame,
+            }
+        };
+        archive.submit(photo(3, 0., Some(color)));
+        archive.submit_depth(photo(3, -3., None), 0);
+        archive.submit_depth(photo(7, 2.5, None), 0);
+        archive.submit_depth(photo(1, 1.3, None), 0);
+        archive.submit_depth(photo(8, -5., None), 1);
+        archive.finish().unwrap();
+        fs::create_dir(root.join(".writing-depth-000005")).unwrap();
+
+        assert_eq!(view_directories(&root).unwrap(), [root.join("view-000001")]);
+        assert!(playback_frame(&root.join("depth-000001")).is_err());
+        let plan = replay_order(archive_entries(&root, true).unwrap(), false, true);
+        let names: Vec<_> = plan
+            .iter()
+            .map(|input| input.view.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "depth-000003",
+                "view-000001",
+                "depth-000001",
+                "depth-000002",
+                "depth-000004"
+            ]
+        );
+        assert!(plan[4]
+            .metadata
+            .as_ref()
+            .err()
+            .unwrap()
+            .contains("separate room section"));
+
+        let output = temp.path().join("rebuilt.ply");
+        rebuild(&root, &output, 16.).unwrap();
+        let mesh = export::load(&output).unwrap();
+        assert!(mesh
+            .vertices
+            .iter()
+            .any(|vertex| vertex.color[..3] == color));
+        assert!(mesh.vertices.iter().any(|vertex| vertex.position[0] > 1.));
+        assert!(mesh.vertices.iter().any(|vertex| vertex.position[0] > 2.));
+        assert!(mesh.vertices.iter().all(|vertex| vertex.position[0] > -1.));
+
+        let legacy = temp.path().join("retracked.ply");
+        retrack(&root, &legacy, 16.).unwrap();
+        let mesh = export::load(&legacy).unwrap();
+        assert!(mesh
+            .vertices
+            .iter()
+            .all(|vertex| vertex.position[0].abs() < 0.5));
+
+        fs::write(root.join("view-000001/aligned-01.png"), b"truncated").unwrap();
+        let fallback = temp.path().join("fallback.ply");
+        rebuild(&root, &fallback, 16.).unwrap();
+        let mesh = export::load(&fallback).unwrap();
+        assert!(mesh.vertices.iter().any(|vertex| vertex.position[0] < -2.));
+    }
+
+    #[test]
+    fn rejects_invalid_supplemental_metadata_and_depth_samples() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("depth-000001");
+        let metadata = supplemental(&path, 1, 0., 10_001);
+        let valid = load_metadata(&path, false, true, true).unwrap();
+        assert!(load_observation(&path, valid.intrinsics, true)
+            .err()
+            .unwrap()
+            .contains("10,000 mm"));
+        for (key, value) in [
+            ("depth_mm", serde_json::json!("../depth-01.png")),
+            ("depth_only", serde_json::json!(false)),
+            ("image", serde_json::json!("view-01.png")),
+            ("accepted_frame", serde_json::json!(0)),
+            ("room_section", serde_json::json!("1")),
+            ("forward", serde_json::json!([0., 0., -2.])),
+        ] {
+            let mut invalid = metadata.clone();
+            invalid[0][key] = value;
+            fs::write(path.join("views.json"), invalid.to_string()).unwrap();
+            assert!(load_metadata(&path, false, true, true).is_err(), "{key}");
+        }
+        let output = temp.path().join("invalid.ply");
+        assert!(rebuild(temp.path(), &output, 16.).is_err());
+        assert!(!output.exists());
+    }
 
     #[test]
     fn native_hd_photo_preserves_last_row_and_exact_projection() {

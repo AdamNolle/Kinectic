@@ -110,11 +110,29 @@ fn suspend_auxiliary(ready: &AtomicBool, input: &Mutex<InputQueue>) {
     }
 }
 
-struct ColorReference {
+pub(crate) struct ColorReference {
     frame: Arc<Frame>,
     pose: (Vec3, Quat),
 }
 impl ColorReference {
+    pub(crate) fn new(frame: Arc<Frame>, fusion: &Fusion) -> Self {
+        Self {
+            frame,
+            pose: Self::pose(fusion),
+        }
+    }
+
+    pub(crate) fn track(
+        previous: Option<&Self>,
+        fusion: &mut Fusion,
+        frame: &Frame,
+        s: Settings,
+    ) -> Result<(), String> {
+        track_with_seed(fusion, frame, s.near, s.far, |volume| {
+            previous.and_then(|last| last.seed(volume, frame))
+        })
+    }
+
     fn pose(fusion: &Fusion) -> (Vec3, Quat) {
         let forward = Vec3::from_array(fusion.orientation());
         let up = Vec3::from_array(fusion.up());
@@ -175,6 +193,7 @@ pub struct Camera {
     pub error: Arc<Mutex<Option<String>>>,
     pub paused: Arc<AtomicBool>,
     pub extra_depth: Arc<AtomicBool>,
+    pub record_depth: Arc<AtomicBool>,
     pub full_preview: Arc<AtomicBool>,
     pub boundaries: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -313,6 +332,8 @@ impl Camera {
             std::env::var_os("KINECTIC_EXTRA_DEPTH").is_none_or(|value| value != "0"),
         ));
         let use_extra = extra_depth.clone();
+        let record_depth = Arc::new(AtomicBool::new(true));
+        let record_auxiliary = record_depth.clone();
         let full_preview = Arc::new(AtomicBool::new(false));
         let fine = full_preview.clone();
         let boundaries = Arc::new(AtomicBool::new(false));
@@ -662,9 +683,7 @@ impl Camera {
                             let mut result = if auxiliary {
                                 fusion.integrate(&f, s.near, s.far)
                             } else {
-                                track_with_seed(&mut fusion, &f, s.near, s.far, |volume| {
-                                    previous.as_ref().and_then(|last| last.seed(volume, &f))
-                                })
+                                ColorReference::track(previous.as_ref(), &mut fusion, &f, s)
                             };
                             if !auxiliary
                                 && result.is_err()
@@ -683,12 +702,27 @@ impl Camera {
                                 Ok(()) => {
                                     room.tracked();
                                     good += 1;
-                                    if !auxiliary {
+                                    if auxiliary {
+                                        if record_auxiliary.load(Ordering::Relaxed) {
+                                            if let Some(writer) = recorder.lock().unwrap().as_mut()
+                                            {
+                                                writer.submit_depth(
+                                                    crate::photos::Photo {
+                                                        frame: good,
+                                                        pixels: raw.clone(),
+                                                        observation: Arc::new(f),
+                                                        position: fusion.position(),
+                                                        forward: fusion.orientation(),
+                                                        up: fusion.up(),
+                                                    },
+                                                    room.index,
+                                                );
+                                            }
+                                        }
+                                    } else {
                                         let frame = Arc::new(f);
-                                        previous = Some(ColorReference {
-                                            frame: frame.clone(),
-                                            pose: ColorReference::pose(&fusion),
-                                        });
+                                        previous =
+                                            Some(ColorReference::new(frame.clone(), &fusion));
                                         observation = Some(frame);
                                         auxiliary_ready.store(
                                             interactive && hd && use_extra.load(Ordering::Relaxed),
@@ -872,6 +906,7 @@ impl Camera {
             stop,
             paused,
             extra_depth,
+            record_depth,
             full_preview,
             boundaries,
             thread: Some(worker),

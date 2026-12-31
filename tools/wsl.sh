@@ -27,7 +27,11 @@ export KINECTIC_WINDOWS_EXE
 
 # The process that owns the physical USB device can read its descriptors.
 case "${1:-}" in
-    --device-info|--firmware-info) exec "$KINECTIC_WINDOWS_EXE" "$@" ;;
+    --record-raw)
+        [[ $# == 3 ]] || { echo 'Use --record-raw SECONDS NEW_FILE.kraw' >&2; exit 1; }
+        destination=$(wslpath -w "$(realpath -m -- "$3")")
+        exec "$KINECTIC_WINDOWS_EXE" "$1" "$2" "$destination" ;;
+    --device-info|--firmware-info|--verify-raw) exec "$KINECTIC_WINDOWS_EXE" "$@" ;;
 esac
 
 # With a hybrid-GPU machine, opt in to WSLg X11 and Mesa's NVIDIA adapter.

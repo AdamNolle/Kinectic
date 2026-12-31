@@ -2,13 +2,13 @@
 
 use crate::photos::{self, Photo};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-    mpsc::{self, Receiver, SyncSender},
-    Arc,
+    Arc, Condvar, Mutex,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_BYTES: u64 = 4_000_000_000;
 const METADATA_RESERVE: u64 = 4096;
 const QUEUE_CAPACITY: usize = 4;
+const PHOTO_SPACE_RESERVE: u64 = 8_000_000;
 
 struct View {
     section: usize,
@@ -24,18 +25,79 @@ struct View {
     submitted_unix_ms: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Rgbd,
+    Depth,
+}
+
+#[derive(Default)]
+struct Pending {
+    rgbd: VecDeque<View>,
+    depth: VecDeque<View>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: Mutex<Pending>,
+    ready: Condvar,
+}
+
+impl Queue {
+    fn push(&self, kind: Kind, view: View) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.closed {
+            return false;
+        }
+        let views = match kind {
+            Kind::Rgbd => &mut pending.rgbd,
+            Kind::Depth => &mut pending.depth,
+        };
+        if views.len() >= QUEUE_CAPACITY {
+            return false;
+        }
+        views.push_back(view);
+        self.ready.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<(Kind, View)> {
+        let mut pending = self.pending.lock().unwrap();
+        loop {
+            if let Some(view) = pending.rgbd.pop_front() {
+                return Some((Kind::Rgbd, view));
+            }
+            if let Some(view) = pending.depth.pop_front() {
+                return Some((Kind::Depth, view));
+            }
+            if pending.closed {
+                return None;
+            }
+            pending = self.ready.wait(pending).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        self.pending.lock().unwrap().closed = true;
+        self.ready.notify_one();
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     saved: AtomicUsize,
     untracked: AtomicUsize,
+    depth_saved: AtomicUsize,
+    depth_dropped: AtomicUsize,
     stream_errors: AtomicUsize,
-    last_error: std::sync::Mutex<Option<(u64, String)>>,
+    last_error: Mutex<Option<(u64, String)>>,
     dropped: AtomicUsize,
     closed: AtomicBool,
 }
 
 pub struct Archive {
-    sender: Option<SyncSender<View>>,
+    queue: Arc<Queue>,
     writer: Option<JoinHandle<Result<String, String>>>,
     counts: Arc<Counts>,
 }
@@ -58,15 +120,16 @@ impl Archive {
             .create(folder)
             .map_err(|e| format!("Create archive {}: {e}", folder.display()))?;
         let folder = fs::canonicalize(folder).map_err(|e| format!("Open archive: {e}"))?;
-        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let queue = Arc::new(Queue::default());
+        let pending = Arc::clone(&queue);
         let counts = Arc::new(Counts::default());
         let stats = Arc::clone(&counts);
         let writer = thread::Builder::new()
             .name("rgbd-archive".into())
-            .spawn(move || write_archive(&folder, receiver, stats, max_bytes))
+            .spawn(move || write_archive(&folder, pending, stats, max_bytes))
             .map_err(|e| format!("Start archive writer: {e}"))?;
         Ok(Self {
-            sender: Some(sender),
+            queue,
             writer: Some(writer),
             counts,
         })
@@ -74,18 +137,22 @@ impl Archive {
 
     /// Queue a tracked view. When the queue is full, discard the incoming view.
     pub fn submit(&mut self, photo: Photo) {
-        self.enqueue(photo, None, 0);
+        self.enqueue(Kind::Rgbd, photo, None, 0);
     }
 
     pub fn submit_section(&mut self, photo: Photo, section: usize) {
         if section == 0 {
             self.submit(photo)
         } else {
-            self.enqueue(photo, None, section)
+            self.enqueue(Kind::Rgbd, photo, None, section)
         }
     }
     pub fn submit_untracked(&mut self, photo: Photo, reason: String) {
-        self.enqueue(photo, Some(reason), 0);
+        self.enqueue(Kind::Rgbd, photo, Some(reason), 0);
+    }
+
+    pub fn submit_depth(&mut self, photo: Photo, section: usize) {
+        self.enqueue(Kind::Depth, photo, None, section);
     }
 
     pub fn untracked_count(&self) -> usize {
@@ -98,20 +165,31 @@ impl Archive {
             Some((unix_ms(), error.chars().take(320).collect()));
     }
 
-    fn enqueue(&mut self, photo: Photo, reason: Option<String>, section: usize) {
-        let Some(sender) = &self.sender else { return };
+    fn enqueue(&mut self, kind: Kind, photo: Photo, reason: Option<String>, section: usize) {
         if self.counts.closed.load(Relaxed)
-            || sender
-                .try_send(View {
+            || !self.queue.push(
+                kind,
+                View {
                     section,
                     reason,
                     photo,
                     submitted_unix_ms: unix_ms(),
-                })
-                .is_err()
+                },
+            )
         {
-            self.counts.dropped.fetch_add(1, Relaxed);
+            let dropped = match kind {
+                Kind::Rgbd => &self.counts.dropped,
+                Kind::Depth => &self.counts.depth_dropped,
+            };
+            dropped.fetch_add(1, Relaxed);
         }
+    }
+
+    pub fn depth_counts(&self) -> (usize, usize) {
+        (
+            self.counts.depth_saved.load(Relaxed),
+            self.counts.depth_dropped.load(Relaxed),
+        )
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -122,13 +200,18 @@ impl Archive {
     }
 
     pub fn finish(mut self) -> Result<String, String> {
-        // Closing the last sender lets the worker drain all queued views.
-        self.sender.take();
+        self.queue.close();
         self.writer
             .take()
             .unwrap()
             .join()
             .map_err(|_| "Archive writer stopped unexpectedly.".to_string())?
+    }
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        self.queue.close();
     }
 }
 
@@ -141,24 +224,44 @@ fn unix_ms() -> u64 {
 
 fn write_archive(
     folder: &Path,
-    receiver: Receiver<View>,
+    queue: Arc<Queue>,
     counts: Arc<Counts>,
     max_bytes: u64,
 ) -> Result<String, String> {
     let started_unix_ms = unix_ms();
     let mut bytes = 0;
+    let mut depth_bytes = 0;
     let mut limit_reached = false;
     let mut failure = None;
-    for view in receiver {
+    let mut depth_error = None;
+    while let Some((kind, view)) = queue.pop() {
+        let remaining = max_bytes.saturating_sub(bytes + METADATA_RESERVE);
+        if kind == Kind::Depth {
+            if !limit_reached && failure.is_none() {
+                let reserve = PHOTO_SPACE_RESERVE.min(max_bytes / 32);
+                match save_depth(
+                    folder,
+                    view,
+                    counts.depth_saved.load(Relaxed) + 1,
+                    remaining.saturating_sub(reserve),
+                ) {
+                    Ok(Some(written)) => {
+                        bytes += written;
+                        depth_bytes += written;
+                        counts.depth_saved.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => depth_error = Some(error.chars().take(320).collect::<String>()),
+                }
+            }
+            counts.depth_dropped.fetch_add(1, Relaxed);
+            continue;
+        }
         let saved = counts.saved.load(Relaxed);
         let untracked = view.reason.is_some();
         if !limit_reached && failure.is_none() {
-            match save_view(
-                folder,
-                view,
-                saved + 1,
-                max_bytes.saturating_sub(bytes + METADATA_RESERVE),
-            ) {
+            match save_view(folder, view, saved + 1, remaining) {
                 Ok(Some(written)) => {
                     bytes += written;
                     if untracked {
@@ -177,6 +280,8 @@ fn write_archive(
 
     let saved = counts.saved.load(Relaxed);
     let dropped = counts.dropped.load(Relaxed);
+    let depth_saved = counts.depth_saved.load(Relaxed);
+    let depth_dropped = counts.depth_dropped.load(Relaxed);
     let status = if failure.is_some() {
         "write_error"
     } else if limit_reached {
@@ -193,6 +298,10 @@ fn write_archive(
         "finished_unix_ms": unix_ms(),
         "saved": saved,
         "dropped": dropped,
+        "depth_saved": depth_saved,
+        "depth_dropped": depth_dropped,
+        "depth_bytes": depth_bytes,
+        "last_depth_write_error": depth_error,
         "view_bytes": bytes,
         "max_archive_bytes": max_bytes,
         "status": status,
@@ -215,8 +324,13 @@ fn write_archive(
     } else {
         ""
     };
+    let depth_note = if depth_saved > 0 || depth_dropped > 0 {
+        format!(" Saved {depth_saved} depth-only views, dropped {depth_dropped}.")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "Saved {saved} RGB-D views, dropped {dropped}.{note}"
+        "Saved {saved} RGB-D views, dropped {dropped}.{depth_note}{note}"
     ))
 }
 
@@ -268,8 +382,70 @@ fn save_view(
         }),
     )
     .map_err(|e| format!("Write view timestamp: {e}"))?;
+    publish_view(&source, folder.join(format!("view-{index:06}")), remaining)
+}
+
+fn save_depth(
+    folder: &Path,
+    view: View,
+    index: usize,
+    remaining: u64,
+) -> Result<Option<u64>, String> {
+    if remaining == 0 {
+        return Ok(None);
+    }
+    let photo = view.photo;
+    let frame = &photo.observation;
+    if !photo.pixels.is_empty()
+        || !frame.rgb.is_empty()
+        || photo.frame == 0
+        || frame.width == 0
+        || frame.height == 0
+        || frame.width.checked_mul(frame.height) != Some(frame.depth.len())
+    {
+        return Err("Invalid tracked depth-only view.".into());
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".writing-")
+        .tempdir_in(folder)
+        .map_err(|e| format!("Stage archive depth view: {e}"))?;
+    let source = staging.path().join("depth");
+    fs::create_dir(&source).map_err(|e| format!("Prepare archive depth view: {e}"))?;
+    let dims = [frame.width, frame.height];
+    let depth: Vec<_> = frame
+        .depth
+        .iter()
+        .flat_map(|sample| sample.to_be_bytes())
+        .collect();
+    let filename = "depth-01.png";
+    photos::write_png(
+        &source.join(filename),
+        dims,
+        png::ColorType::Grayscale,
+        png::BitDepth::Sixteen,
+        &depth,
+    )?;
+    write_json(
+        &source.join("views.json"),
+        &json!([{
+            "accepted_frame": photo.frame,
+            "room_section": view.section + 1,
+            "camera_position_m": photo.position,
+            "forward": photo.forward,
+            "up": photo.up,
+            "depth_only": true,
+            "depth_mm": filename,
+            "invalid_depth": 0,
+            "depth_intrinsics": {"size": dims, "fx": frame.fx, "fy": frame.fy, "cx": frame.cx, "cy": frame.cy},
+        }]),
+    )
+    .map_err(|e| format!("Write depth view metadata: {e}"))?;
+    publish_view(&source, folder.join(format!("depth-{index:06}")), remaining)
+}
+
+fn publish_view(source: &Path, dest: PathBuf, remaining: u64) -> Result<Option<u64>, String> {
     let mut bytes = 0;
-    for entry in fs::read_dir(&source).map_err(|e| e.to_string())? {
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
         bytes += entry
             .and_then(|entry| entry.metadata())
             .map_err(|e| e.to_string())?
@@ -278,7 +454,6 @@ fn save_view(
     if bytes > remaining {
         return Ok(None);
     }
-    let dest: PathBuf = folder.join(format!("view-{index:06}"));
     fs::rename(source, &dest).map_err(|e| format!("Publish {}: {e}", dest.display()))?;
     Ok(Some(bytes))
 }
@@ -318,6 +493,101 @@ mod tests {
             position: [1., 0., 2.],
             forward: [0., 0., -1.],
         }
+    }
+
+    fn depth_photo(frame: usize) -> Photo {
+        let mut photo = photo(frame);
+        photo.pixels = Arc::default();
+        Arc::make_mut(&mut photo.observation).rgb.clear();
+        photo
+    }
+
+    #[test]
+    fn writes_pose_and_lossless_metric_depth_without_color_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("mixed");
+        let mut archive = Archive::start(&folder).unwrap();
+        archive.submit(photo(10));
+        archive.submit_depth(depth_photo(11), 0);
+        archive.submit_depth(depth_photo(12), 1);
+        archive.submit_section(photo(13), 1);
+        assert_eq!(
+            archive.finish().unwrap(),
+            "Saved 2 RGB-D views, dropped 0. Saved 2 depth-only views, dropped 0."
+        );
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        };
+        let mut depth_bytes = 0;
+        for (index, accepted, section) in [(1, 11, 1), (2, 12, 2)] {
+            let view = folder.join(format!("depth-{index:06}"));
+            let manifest = read(&view.join("views.json"));
+            let metadata = &manifest[0];
+            assert_eq!(metadata["accepted_frame"], accepted);
+            assert_eq!(metadata["room_section"], section);
+            assert_eq!(metadata["depth_only"], true);
+            assert_eq!(metadata["depth_mm"], "depth-01.png");
+            assert_eq!(metadata["invalid_depth"], 0);
+            assert_eq!(metadata["camera_position_m"], json!([1.0, 0.0, 2.0]));
+            assert_eq!(metadata["forward"], json!([0.0, 0.0, -1.0]));
+            assert_eq!(metadata["up"], json!([0.0, 1.0, 0.0]));
+            assert_eq!(metadata["depth_intrinsics"]["size"], json!([2, 1]));
+            assert!(metadata.get("image").is_none());
+            assert!(metadata.get("aligned_color").is_none());
+            assert_eq!(fs::read_dir(&view).unwrap().count(), 2);
+            for entry in fs::read_dir(&view).unwrap() {
+                depth_bytes += entry.unwrap().metadata().unwrap().len();
+            }
+            let file = File::open(view.join("depth-01.png")).unwrap();
+            let mut decoder = png::Decoder::new(file).read_info().unwrap();
+            let mut data = [0; 4];
+            let info = decoder.next_frame(&mut data).unwrap();
+            assert_eq!(info.bit_depth, png::BitDepth::Sixteen);
+            assert_eq!(data, [0, 0, 4, 176]);
+        }
+        let summary = read(&folder.join("archive.json"));
+        assert_eq!(summary["saved"], 2);
+        assert_eq!(summary["depth_saved"], 2);
+        assert_eq!(summary["depth_dropped"], 0);
+        assert_eq!(summary["depth_bytes"], depth_bytes);
+        assert!(summary["view_bytes"].as_u64().unwrap() > depth_bytes);
+    }
+
+    #[test]
+    fn depth_backpressure_does_not_consume_rgbd_queue_capacity() {
+        let queue = Queue::default();
+        let view = |frame| View {
+            photo: depth_photo(frame),
+            section: 0,
+            reason: None,
+            submitted_unix_ms: 0,
+        };
+        for i in 1..=QUEUE_CAPACITY {
+            assert!(queue.push(Kind::Depth, view(i)));
+        }
+        assert!(!queue.push(Kind::Depth, view(5)));
+        assert!(queue.push(Kind::Rgbd, view(6)));
+        queue.close();
+        assert!(matches!(queue.pop(), Some((Kind::Rgbd, item)) if item.photo.frame == 6));
+        for i in 1..=QUEUE_CAPACITY {
+            assert!(matches!(queue.pop(), Some((Kind::Depth, item)) if item.photo.frame == i));
+        }
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn depth_only_write_failure_leaves_photos_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("mixed");
+        let mut archive = Archive::start(&folder).unwrap();
+        archive.submit_depth(photo(11), 0);
+        archive.submit(photo(12));
+        assert_eq!(
+            archive.finish().unwrap(),
+            "Saved 1 RGB-D views, dropped 0. Saved 0 depth-only views, dropped 1."
+        );
+        assert!(folder.join("view-000001").is_dir());
+        assert!(!folder.join("depth-000001").exists());
     }
 
     #[test]
@@ -392,5 +662,22 @@ mod tests {
         let summary = fs::read(folder.join("archive.json")).unwrap();
         let data: serde_json::Value = serde_json::from_slice(&summary).unwrap();
         assert_eq!(data["status"], "size_limit");
+    }
+
+    #[test]
+    fn limited_shared_budget_drops_supplemental_depth_on_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("limited-depth");
+        let mut archive = Archive::start_with_limit(&folder, METADATA_RESERVE + 32).unwrap();
+        archive.submit_depth(depth_photo(1), 0);
+        assert_eq!(
+            archive.finish().unwrap(),
+            "Saved 0 RGB-D views, dropped 0. Saved 0 depth-only views, dropped 1."
+        );
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(folder.join("archive.json")).unwrap()).unwrap();
+        assert_eq!(summary["view_bytes"], 0);
+        assert_eq!(summary["status"], "complete");
     }
 }

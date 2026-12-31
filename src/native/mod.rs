@@ -2,6 +2,7 @@
 //! checks packets and pairs complete frames. CPU decoding has its own worker.
 mod control;
 mod packets;
+pub(crate) mod raw;
 mod sync;
 mod usb;
 
@@ -239,5 +240,9 @@ pub(super) fn stream(
     result.and(stopped).and(drained).and(decoded)
 }
 fn stats(d: &packets::Stream, v: &packets::Stream) -> String {
-    format!("Depth / RGB packets {} / {}, complete {} / {}, broken {} / {}, last payload totals {} / {}, rates {:.2} / {:.2} Hz.",d.packets,v.packets,d.frames,v.frames,d.damaged,v.damaged,d.last_end,v.last_end,d.fps(),v.fps())
+    format!(
+        "Depth / RGB packets {} / {}, complete {} / {}, broken {} / {} ({} / {} before first complete frame), last payload totals {} / {}, rates {:.2} / {:.2} Hz.",
+        d.packets,v.packets,d.frames,v.frames,d.damaged,v.damaged,
+        d.startup_damage,v.startup_damage,d.last_end,v.last_end,d.fps(),v.fps()
+    )
 }

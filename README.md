@@ -49,6 +49,8 @@ Building from source? Windows needs Visual Studio 2022 C++ Build Tools, CMake, G
 
 **Sharper color** captures 1280 × 960 at about 12 fps on the tested Xbox 360 Kinect. Leave **Fuse between photos** on to use the extra depth frames for geometry. **Smooth motion** captures color at 640 × 480 up to 30 fps. Both modes use 640 × 480 depth. The [scanning guide](docs/scanning.md) covers motorized views, lost tracking, material hints and recovering an interrupted recording.
 
+**Keep the sensor originals.** In **Room → Sharper color → Sensor originals**, record a timed pass without preview processing. Kinectic saves the original Bayer images, packed depth, sensor timestamps and optical calibration locally. It then builds the room and opens it for review. Allow about 550 MB for 20 seconds. [Read the format and recovery guide](docs/scanning.md#keep-the-original-sensor-samples).
+
 ## Check dimensions before modeling
 
 Include a ruler on the same plane as the feature you care about. Click two widely spaced markings and open **Set scale from known length**. Check the difference before applying a correction. Verify a second known distance independently. Keep the original PLY.

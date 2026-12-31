@@ -54,7 +54,7 @@ Close the live viewer first. Run these commands from the folder containing Kinec
 
 These tests run in memory. They leave the motor position and device firmware unchanged. The version query uses the [PrimeSense GetVersion format](https://github.com/avin2/SensorKinect/blob/unstable/Source/XnDeviceSensorV2/XnHostProtocol.cpp#L934-L971). The USB revision printed by `--device-info` is a separate field.
 
-Set `KINECTIC_USB_STATS=1` to print packet counts, complete and broken frames, measured delivery rates and clock skew at shutdown. Frame counts include startup. A failed packet discards its frame. Exposure pairing accepts at most 18 ms of skew across the shared 60 MHz device clock.
+Set `KINECTIC_USB_STATS=1` to print packet counts, complete and broken frames, measured delivery rates and clock skew at shutdown. Frame counts include startup. The report separately counts incomplete frames before each stream’s first complete exposure. A failed packet discards its frame. Exposure pairing accepts at most 18 ms of skew across the shared 60 MHz device clock.
 
 The default `KINECTIC_DRIVER=auto` tries native capture first. It can try OpenKinect when native startup fails before the first usable pair. Set `KINECTIC_DRIVER=native` to test the Rust path alone or `KINECTIC_DRIVER=openkinect` for the compatibility backend. An explicit `KINECT_FREENECT_LIB` selects that library when no driver is specified. The Windows bridge inherits Windows environment settings. Set `KINECTIC_EXTRA_DEPTH=0` to start with paired-only fusion.
 

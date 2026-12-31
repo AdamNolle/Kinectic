@@ -1,4 +1,5 @@
 //! Native Kinect v1 high-resolution Bayer capture.
+use std::{sync::OnceLock, thread};
 
 pub const WIDTH: usize = 1280;
 // Our Kinect 360 supplies 960 rows in the mode advertised as 1024. The
@@ -45,8 +46,51 @@ pub(crate) fn demosaic_standard(bayer: &[u8]) -> Vec<[u8; 3]> {
 
 fn demosaic_frame<const W: usize, const H: usize>(bayer: &[u8]) -> Vec<[u8; 3]> {
     let rows = &bayer.as_chunks::<W>().0[..H];
-    let mut green = rows.as_flattened().to_vec();
-    for (y, green_row) in green.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+    let mut pixels = vec![[0; 3]; W * H];
+    let output = pixels.as_chunks_mut::<W>().0;
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    let threads = if W == WIDTH {
+        *THREADS.get_or_init(|| {
+            thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 3))
+        })
+    } else {
+        1
+    };
+    let parallel = threads > 1
+        && thread::scope(|scope| {
+            let strip_height = H.div_ceil(threads);
+            for (i, strip) in output.chunks_mut(strip_height).enumerate() {
+                let start = i * strip_height;
+                if i + 1 == threads {
+                    demosaic_rows::<W, H>(rows, start, strip);
+                } else if thread::Builder::new()
+                    .name("kinect-bayer-rows".into())
+                    .spawn_scoped(scope, move || demosaic_rows::<W, H>(rows, start, strip))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        });
+    if !parallel {
+        demosaic_rows::<W, H>(rows, 0, output);
+    }
+    pixels
+}
+
+fn demosaic_rows<const W: usize, const H: usize>(
+    rows: &[[u8; W]],
+    start: usize,
+    output: &mut [[[u8; 3]; W]],
+) {
+    // Chroma needs green from the adjoining rows. Each strip reconstructs
+    // its own one-row halo from the same raw neighbors as a full frame.
+    let green_start = start.saturating_sub(1);
+    let end = (start + output.len() + 1).min(H);
+    let mut green = rows[green_start..end].as_flattened().to_vec();
+    for (i, green_row) in green.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+        let y = i + green_start;
         let [up, down] = adjacent(y, H);
         let [up_two, down_two] = two_away(y, H);
         let center = &rows[y];
@@ -78,24 +122,27 @@ fn demosaic_frame<const W: usize, const H: usize>(bayer: &[u8]) -> Vec<[u8; 3]> 
     }
 
     let green = green.as_chunks::<W>().0;
-    let mut rgb = Vec::with_capacity(W * H);
-    for y in 0..H {
+    for (i, row) in output.iter_mut().enumerate() {
+        let y = start + i;
         let [up, down] = adjacent(y, H);
         let raw_rows = [&rows[up], &rows[y], &rows[down]];
-        let green_rows = [&green[up], &green[y], &green[down]];
-        if y % 2 == 0 {
-            chroma_row::<W, true>(raw_rows, green_rows, &mut rgb);
+        let green_rows = [
+            &green[up - green_start],
+            &green[y - green_start],
+            &green[down - green_start],
+        ];
+        if y.is_multiple_of(2) {
+            chroma_row::<W, true>(raw_rows, green_rows, row);
         } else {
-            chroma_row::<W, false>(raw_rows, green_rows, &mut rgb);
+            chroma_row::<W, false>(raw_rows, green_rows, row);
         }
     }
-    rgb
 }
 
 fn chroma_row<const W: usize, const RED_ROW: bool>(
     [upper, center, lower]: [&[u8; W]; 3],
     [green_up, green, green_down]: [&[u8; W]; 3],
-    rgb: &mut Vec<[u8; 3]>,
+    rgb: &mut [[u8; 3]; W],
 ) {
     let at_green = |x: usize, left: usize, right: usize| {
         let g = green[x];
@@ -132,19 +179,19 @@ fn chroma_row<const W: usize, const RED_ROW: bool>(
         }
     };
     if RED_ROW {
-        rgb.push(at_green(0, 1, 1));
+        rgb[0] = at_green(0, 1, 1);
         for x in (1..W - 1).step_by(2) {
-            rgb.push(at_color(x, x - 1, x + 1));
-            rgb.push(at_green(x + 1, x, x + 2));
+            rgb[x] = at_color(x, x - 1, x + 1);
+            rgb[x + 1] = at_green(x + 1, x, x + 2);
         }
-        rgb.push(at_color(W - 1, W - 2, W - 2));
+        rgb[W - 1] = at_color(W - 1, W - 2, W - 2);
     } else {
-        rgb.push(at_color(0, 1, 1));
+        rgb[0] = at_color(0, 1, 1);
         for x in (1..W - 1).step_by(2) {
-            rgb.push(at_green(x, x - 1, x + 1));
-            rgb.push(at_color(x + 1, x, x + 2));
+            rgb[x] = at_green(x, x - 1, x + 1);
+            rgb[x + 1] = at_color(x + 1, x, x + 2);
         }
-        rgb.push(at_green(W - 1, W - 2, W - 2));
+        rgb[W - 1] = at_green(W - 1, W - 2, W - 2);
     }
 }
 
@@ -266,26 +313,62 @@ mod tests {
         assert_eq!(color[WIDTH * COMPLETE_HEIGHT - 1][1], 200);
         assert!(sample_registered(&color, 639, 479)[1] > 80);
         assert_eq!(demosaic(&bayer).len(), WIDTH * HEIGHT);
-        let standard = demosaic_standard(&vec![123; 640 * 480]);
+        let standard_raw: Vec<_> = (0..640 * 480)
+            .map(|index| [149, 87, 32][cfa_channel(index % 640, index / 640)])
+            .collect();
+        let standard = demosaic_standard(&standard_raw);
         assert_eq!(standard.len(), 640 * 480);
-        assert!(standard.iter().all(|&pixel| pixel == [123; 3]));
+        assert!(standard.iter().all(|&pixel| pixel == [149, 87, 32]));
     }
 
     #[test]
     fn preserves_every_measured_bayer_sample() {
         let mut seed = 123_u32;
-        let bayer: Vec<_> = (0..PIXELS)
+        let bayer: Vec<_> = (0..WIDTH * COMPLETE_HEIGHT)
             .map(|_| {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (seed >> 24) as u8
             })
             .collect();
-        let rgb = demosaic(&bayer);
-        for (index, (&raw, pixel)) in bayer.iter().zip(rgb).enumerate() {
-            let x = index % WIDTH;
-            let y = index / WIDTH;
-            assert_eq!(pixel[cfa_channel(x, y)], raw);
+        for (width, height, rgb) in [
+            (640, 480, demosaic_standard(&bayer)),
+            (WIDTH, HEIGHT, demosaic(&bayer)),
+            (WIDTH, COMPLETE_HEIGHT, demosaic_complete(&bayer)),
+        ] {
+            assert_eq!(rgb.len(), width * height);
+            for (index, (&raw, pixel)) in bayer.iter().zip(rgb).enumerate() {
+                let x = index % width;
+                let y = index / width;
+                assert_eq!(pixel[cfa_channel(x, y)], raw);
+            }
         }
+    }
+
+    #[test]
+    fn reconstructs_identical_pixels_across_strip_boundaries() {
+        let raw: Vec<_> = (0..WIDTH * COMPLETE_HEIGHT)
+            .map(|i| ((i.wrapping_mul(0x0907_3b27) >> 9) ^ i) as u8)
+            .collect();
+        let rows = raw.as_chunks::<WIDTH>().0;
+        let mut expected = vec![[0; 3]; WIDTH * COMPLETE_HEIGHT];
+        demosaic_rows::<WIDTH, COMPLETE_HEIGHT>(rows, 0, expected.as_chunks_mut::<WIDTH>().0);
+        let mut split = vec![[0; 3]; WIDTH * COMPLETE_HEIGHT];
+        // Odd boundaries exercise both Bayer phases, regardless of available CPU cores.
+        for (index, output) in split.as_chunks_mut::<WIDTH>().0.chunks_mut(317).enumerate() {
+            demosaic_rows::<WIDTH, COMPLETE_HEIGHT>(rows, index * 317, output);
+        }
+        assert_eq!(split, expected);
+    }
+
+    #[test]
+    fn averages_the_actual_bottom_pair_for_both_hd_heights() {
+        let mut color = vec![[0; 3]; WIDTH * COMPLETE_HEIGHT];
+        for (y, value) in [(957, 12), (958, 84), (959, 164)] {
+            color[y * WIDTH + 1278] = [value, value / 2, value / 4];
+            color[y * WIDTH + 1279] = [value, value / 2, value / 4];
+        }
+        assert_eq!(sample_registered(&color[..PIXELS], 639, 479), [48, 24, 12]);
+        assert_eq!(sample_registered(&color, 639, 479), [124, 62, 31]);
     }
 
     fn cfa_channel(x: usize, y: usize) -> usize {

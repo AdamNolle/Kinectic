@@ -3,6 +3,7 @@
 /Kinectic Scans/
 /Kinectic Sessions/
 *.ply
+*.kraw
 *.photos/
 .env
 .env.*

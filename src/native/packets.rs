@@ -13,6 +13,7 @@ pub(super) struct Stream {
     pub packets: u64,
     pub frames: u64,
     pub damaged: u64,
+    pub startup_damage: u64,
     pub last_end: usize,
     pub tick: u32,
     pub first: Option<std::time::Instant>,
@@ -30,6 +31,7 @@ impl Stream {
             packets: 0,
             frames: 0,
             damaged: 0,
+            startup_damage: 0,
             last_end: 0,
             tick: 0,
             first: None,
@@ -53,6 +55,9 @@ impl Stream {
     fn discard(&mut self) {
         if self.next.take().is_some() {
             self.damaged += 1;
+            if self.frames == 0 {
+                self.startup_damage += 1;
+            }
         }
         self.data.clear();
     }
@@ -140,6 +145,10 @@ mod tests {
             assert_eq!(complete[12 * stream.chunk], 12);
             assert_eq!(stream.frames, 1);
             assert_eq!(stream.damaged, 2);
+            assert_eq!(stream.startup_damage, 2);
+            assert!(feed(&mut stream, Some(1), false).is_none());
+            assert_eq!(stream.damaged, 3);
+            assert_eq!(stream.startup_damage, 2);
         }
     }
     #[test]

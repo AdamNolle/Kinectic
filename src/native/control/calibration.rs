@@ -12,6 +12,7 @@ const RAW_CODES: usize = 2048;
 const FIXED_SCALE: i32 = 256;
 
 pub(in super::super) struct Calibration {
+    factory: [u8; 140],
     focal: f32,
     raw_to_mm: [u16; RAW_CODES],
     horizontal_shift: Vec<i32>,
@@ -37,6 +38,12 @@ impl Calibration {
                 padding.len(), fixed.len(), shift.len(), coefficients.len()
             ));
         }
+        // Retain just the optical calibration. Omit unrelated device-specific fields.
+        let mut factory = [0; 140];
+        factory[..6].copy_from_slice(padding);
+        factory[6..22].copy_from_slice(&fixed[92..108]);
+        factory[22..24].copy_from_slice(shift);
+        factory[24..].copy_from_slice(coefficients);
         let plane = ZeroPlane::from_bytes(&fixed[92..108])?;
         let constant_shift = f64::from(word(shift, 0));
         let raw_to_mm = std::array::from_fn(|raw| plane.metric_depth(raw, constant_shift));
@@ -46,6 +53,7 @@ impl Calibration {
         });
         let distortion = distortion_table(&coefficients);
         Ok(Self {
+            factory,
             focal: plane.reference_distance / (2. * plane.reference_pixel_size),
             raw_to_mm,
             horizontal_shift,
@@ -53,6 +61,15 @@ impl Calibration {
             // The firmware table uses the same pad offset as libfreenect.
             row_offset: i64::from(word(padding, 0)) * HEIGHT as i64 * i64::from(FIXED_SCALE),
         })
+    }
+
+    pub(in super::super) fn optical_data(&self) -> &[u8; 140] {
+        &self.factory
+    }
+    pub(in super::super) fn from_optical_data(factory: &[u8; 140]) -> Result<Self, String> {
+        let mut fixed = [0; 320];
+        fixed[92..108].copy_from_slice(&factory[6..22]);
+        Self::from_factory(&factory[..6], &fixed, &factory[22..24], &factory[24..])
     }
 
     pub(in super::super) fn focal_length(&self) -> f32 {

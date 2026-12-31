@@ -258,6 +258,7 @@ struct App {
     playback: Option<(Instant, usize, usize)>,
     hd: bool,
     record_views: bool,
+    record_depth: bool,
     split_room: bool,
     room_index: usize,
     room_error: Option<String>,
@@ -328,6 +329,8 @@ struct App {
     measured: Option<i32>,
     motor: Option<Receiver<Result<f32, String>>>,
     tilt_scan: Option<crate::tilt_scan::Task>,
+    sensor_task: Option<crate::sensor_session::Task>,
+    sensor_seconds: u64,
     motor_msg: String,
     timer: Option<(Instant, Mode)>,
     delay: bool,
@@ -384,6 +387,7 @@ impl App {
             playback: None,
             hd: true,
             record_views: false,
+            record_depth: true,
             split_room: true,
             room_index: 0,
             room_error: None,
@@ -457,6 +461,8 @@ impl App {
             measured: None,
             motor: None,
             tilt_scan: None,
+            sensor_task: None,
+            sensor_seconds: 20,
             motor_msg: String::new(),
             timer: None,
             delay: false,
@@ -544,6 +550,8 @@ impl App {
             match result {
                 Ok(writer) => {
                     if let Some(cam) = &self.cam {
+                        cam.record_depth
+                            .store(self.record_depth, std::sync::atomic::Ordering::Relaxed);
                         *cam.archive.lock().unwrap() = Some(writer);
                         self.recording = Some(path);
                     }
@@ -1124,6 +1132,13 @@ impl App {
                 if let Some(writer) = cam.archive.lock().unwrap().as_ref() {
                     let (saved, dropped) = writer.counts();
                     stat(ui, "Saved color and depth views", saved);
+                    let (depth, missed) = writer.depth_counts();
+                    if depth > 0 || missed > 0 {
+                        stat(ui, "Extra depth saved", depth);
+                        if missed > 0 {
+                            ui.colored_label(LILAC, format!("{missed} extra depth frames skipped"));
+                        }
+                    }
                     let untracked = writer.untracked_count();
                     if untracked > 0 {
                         stat(ui, "Saved without a pose", untracked);
@@ -1302,8 +1317,32 @@ impl App {
                 note(ui,"When tracking breaks, slow down briefly. Separate meshes save locally in Kinectic Sessions.");
             }
         }
+        if room && self.hd {
+            ui.collapsing("Sensor originals", |ui|{
+                #[cfg(target_os="linux")]
+                if crate::bridge::enabled(){
+                    note(ui,"In WSL use tools/wsl.sh --record-raw SECONDS FILE.kraw to record with Windows USB.");
+                    return;
+                }
+                note(ui,"Capture the full background and depth stream, then build the room. The live preview pauses during recording.");
+                ui.add(Slider::new(&mut self.sensor_seconds,5..=120).suffix(" s"));
+                stat(ui,"Raw file size",format!("{:.2} GB",self.sensor_seconds as f32*0.0275));
+                note(ui,"Saved locally in Kinectic Sessions. Records all ranges. Builds a room at 0.7 to 4 m with separate sections after tracking breaks.");
+                if ui.add_enabled(enabled,Button::new("Record sensor originals")).clicked(){
+                    self.cam.take();
+                    self.sensor_task=Some(crate::sensor_session::Task::start(self.sensor_seconds,self.settings.voxel));
+                    ui.ctx().request_repaint();
+                }
+            });
+            if self.sensor_task.is_some() {
+                return;
+            }
+        }
         ui.checkbox(&mut self.record_views, "Record color and depth");
         if self.record_views {
+            if self.hd {
+                ui.checkbox(&mut self.record_depth,"Save depth between photos").on_hover_text("Keeps additional tracked depth for offline reconstruction. Uses more space within the same 4 GB cap.");
+            }
             note(ui, "Multi-view only. Saves tracked and untracked views, including background, in Kinectic Sessions. Up to 4 GB per scan.");
         }
 
@@ -2387,6 +2426,71 @@ pub fn scan_dir() -> PathBuf {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if let Some(task) = self.sensor_task.as_ref() {
+            use std::sync::atomic::Ordering;
+            let progress = &task.progress;
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                progress.stop.store(true, Ordering::Relaxed);
+            }
+            if !task.thread.is_finished() {
+                let building = progress.building.load(Ordering::Acquire);
+                let mb = progress.bytes.load(Ordering::Relaxed) as f32 / 1e6;
+                let stop = progress.stop.load(Ordering::Relaxed);
+                CentralPanel::default().frame(Frame::new().fill(PANEL)).show(ctx,|ui|{
+                    ui.add_space((ui.available_height()*0.34).max(12.));
+                    ui.vertical_centered(|ui|{
+                        ui.set_max_width(410.);
+                        ui.label(label("Room   /   Sensor originals").color(LILAC));
+                        ui.add_space(10.);
+                        ui.label(RichText::new(if building{"Building the room"}else if stop{"Finishing capture"}else if mb<1.{"Starting camera"}else{"Recording sensor data"}).font(title(25.)));
+                        ui.add_space(12.);
+                        if building{
+                            ui.spinner();
+                            note(ui,"Matching exposures and aligning depth frames. The camera is off.");
+                        }else{
+                            meter(ui,(mb/(task.seconds as f32*27.5)).clamp(0.,1.));
+                            note(ui,"Pan slowly and keep nearby surfaces in view.");
+                        }
+                        ui.add_space(12.);
+                        ui.label(format!("{mb:.0} MB saved   ·   {} s target",task.seconds));
+                        if !building&&!stop{
+                            ui.add_space(14.);
+                            if ui.button("Stop and build").clicked(){progress.stop.store(true,Ordering::Relaxed);}
+                        }
+                    });
+                });
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            let task = self.sensor_task.take().unwrap();
+            match task
+                .thread
+                .join()
+                .unwrap_or_else(|_| Err("Sensor task interrupted.".into()))
+            {
+                Ok(paths) => {
+                    let folder = paths[0]
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    self.open_set(paths, 0);
+                    if self.mode == Mode::Review {
+                        self.notice = format!("Sensor originals and room saved in {folder}.");
+                    } else {
+                        self.error =
+                            "Room saved but preview unavailable. Reconnect to resume.".into();
+                    }
+                }
+                Err(e) => {
+                    self.error = e;
+                    self.model = Arc::default();
+                    self.photo = None;
+                    self.generation += 1;
+                }
+            }
+        }
         if let Some(task) = self.tilt_scan.as_ref() {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);

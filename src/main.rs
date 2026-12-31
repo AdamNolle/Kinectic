@@ -77,6 +77,7 @@ mod registration;
 mod render;
 mod replay;
 mod sections;
+mod sensor_session;
 #[cfg(test)]
 mod sim_subjects;
 mod studio;
@@ -354,6 +355,11 @@ fn main() -> Result<(), String> {
         Some("--rebuild-room") if args.len()==4=>replay::rebuild(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
         Some("--recover-sections") if args.len()==4=>replay::recover(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?).map(|_|()),
         Some("--retrack-room") if args.len()==4=>replay::retrack(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
+        Some("--sensor-worker") if args.len()==3=>sensor_session::worker(args[1].parse().map_err(|_|"Expected seconds.")?,Path::new(&args[2])),
+        Some("--record-raw") if args.len()==3=>freenect::raw::record(args[1].parse().map_err(|_|"Expected seconds.")?,Some(Path::new(&args[2]))),
+        Some("--verify-raw") if args.len()==2=>freenect::raw::record(args[1].parse().map_err(|_|"Expected seconds.")?,None),
+        Some("--develop-raw") if args.len()==4=>freenect::raw::develop(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters.")?),
+        Some("--raw-photo") if args.len()==4=>freenect::raw::photo(Path::new(&args[1]),args[2].parse().map_err(|_|"Expected a photo number.")?,Path::new(&args[3])),
         Some("--firmware-info") if args.len()==1=>{println!("{}",freenect::firmware_info()?);Ok(())},
         Some("--device-info") if args.len()==1=>{println!("{}",motor::device_info()?);Ok(())},
         Some("--probe"|"--probe-hd") => probe(args[0]=="--probe-hd"),
@@ -402,7 +408,7 @@ fn main() -> Result<(), String> {
         Some("--benchmark") if args.len() == 2 => ui::launch(),
         None => ui::launch(),
         _ => Err(concat!(
-            "Usage: kinectic [--device-info | --firmware-info | --probe | --probe-hd | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
+            "Usage: kinectic [--record-raw SECONDS FILE.kraw | --verify-raw SECONDS | --develop-raw FILE.kraw FOLDER VOXEL_MM | --raw-photo FILE.kraw NUMBER FILE.png | --device-info | --firmware-info | --probe | --probe-hd | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
             "--stack-color RECORDING VIEW NEW.png | --recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),

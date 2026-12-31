@@ -11,7 +11,9 @@ Start on a fixed base with a matte object, diffuse light and a ruler beside the 
 
 The native driver reads the last 48 Bayer samples from the final USB packet. Older recordings and the OpenKinect fallback use 959 complete rows. Color and depth exposures can fall several milliseconds apart, so moving quickly can still shift color across edges.
 
-**Fuse between photos** adds real intermediate depth observations after a color view has established tracking. On the tested 1473, the driver receives about 30 depth frames/s in either color mode. Only paired frames have photos and enter the recording. A replay can therefore differ from the live mesh. Clear this option to fuse paired views alone.
+**Fuse between photos** adds real intermediate depth observations after a color view has established tracking. On the tested 1473, the driver receives about 30 depth frames/s in either color mode. Clear this option to fuse paired views alone.
+
+Choose **Record color and depth** and keep **Save depth between photos** checked to retain additional tracked geometry. Each `depth-NNNNNN` folder contains a 16-bit depth map, camera pose, intrinsics, section and accepted frame number. Rebuilding with saved poses merges the two streams in accepted order. The photo browser and tracking from scratch still use RGB-D pairs. Photo writes have priority. The archive summary counts saved and skipped extra frames separately, and all observations share the 4 GB recording limit.
 
 **Sharpen projected color** adjusts contrast locally on the GPU. It leaves the original images and measurements untouched. New HD recordings include a lossless `uv-01.png` map from each depth pixel to the original color image. Its two 16-bit channels store normalized horizontal and vertical coordinates. A zero pair marks missing correspondence. Older recordings still use alignment estimated from their saved color. Choose **Smooth motion** if your device cannot open HD.
 
@@ -22,6 +24,32 @@ Click **Full size** in the camera view or under **Original photos**. Use 1× to 
 **Show live depth** adds a temporary surface between whole-mesh updates. The GPU checks depth when projecting color. If tracking slips for several frames, **Live depth only** shows the current camera view in isolation. Clear **Show live depth** to inspect the last verified mesh. Return to the last tracked view to resume fusion.
 
 The default preview samples the volume at twice the voxel spacing. **Full detail preview** uses the final spacing and may refresh more slowly. Both settings use the full selected resolution when you finish.
+
+### Keep the original sensor samples
+
+For a fast room pass choose **Room → Sharper color → Sensor originals**. Choose a duration and click **Record sensor originals**. This captures the entire field of view, including the background. Kinectic pauses the live preview to prioritize USB and disk. The progress screen shows the file size. Move slowly, pause at corners and click **Stop and build** to finish early.
+
+The app saves `original.kraw` and a `Room` folder under **Kinectic Sessions**. It builds the room at 0.7–4 m using the selected voxel size. Large tracking gaps can produce separate sections. The raw file keeps the full, uncropped measurements, including observations the room tracker could not use. Budget about 27.5 MB/s of local storage plus mesh space. Keep recordings private.
+
+The CLI has the same capture path. Close the live viewer first. The first command checks throughput in memory. The second records 20 seconds. The last two read local data with the camera off.
+
+```sh
+kinectic --verify-raw 10
+kinectic --record-raw 20 pass.kraw
+kinectic --develop-raw pass.kraw Room 12
+kinectic --raw-photo pass.kraw 1 first.png
+```
+
+Use new destinations. CLI capture accepts 1–120 seconds. The file limit is 4 GB. The last argument to `--develop-raw` is voxel spacing in millimeters. Photo numbers start at one. For Windows-owned hardware in WSL use `bash tools/wsl.sh` in place of `kinectic` and choose an output path on a local Windows drive.
+
+<details>
+<summary>Sensor file format and recovery</summary>
+
+All integers outside the payload are little-endian. The 152-byte header starts with the eight ASCII bytes `KINRAW01`. Next come 140 optical calibration bytes from this device, followed by a CRC-32 of the calibration bytes. The factory data contains six padding bytes, the 16-byte zero-plane block at fixed parameter offset 92, the two-byte constant shift and the 116-byte registration table in that order.
+
+Records follow in USB completion order. Each starts with the endpoint byte, three zero bytes, the 32-bit 60 MHz device timestamp and a CRC-32 over the first eight record bytes and the payload. The clock wraps about every 72 seconds. Endpoint `0x81` carries 1,228,800 bytes of 1280 × 960 GRBG Bayer data. Endpoint `0x82` carries 422,400 bytes of 640 × 480 packed 11-bit disparity, most significant bit first. USB headers and partial exposures are excluded. The reader checks each record as it reads. It can rebuild the intact prefix of a file cut short mid-record. A checksum mismatch stops reconstruction.
+
+</details>
 
 ### Get more from a photo
 

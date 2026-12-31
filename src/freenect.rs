@@ -2,7 +2,7 @@
 
 #[path = "native/mod.rs"]
 mod native;
-pub(crate) use native::firmware_info;
+pub(crate) use native::{firmware_info, raw};
 
 use crate::Frame;
 use libloading::Library;
@@ -922,7 +922,7 @@ impl StreamHealth {
                 (0, 0) => "Neither stream delivered frames.",
                 (0, _) => "No depth frames arrived.",
                 (_, 0) => {
-                    "No complete color frames arrived. If using High resolution, try Fast color."
+                    "No complete color frames arrived. If using Sharper color, try Smooth motion."
                 }
                 _ => "Depth and color stopped arriving as usable pairs.",
             };
