@@ -8,6 +8,9 @@ const MAX_HEADER: usize = 64 * 1024;
 pub fn save(path: &Path, model: &Model) -> io::Result<()> {
     save_impl(path, model, false)
 }
+pub fn save_png(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    publish(path, true, |out| out.write_all(bytes)).map_err(|e| format!("Save 4K view: {e}"))
+}
 pub fn save_new(path: &Path, model: &Model) -> io::Result<()> {
     save_impl(path, model, true)
 }

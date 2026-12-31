@@ -226,6 +226,32 @@ pub fn playback_frame(folder: &Path) -> Result<Frame, String> {
     load_view(folder, true).map(|(frame, _)| frame)
 }
 
+pub fn photo(folder: &Path, index: usize) -> Result<crate::photos::Photo, String> {
+    let (mut frame, pose) = load_view(folder, false)?;
+    let pose = pose.ok_or("Missing camera pose.")?;
+    let path = folder.join("view-01.png");
+    let raw = sized_image(
+        &path,
+        png::ColorType::Rgb,
+        png::BitDepth::Eight,
+        3,
+        [crate::hires::WIDTH, crate::hires::HEIGHT],
+    )
+    .or_else(|_| image(&path, png::ColorType::Rgb, png::BitDepth::Eight, 3))?;
+    let pixels = raw.as_chunks::<3>().0.to_vec();
+    if pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT {
+        crate::registration::recover(&mut frame, &pixels);
+    }
+    Ok(crate::photos::Photo {
+        pixels: std::sync::Arc::new(pixels),
+        observation: std::sync::Arc::new(frame),
+        frame: index,
+        position: pose.position,
+        forward: pose.forward,
+        up: pose.up,
+    })
+}
+
 fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), String> {
     let metadata =
         fs::symlink_metadata(folder).map_err(|error| format!("Read view directory: {error}"))?;
@@ -268,6 +294,11 @@ fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), Stri
     let pose = if retrack {
         None
     } else {
+        if view["room_section"].as_u64().is_some_and(|n| n > 1) {
+            return Err(
+                "This view belongs to a separate room section. Use --recover-sections.".into(),
+            );
+        }
         if view["tracked"] == false {
             return Err("No recorded pose. Use --retrack-room to estimate it from depth.".into());
         }
@@ -368,6 +399,15 @@ fn image(
     bits: png::BitDepth,
     bytes_per_pixel: usize,
 ) -> Result<Vec<u8>, String> {
+    sized_image(path, color, bits, bytes_per_pixel, [WIDTH, HEIGHT])
+}
+fn sized_image(
+    path: &Path,
+    color: png::ColorType,
+    bits: png::BitDepth,
+    bytes_per_pixel: usize,
+    [width, height]: [usize; 2],
+) -> Result<Vec<u8>, String> {
     let file = regular_file(path, MAX_PNG_BYTES)?.take(MAX_PNG_BYTES + 1);
     let mut decoder = png::Decoder::new(BufReader::new(file));
     decoder.set_limits(png::Limits {
@@ -377,9 +417,9 @@ fn image(
         .read_info()
         .map_err(|error| format!("Decode {}: {error}", path.display()))?;
     let info = reader.info();
-    let expected_bytes = WIDTH * HEIGHT * bytes_per_pixel;
-    if info.width != WIDTH as u32
-        || info.height != HEIGHT as u32
+    let expected_bytes = width * height * bytes_per_pixel;
+    if info.width != width as u32
+        || info.height != height as u32
         || info.color_type != color
         || info.bit_depth != bits
         || info.animation_control.is_some()
@@ -461,6 +501,11 @@ mod tests {
         assert!(rebuild(&archive_path, &output, 16.).is_err());
         let path = valid.join("views.json");
         let mut views: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        views[0]["room_section"] = serde_json::json!(2);
+        fs::write(&path, views.to_string()).unwrap();
+        assert!(load_view(&valid, false).is_err());
+        assert!(playback_frame(&valid).is_ok());
+        views[0]["room_section"] = serde_json::json!(1);
         views[0]["forward"] = serde_json::json!([0., 0., -1.23]);
         fs::write(&path, views.to_string()).unwrap();
         assert!(load_view(&valid, false).is_err());

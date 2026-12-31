@@ -43,6 +43,10 @@ Ask for consent and explain where you will keep the photos. Place the level Kine
 
 ## Inspect and measure
 
+Choose **Top view** to look down through the ceiling. **Cut away above height** hides everything above the slider, measured from the lowest vertex. Use **Show whole model** to restore the full view. A cutaway changes which surfaces you can click. Saved meshes retain all vertices.
+
+**Export 4K view…** saves a 3840 × 2160 PNG of the viewport, including the cutaway and projected photo. The export resolution controls the number of rendered pixels. The camera still supplies at most 1280 × 959 color samples per exposure.
+
 Drag to orbit, right-drag to pan and scroll to zoom. Select several files with **Open PLY…** to compare them using **Previous** and **Next**. Save a scaled copy before switching.
 
 - Click two points for their straight-line separation. Use a long reference at the same depth and check another length along a different axis. **Apply scale** changes the entire mesh. It cannot correct local distortion. Source photos, recorded depths and camera poses retain their original scale.
@@ -72,6 +76,10 @@ kinectic --review-recording "Recording-123456" retracked.ply recovered.ply
 
 In review, choose **Browse recording**. Switch between original color, color registered to the depth camera and depth in millimeters. Hover over depth for an individual reading. A purple pixel has no reading. The viewer shows the source images independently of the selected mesh and any later scale corrections.
 
+To inspect fine detail, select **Project on mesh** under **Original photos** or in **Browse recording**. Choose the matching, unscaled mesh. The GPU checks recorded depth before applying the photo. If HD alignment is unavailable, Kinectic uses the aligned color. A view without a pose or from a different room section cannot be projected from its recording.
+
+To start in a cutaway with the associated recording, run `kinectic --review-room "Recording-123456" room.ply`.
+
 ## Command line
 
 Use the path to your built executable if it is outside your shell's search path. Close other camera windows before the first five commands. The verification commands use memory only. Capture and sweep save files. The sweep stores up to 24 views and leaves the motor still.
@@ -89,9 +97,11 @@ kinectic --benchmark room.ply
 
 The tilt command without an angle reads feedback. The benchmark rotates a saved model for seven seconds and measures redraws after a one-second warmup.
 
-[Back to Kinectic](../README.md)
-
 ## Recover more of a room
+
+**Keep sections after fast turns** is on by default for rooms. If tracking fails at least four times and recent depth readings agree, Kinectic begins a separate mesh. When a split occurs, it writes the sections to `Kinectic Sessions/Room-…/Room-001.ply` and subsequent files. Finish the scan to save the last section. Review opens the largest mesh first. Use **Previous** and **Next** to compare them. **Save mesh…** exports only the selected section.
+
+Each section has a local origin. A break in tracking can leave missing surfaces, even if the room appears in a photo. Keep the camera steady after a fast turn. Use **Record color and depth** to retain the source frames for another attempt. The `--rebuild-room` command uses only poses from the first section. Use `--recover-sections` to retry the entire recording.
 
 When a pan leaves too little overlap, keep **Record color and depth** on. Finish the scan and save the current PLY. In Review, choose **Recover room sections**. The app uses the saved depth and aligned color to retry tracking and starts another mesh at a persistent break. Choose **Compare** to see the largest section first. Each PLY has its own origin. Measure within a section until you have verified a common reference.
 
@@ -103,3 +113,5 @@ kinectic --benchmark-scan Recording-123456 1
 ```
 
 The recovery folder includes a JSON manifest with poses by section and skipped views. The benchmark replays 120 saved depth and aligned-color pairs at a target of 12 per second from a one-based starting view. It exercises the tracker, live surface and viewport without opening the camera. USB transfer, HD decoding and archive writing are outside this test.
+
+[Back to Kinectic](../README.md)

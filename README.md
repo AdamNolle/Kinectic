@@ -64,7 +64,7 @@ Include a ruler on the same plane as the feature you care about. Click two widel
 
 [OpenKinect](https://github.com/OpenKinect/libfreenect/tree/09a1f098040d00e6070c18174904547ec31d2774) handles USB streaming and factory tables. Rust decodes 11-bit disparity, calibrates depth, aligns color and controls tilt through libusb. Windows runs the live camera reader in a separate process so a stalled reader can restart while the mesh stays in memory.
 
-**Lost tracking during a room scan?** If you recorded color and depth, save the mesh and select **Recover room sections** in Review. Kinectic checks color matches against the measured geometry. A gap it cannot verify starts a separate mesh. [Compare the sections](docs/scanning.md#recover-more-of-a-room).
+**Lost tracking during a room scan?** Hold the camera steady. With **Keep sections after fast turns** on, Kinectic saves the previous section and starts another when the new view settles. In Review, choose **Next** to inspect each part or **Top view** to look through the ceiling. If you recorded color and depth, you can also [retry tracking offline](docs/scanning.md#recover-more-of-a-room).
 
 The CPU aligns depth frames using point-to-plane tracking and fuses them into a sparse signed-distance volume. The approach draws on [KinectFusion](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/kinectfusion-uist-comp.pdf). There is no global loop closure. The GPU renders the mesh and projects registered color onto visible surfaces. Display refresh, camera capture and mesh updates run at different rates.
 

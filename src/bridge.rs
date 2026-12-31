@@ -4,6 +4,8 @@ use crate::Frame;
 #[cfg(any(windows, test))]
 use std::io::Write;
 use std::io::{self, Read};
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"KINRGBD3";
 const WIDTH: usize = 640;
@@ -135,13 +137,41 @@ fn write_camera_error(output: &mut impl Write, error: &str) -> io::Result<()> {
     output.flush()
 }
 
+#[cfg(any(windows, test))]
+enum CameraProgress {
+    Starting(Instant),
+    ReadingUsb(Instant),
+    ProcessingFrames(Instant),
+    Failed(String),
+}
+
+#[cfg(any(windows, test))]
+impl CameraProgress {
+    fn failure(&self, now: Instant) -> Option<&str> {
+        match self {
+            Self::Starting(since) if now.duration_since(*since) >= Duration::from_secs(12) => {
+                Some("Windows camera timed out during USB setup. Check the powered USB adapter and close other camera apps.")
+            }
+            Self::ReadingUsb(since) if now.duration_since(*since) >= Duration::from_secs(3) => {
+                Some("Windows camera stopped servicing USB transfers. Recheck the powered USB adapter and USB connection.")
+            }
+            Self::ProcessingFrames(since) if now.duration_since(*since) >= Duration::from_secs(3) => {
+                Some("Windows camera stopped processing frames.")
+            }
+            Self::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn serve(hd: bool) -> Result<(), String> {
+    use crate::freenect::{self, UsbPhase};
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc, Mutex,
     };
 
     #[link(name = "kernel32")]
@@ -170,30 +200,63 @@ pub fn serve(hd: bool) -> Result<(), String> {
         .write_all(MAGIC)
         .and_then(|_| output.flush())
         .map_err(|error| error.to_string())?;
-    let mut output_error = None;
-    let emit = |frame, photo| {
-        if output_error.is_none() {
-            if let Err(error) = write_frame(&mut output, frame, photo, hd) {
-                output_error = Some(error);
-                stop.store(true, Ordering::Relaxed);
+    let progress = Arc::new(Mutex::new(CameraProgress::Starting(Instant::now())));
+    let camera_progress = Arc::clone(&progress);
+    let camera_stop = Arc::clone(&stop);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let camera = std::thread::spawn(move || {
+        freenect::stream_bridge(
+            &camera_stop,
+            hd,
+            |frame, photo| {
+                // Keep USB transfers moving when the pipe consumer falls behind.
+                let _ = tx.try_send((frame, photo));
+            },
+            |phase| {
+                let now = Instant::now();
+                *camera_progress.lock().unwrap() = match phase {
+                    UsbPhase::Reading => CameraProgress::ReadingUsb(now),
+                    UsbPhase::Processing => CameraProgress::ProcessingFrames(now),
+                };
+            },
+            |error| *camera_progress.lock().unwrap() = CameraProgress::Failed(error.to_owned()),
+        )
+    });
+    let result = loop {
+        let message = rx.recv_timeout(Duration::from_millis(50));
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        let failure = progress
+            .lock()
+            .unwrap()
+            .failure(Instant::now())
+            .map(str::to_owned);
+        if let Some(error) = failure {
+            let _ = write_camera_error(&mut output, &error);
+            break Err(error);
+        }
+        match message {
+            Ok((frame, photo)) => {
+                if let Err(error) = write_frame(&mut output, frame, photo, hd) {
+                    break if error.kind() == io::ErrorKind::BrokenPipe {
+                        Ok(())
+                    } else {
+                        Err(error.to_string())
+                    };
+                }
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
-    let result = if hd {
-        crate::freenect::stream_hd(&stop, emit)
-    } else {
-        crate::freenect::stream_photos(&stop, emit)
-    };
-    match output_error {
-        Some(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Some(error) => Err(error.to_string()),
-        None => {
-            if let Err(error) = &result {
-                let _ = write_camera_error(&mut output, error);
-            }
-            result
-        }
-    }
+    stop.store(true, Ordering::Relaxed);
+    drop(rx);
+    let camera_result = camera
+        .join()
+        .map_err(|_| "Windows camera worker crashed.".to_owned())
+        .and_then(|result| result);
+    result.and(camera_result)
 }
 
 mod client {
@@ -374,6 +437,35 @@ pub use client::{enabled, tilt};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_watchdog_distinguishes_setup_usb_and_processing_stalls() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(3);
+        assert!(CameraProgress::Starting(start).failure(later).is_none());
+        assert!(CameraProgress::Starting(start)
+            .failure(start + Duration::from_secs(12))
+            .unwrap()
+            .contains("USB setup"));
+        assert!(CameraProgress::ReadingUsb(start)
+            .failure(later)
+            .unwrap()
+            .contains("USB transfers"));
+        assert!(CameraProgress::ProcessingFrames(start)
+            .failure(later)
+            .unwrap()
+            .contains("processing frames"));
+        assert!(CameraProgress::ReadingUsb(later).failure(later).is_none());
+    }
+
+    #[test]
+    fn worker_relays_the_camera_error_before_the_watchdog_deadline() {
+        let failure = CameraProgress::Failed("USB camera disconnected.".into());
+        assert_eq!(
+            failure.failure(Instant::now()),
+            Some("USB camera disconnected.")
+        );
+    }
 
     #[test]
     fn camera_error_is_distinct_from_a_disconnected_pipe() {

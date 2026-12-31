@@ -43,6 +43,8 @@ pub enum Mode {
     Review,
 }
 pub struct Update {
+    pub sections: Vec<std::path::PathBuf>,
+    pub section_error: Option<String>,
     pub live_color: Option<crate::photos::Photo>,
     pub revisits: usize,
     pub skipped_foreground: usize,
@@ -69,6 +71,8 @@ pub struct Preview {
 }
 type TiltRequest = (i32, Sender<Result<f32, String>>);
 pub struct Camera {
+    pub room_folder: Slot<std::path::PathBuf>,
+    pub section: Arc<AtomicUsize>,
     pub received: Arc<AtomicUsize>,
     tilt: Sender<TiltRequest>,
     interrupt: Arc<AtomicBool>,
@@ -225,7 +229,12 @@ impl Camera {
         let pause_usb = interrupt.clone();
         let received = Arc::new(AtomicUsize::new(0));
         let counter = received.clone();
+        let room_folder: Slot<std::path::PathBuf> = Arc::default();
+        let folder = room_folder.clone();
+        let section = Arc::new(AtomicUsize::new(0));
+        let section_index = section.clone();
         let worker = thread::spawn(move || {
+            let mut room = crate::sections::Room::default();
             let input = Arc::new(Mutex::new(None));
             let buffer = input.clone();
             let quit = halt.clone();
@@ -367,6 +376,12 @@ impl Camera {
                     if matches!(mode, Mode::Fuse | Mode::Live | Mode::Burst) {
                         fusion = Fusion::new(s.voxel);
                         previous = None;
+                        room = crate::sections::Room::start(if mode == Mode::Fuse {
+                            folder.lock().unwrap().take()
+                        } else {
+                            None
+                        });
+                        section_index.store(0, Ordering::Release);
                         good = 0;
                         rejected = 0;
                     }
@@ -377,12 +392,15 @@ impl Camera {
                     }
                     staged.lock().unwrap().take();
                     let returns = fusion.revisits;
-                    let m = fusion.model();
+                    let mut m = fusion.model();
+                    let paths = room.finish(&mut m);
                     fusion = Fusion::new(s.voxel);
                     let ok = !m.indices.is_empty();
                     mode = if ok { Mode::Review } else { Mode::Live };
                     *out.lock().unwrap() = Some(Update {
                         live_color: None,
+                        sections: paths,
+                        section_error: room.error.take(),
                         revisits: returns,
                         skipped_foreground: fusion.skipped_foreground,
                         live_edges: None,
@@ -509,8 +527,23 @@ impl Camera {
                             }
                             Mode::Fuse if hold.load(Ordering::Relaxed) => None,
                             Mode::Fuse => {
-                                match track(&mut fusion, previous.as_deref(), &f, s.near, s.far) {
+                                let mut result =
+                                    track(&mut fusion, previous.as_deref(), &f, s.near, s.far);
+                                if result.is_err()
+                                    && previous.is_some()
+                                    && room.resume(&mut fusion, &f, s)
+                                {
+                                    if let Some((cancel, _)) = &mesher {
+                                        cancel.store(true, Ordering::Release);
+                                    }
+                                    staged.lock().unwrap().take();
+                                    accepted_photo.lock().unwrap().take();
+                                    section_index.store(room.index, Ordering::Release);
+                                    result = Ok(());
+                                }
+                                match result {
                                     Ok(()) => {
+                                        room.tracked();
                                         good += 1;
                                         observation = Some(Arc::new(f));
                                         previous.clone_from(&observation);
@@ -625,13 +658,15 @@ impl Camera {
                     };
                     if mode == Mode::Fuse {
                         if let Some(writer) = recorder.lock().unwrap().as_mut() {
-                            writer.submit(photo.clone());
+                            writer.submit_section(photo.clone(), room.index);
                         }
                     }
                     *accepted_photo.lock().unwrap() = Some((sequence, photo));
                 }
                 *out.lock().unwrap() = Some(Update {
                     live_color,
+                    sections: Vec::new(),
+                    section_error: room.error.clone(),
                     revisits: fusion.revisits,
                     skipped_foreground: fusion.skipped_foreground,
                     live_edges,
@@ -664,6 +699,8 @@ impl Camera {
         });
         Self {
             received,
+            room_folder,
+            section,
             tilt,
             interrupt,
             archive,

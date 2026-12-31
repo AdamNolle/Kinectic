@@ -70,6 +70,7 @@ fn decode(folder: &Path, layer: Layer) -> ImageResult {
 }
 
 pub struct Browser {
+    project: Option<Receiver<Result<crate::photos::Photo, String>>>,
     views: Vec<PathBuf>,
     index: usize,
     layer: Layer,
@@ -84,6 +85,7 @@ pub struct Browser {
 impl Browser {
     pub fn new(folder: &Path) -> Result<Self, String> {
         Ok(Self {
+            project: None,
             views: crate::replay::view_directories(folder)?,
             index: 0,
             layer: Layer::Color,
@@ -100,6 +102,24 @@ impl Browser {
         self.views[0]
             .parent()
             .expect("Recording views have a parent")
+    }
+    pub fn projected(&mut self, ui: &mut Ui) -> Option<Result<crate::photos::Photo, String>> {
+        let rx = self.project.as_ref()?;
+        match rx.try_recv() {
+            Ok(photo) => {
+                self.project = None;
+                Some(photo)
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.project = None;
+                Some(Err("Photo loading stopped.".into()))
+            }
+            Err(TryRecvError::Empty) => {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(60));
+                None
+            }
+        }
     }
     pub fn panel(&mut self, ui: &mut Ui) {
         if ui
@@ -125,6 +145,15 @@ impl Browser {
                         ui.selectable_value(&mut self.layer, layer, label);
                     }
                     ui.checkbox(&mut self.zoom, "Actual pixels");
+                    if ui.add_enabled(self.project.is_none(),Button::new("Project on mesh")).on_hover_text("Use only with the matching mesh. Requires a recorded pose. This changes the view and PNG export only.").clicked(){
+                        let folder=self.views[self.index].clone();
+                        let (tx,rx)=mpsc::channel();
+                        self.project=Some(rx);
+                        let frame=self.index+1;
+                        std::thread::spawn(move||{
+                            let _=tx.send(crate::replay::photo(&folder,frame));
+                        });
+                    }
                 });
                 ui.horizontal(|ui| {
                     if ui

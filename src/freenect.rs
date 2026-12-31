@@ -416,7 +416,7 @@ pub fn stream_photos(
     if crate::bridge::enabled() {
         return crate::bridge::stream(stop, false, emit);
     }
-    stream_mode(stop, emit, false)
+    stream_mode(stop, emit, false, |_| {}, |_| {})
 }
 
 /// Capture 640×480 depth with registered color and a native high-resolution photo.
@@ -426,18 +426,36 @@ pub fn stream_hd(stop: &AtomicBool, emit: impl FnMut(Frame, Vec<[u8; 3]>)) -> Re
     if crate::bridge::enabled() {
         return crate::bridge::stream(stop, true, emit);
     }
-    stream_mode(stop, emit, true)
+    stream_mode(stop, emit, true, |_| {}, |_| {})
+}
+
+pub(crate) enum UsbPhase {
+    Reading,
+    Processing,
+}
+
+#[cfg(windows)]
+pub(crate) fn stream_bridge(
+    stop: &AtomicBool,
+    hd: bool,
+    emit: impl FnMut(Frame, Vec<[u8; 3]>),
+    observe: impl FnMut(UsbPhase),
+    report_error: impl FnMut(&str),
+) -> Result<(), String> {
+    stream_mode(stop, emit, hd, observe, report_error)
 }
 
 fn stream_mode(
     stop: &AtomicBool,
-    mut emit: impl FnMut(Frame, Vec<[u8; 3]>),
+    emit: impl FnMut(Frame, Vec<[u8; 3]>),
     hd: bool,
+    mut observe: impl FnMut(UsbPhase),
+    mut report_error: impl FnMut(&str),
 ) -> Result<(), String> {
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let api = Api::discover()?;
+    let api = Api::discover().inspect_err(|error| report_error(error))?;
     LAST_LOG.with(|log| *log.borrow_mut() = None);
 
     let mut context = ptr::null_mut();
@@ -445,8 +463,9 @@ fn stream_mode(
         check(
             (api.freenect_init)(&mut context, ptr::null_mut()),
             "initialize USB",
-        )?
-    };
+        )
+    }
+    .inspect_err(|error| report_error(error))?;
     let mut session = Session {
         api: &api,
         context,
@@ -455,6 +474,23 @@ fn stream_mode(
         video_started: false,
     };
 
+    let result = stream_session(&mut session, stop, emit, hd, &mut observe);
+    if let Err(error) = &result {
+        // Native USB transfer cancellation can block after a failure.
+        report_error(error);
+    }
+    result
+}
+
+fn stream_session(
+    session: &mut Session<'_>,
+    stop: &AtomicBool,
+    mut emit: impl FnMut(Frame, Vec<[u8; 3]>),
+    hd: bool,
+    observe: &mut impl FnMut(UsbPhase),
+) -> Result<(), String> {
+    let api = session.api;
+    let context = session.context;
     let (rgb_width, rgb_height, rgb_resolution) = if hd {
         (crate::hires::WIDTH, crate::hires::HEIGHT, RESOLUTION_HIGH)
     } else {
@@ -512,7 +548,7 @@ fn stream_mode(
             "configure RGB video",
         )?;
         let calibration = Calibration {
-            api: &api,
+            api,
             registration: (api.freenect_copy_registration)(device),
         };
         if calibration.registration.raw_to_mm.is_null()
@@ -545,6 +581,7 @@ fn stream_mode(
     let mut nearest = vec![u16::MAX; PIXELS];
     let mut health = StreamHealth::new(Instant::now());
     while !stop.load(Ordering::Relaxed) {
+        observe(UsbPhase::Reading);
         let mut timeout = TimeVal {
             seconds: 0,
             microseconds: 50_000,
@@ -557,6 +594,7 @@ fn stream_mode(
             active.set(ptr::null_mut());
             status
         });
+        observe(UsbPhase::Processing);
         if stop.load(Ordering::Relaxed) {
             break;
         }

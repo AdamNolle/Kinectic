@@ -186,6 +186,7 @@ pub fn launch() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 type Reply = Receiver<Result<String, String>>;
+type PngExport = (PathBuf, Receiver<Result<Vec<u8>, String>>);
 
 struct Rates {
     since: Instant,
@@ -230,6 +231,9 @@ struct Surface {
     photo: crate::photos::Photo,
 }
 struct App {
+    clip: bool,
+    clip_height: f32,
+    playback_folder: Option<tempfile::TempDir>,
     rates: Rates,
     surface: Option<Surface>,
     surface_id: u64,
@@ -246,6 +250,11 @@ struct App {
     playback: Option<(Instant, usize, usize)>,
     hd: bool,
     record_views: bool,
+    split_room: bool,
+    room_index: usize,
+    room_error: Option<String>,
+    png: Option<PngExport>,
+    pending_png: Option<PathBuf>,
     recording: Option<PathBuf>,
     source_views: Option<crate::recording::Browser>,
     finished_folder: Option<PathBuf>,
@@ -328,7 +337,7 @@ impl App {
         let settings = preset("room")?;
         let command = std::env::args_os().nth(1).unwrap_or_default();
         let simulation = command == "--benchmark-scan";
-        let from_recording = command == "--review-recording";
+        let from_recording = command == "--review-recording" || command == "--review-room";
         let first = if from_recording { 3 } else { 2 };
         let path = std::env::args_os().nth(first).map(PathBuf::from);
         let source_views = if from_recording {
@@ -342,6 +351,9 @@ impl App {
             None
         };
         let mut app = Self {
+            clip: false,
+            clip_height: 0.,
+            playback_folder: None,
             rates: Rates::new(),
             surface: None,
             surface_id: 0,
@@ -357,6 +369,11 @@ impl App {
             playback: None,
             hd: true,
             record_views: false,
+            split_room: true,
+            room_index: 0,
+            room_error: None,
+            png: None,
+            pending_png: None,
             recording: None,
             source_views,
             finished_folder: None,
@@ -449,6 +466,10 @@ impl App {
             }
             app.scan_set.clear();
             app.cam = Some(Camera::playback(settings, views));
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            *app.cam.as_ref().unwrap().room_folder.lock().unwrap() =
+                Some(scratch.path().to_owned());
+            app.playback_folder = Some(scratch);
             app.playback = Some((Instant::now(), 0, 0));
             app.command(Mode::Fuse);
         } else if let Some(p) = path {
@@ -458,6 +479,9 @@ impl App {
             }
             app.path = Some(p);
             app.review(m);
+            if command == "--review-room" {
+                app.plan_view();
+            }
             if std::env::args_os()
                 .nth(1)
                 .is_some_and(|v| v == "--benchmark")
@@ -469,6 +493,25 @@ impl App {
     }
     fn command(&mut self, m: Mode) {
         self.timer = None;
+        if m == Mode::Fuse && self.profile == 1 && self.split_room && self.playback.is_none() {
+            if let Some(c) = &self.cam {
+                let root = crate::library::sessions();
+                let path = root.join(format!(
+                    "Room-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                ));
+                if let Err(e) =
+                    std::fs::create_dir_all(&root).and_then(|_| std::fs::create_dir(&path))
+                {
+                    self.notice = format!("Create room folder: {e}");
+                    return;
+                }
+                *c.room_folder.lock().unwrap() = Some(path);
+            }
+        }
         if m == Mode::Fuse && self.record_views {
             let root = crate::library::sessions();
             let path = root.join(format!(
@@ -496,6 +539,8 @@ impl App {
         }
         if matches!(m, Mode::Live | Mode::Burst | Mode::Fuse) {
             self.shown = 0;
+            self.room_index = 0;
+            self.room_error = None;
             self.rates = Rates::new();
             if let Some(c) = &self.cam {
                 c.received.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -585,6 +630,14 @@ impl App {
         self.sequence = 0;
         self.command(Mode::Live);
     }
+    fn plan_view(&mut self) {
+        self.clip = true;
+        self.orbit.yaw = 0.;
+        self.orbit.pitch = std::f32::consts::FRAC_PI_2;
+        self.orbit
+            .follow(self.bounds, self.viewport.aspect_ratio(), true);
+        self.points.clear();
+    }
     fn review(&mut self, m: Model) {
         self.finish_recording();
         self.surface = None;
@@ -604,6 +657,8 @@ impl App {
         self.generation += 1;
         self.model = Arc::new(m);
         self.bounds = bounds(&self.model);
+        self.clip = false;
+        self.clip_height = self.bounds[0].y + (self.bounds[1].y - self.bounds[0].y) * 0.60;
         self.orbit
             .fit_scan(self.bounds, self.viewport.aspect_ratio());
         self.points.clear();
@@ -647,6 +702,22 @@ impl App {
                 } else {
                     self.photo = Some(ctx.load_texture("viewfinder", image, TextureOptions::LINEAR))
                 }
+            }
+            let current_section = c.section.load(std::sync::atomic::Ordering::Acquire);
+            if self.mode == Mode::Fuse && self.room_index != current_section {
+                self.room_index = current_section;
+                self.model = Arc::default();
+                self.generation += 1;
+                self.orbit = Orbit::default();
+                self.follow = true;
+                self.auto_angle = true;
+                self.originals.clear();
+                self.shown = 0;
+                self.anchor = None;
+                self.recent = None;
+                self.surface = None;
+                self.gaps = None;
+                self.route.clear();
             }
             let matched = c.matched.lock().unwrap().take();
             if let Some((seq, p)) = matched {
@@ -738,6 +809,17 @@ impl App {
                 if u.mode == Mode::Live && self.mode == Mode::Burst {
                     self.notice = u.message.clone();
                 }
+                self.room_error = u.section_error;
+                if u.mode == Mode::Review && !u.sections.is_empty() {
+                    self.path = u.sections.first().cloned();
+                    self.scan_set = u.sections;
+                    self.scan_index = 0;
+                    self.originals.clear();
+                    self.notice = format!(
+                        "{} separate meshes saved in Kinectic Sessions. Largest first.",
+                        self.scan_set.len()
+                    );
+                }
                 self.mode = u.mode;
                 self.fps = u.fps;
                 self.good = u.good;
@@ -787,6 +869,24 @@ impl App {
                     Err(e) => e,
                 };
                 self.motor = None;
+            }
+        }
+        if let Some((path, rx)) = &self.png {
+            ctx.request_repaint_after(Duration::from_millis(40));
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.notice =
+                        match result.and_then(|bytes| crate::export::save_png(path, &bytes)) {
+                            Ok(()) => format!("Saved {}", path.display()),
+                            Err(e) => e,
+                        };
+                    self.png = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.png = None;
+                    self.notice = "4K rendering stopped.".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.recovery {
@@ -939,6 +1039,16 @@ impl App {
             return;
         }
         if self.mode == Mode::Fuse {
+            if self.room_index > 0 {
+                stat(ui, "Room section", self.room_index + 1);
+                note(
+                    ui,
+                    "Earlier sections are saved separately. Use Next in Review to inspect them.",
+                );
+            }
+            if let Some(error) = &self.room_error {
+                ui.colored_label(LILAC, error);
+            }
             let elapsed = self.start_time.map_or(0, |t| t.elapsed().as_secs());
             stat(
                 ui,
@@ -1091,6 +1201,12 @@ impl App {
         });
         if !self.tracking.is_empty() {
             ui.colored_label(LILAC, &self.tracking);
+        }
+        if room {
+            ui.checkbox(&mut self.split_room, "Keep sections after fast turns");
+            if self.split_room {
+                note(ui,"When tracking breaks, slow down briefly. Separate meshes save locally in Kinectic Sessions.");
+            }
         }
         ui.checkbox(&mut self.record_views, "Record color and depth");
         if self.record_views {
@@ -1389,6 +1505,20 @@ impl App {
         }
         if let Some(browser) = self.source_views.as_mut() {
             browser.panel(ui);
+            if let Some(result) = browser.projected(ui) {
+                match result {
+                    Ok(photo) => {
+                        self.material = 0;
+                        self.notice = if photo.observation.color_uv.is_empty() {
+                            "Showing aligned color. HD registration unavailable.".into()
+                        } else {
+                            "Projecting original HD color on depth-matched surfaces.".into()
+                        };
+                        self.recent = Some(photo);
+                    }
+                    Err(e) => self.notice = e,
+                }
+            }
             if self.recovery.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1444,6 +1574,12 @@ impl App {
                 }
             }
         }
+        if let Some(error) = &self.room_error {
+            ui.colored_label(LILAC, error);
+        }
+        if self.room_index > 0 && self.scan_set.len() > 1 {
+            note(ui,"Independent room sections. Each has its own origin. Save mesh exports the selected section.");
+        }
         if self.scan_set.len() > 1 {
             let i = self.scan_index;
             let count = self.scan_set.len();
@@ -1464,7 +1600,28 @@ impl App {
             rule(ui);
         }
         let dims = (self.bounds[1] - self.bounds[0]) * 1000.;
-        ui.label(label("Dimensions   /   mm"));
+        ui.horizontal(|ui| {
+            if ui.button("Top view").clicked() {
+                self.plan_view();
+            }
+            if ui.button("Show whole model").clicked() {
+                self.clip = false;
+                self.fit();
+            }
+        });
+        ui.checkbox(&mut self.clip, "Cut away above height");
+        if self.clip {
+            let mut mm = (self.clip_height - self.bounds[0].y) * 1000.;
+            if ui
+                .add(Slider::new(&mut mm, 0.0..=dims.y.max(1.)).suffix(" mm"))
+                .changed()
+            {
+                self.clip_height = self.bounds[0].y + mm * 0.001_f32;
+                self.points.clear();
+            }
+            note(ui,"Measured from the lowest vertex. Affects picking and the 4K view. Saved meshes stay complete.");
+        }
+        ui.label(label("Visible extents   /   mm"));
         studio::dimension_readout(ui, dims);
         ui.checkbox(&mut self.inspect_gaps, "Show missing areas");
         if self.inspect_gaps {
@@ -1543,6 +1700,7 @@ impl App {
                             .add_enabled((0.5..=2.0).contains(&factor), Button::new("Apply scale"))
                             .clicked()
                         {
+                            self.recent=None;
                             for v in &mut Arc::make_mut(&mut self.model).vertices {
                                 for x in &mut v.position {
                                     *x *= factor;
@@ -1618,6 +1776,14 @@ impl App {
             self.section = None
         }
         rule(ui);
+        if let Some(p) = self.recent.clone() {
+            ui.horizontal(|ui| {
+                ui.label(format!("Photo {} projected", p.frame));
+                if ui.small_button("Clear").clicked() {
+                    self.recent = None;
+                }
+            });
+        }
         if !self.originals.is_empty() {
             ui.collapsing(
                 format!("Original photos  ({})", self.originals.len()),
@@ -1632,6 +1798,7 @@ impl App {
                         self.review_photo = None;
                     }
                     let sample = &self.originals[self.selected_photo];
+                    if ui.button("Project on mesh").clicked(){ self.recent=Some(sample.clone());self.material=0;}
                     let size = crate::photos::size(&sample.pixels);
                     let texture = self.review_photo.get_or_insert_with(|| {
                         ui.ctx().load_texture(
@@ -1692,6 +1859,35 @@ impl App {
         if action(ui, "Save mesh…", true) {
             self.save(ext)
         }
+        if self.png.is_some() || self.pending_png.is_some() {
+            ui.spinner();
+            note(ui, "Rendering 3840 × 2160…");
+        } else if action(ui, "Export 4K view…", false) {
+            if let Some(mut path) = rfd::FileDialog::new()
+                .set_directory(scan_dir())
+                .set_file_name("room-4k.png")
+                .add_filter("PNG", &["png"])
+                .save_file()
+            {
+                if path.extension().is_none() {
+                    path.set_extension("png");
+                }
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                    || path.exists()
+                {
+                    self.notice = "Choose a new PNG filename.".into();
+                } else {
+                    self.pending_png = Some(path);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        note(
+            ui,
+            "Renders this view at 3840 × 2160. Sensor detail stays unchanged.",
+        );
         if action(ui, "Copy measurements", false) {
             ui.ctx().copy_text(self.metrics())
         }
@@ -1742,7 +1938,13 @@ impl App {
         let detached = patch.is_some_and(|v| v.photo.frame == 0);
         let base = !self.model.vertices.is_empty() && !detached;
         if base {
-            render::Scene {
+            let clip_y = if review && self.clip {
+                self.clip_height
+            } else {
+                f32::MAX
+            };
+            let scene = || render::Scene {
+                clip_y,
                 overlay: false,
                 photo: if patch.is_some() {
                     None
@@ -1763,15 +1965,20 @@ impl App {
                     self.settings.far as f32 * 0.001,
                 ],
                 rect,
+            };
+            if let Some(path) = self.pending_png.take().filter(|_| review) {
+                let (tx, rx) = mpsc::channel();
+                self.png = Some((path, rx));
+                scene().capture(&painter, self.renderer.clone(), tx);
             }
-            .draw(&painter, self.renderer.clone());
+            scene().draw(&painter, self.renderer.clone());
             if review {
                 studio::axes(&painter, rect, self.orbit.yaw, self.orbit.pitch);
             }
             if review && response.clicked() {
                 if let Some(hit) = response
                     .interact_pointer_pos()
-                    .and_then(|p| render::pick(&self.model, mat, rect, p))
+                    .and_then(|p| render::pick(&self.model, mat, rect, p, clip_y))
                 {
                     if self.points.len() == 2 {
                         self.points.clear()
@@ -1823,6 +2030,7 @@ impl App {
             photo.up = [0., 1., 0.];
             render::Scene {
                 overlay: base,
+                clip_y: f32::MAX,
                 photo: Some(photo),
                 gaps: None,
                 model: surface.model.clone(),
@@ -2134,6 +2342,7 @@ impl eframe::App for App {
             let elapsed = start.elapsed().as_secs_f32();
             if (elapsed >= 10. || !self.error.is_empty()) && !self.closing {
                 self.closing = true;
+                println!("Room sections started: {}", self.room_index + 1);
                 println!("Playback {:.1} seconds at 12 RGB-D pairs/s, {:.1} viewport updates/s, {} live surfaces, {} mesh updates, {} fused, {} rejected on {}. {}",elapsed,*draws as f32/elapsed,self.surface_id,meshes,self.good,self.rejected,self.gpu,self.error);
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -2189,7 +2398,11 @@ impl eframe::App for App {
             }
         }
         if ctx.input(|i| i.viewport().close_requested())
-            && (self.recovery.is_some() || self.writing.is_some() || self.mode == Mode::Finish)
+            && (self.png.is_some()
+                || self.pending_png.is_some()
+                || self.recovery.is_some()
+                || self.writing.is_some()
+                || self.mode == Mode::Finish)
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.notice = "Please wait until processing finishes before closing.".into();

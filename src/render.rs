@@ -7,6 +7,8 @@ use eframe::{
 use glam::{Mat4, Vec3};
 use std::sync::{Arc, Mutex, Weak};
 
+mod capture;
+
 const VERT: &str = r#"#version 330 core
 layout(location=0) in vec3 position;
 layout(location=1) in vec4 color;
@@ -96,6 +98,7 @@ impl Renderer {
     }
 }
 pub struct Scene {
+    pub clip_y: f32,
     pub overlay: bool,
     pub model: Arc<Model>,
     pub photo: Option<crate::photos::Photo>,
@@ -113,177 +116,13 @@ impl Scene {
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| unsafe {
                 let gl = painter.gl();
                 let mut r = renderer.lock().unwrap();
-                gl.bind_vertex_array(Some(r.vao));
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(r.ibo));
-                if self.id != r.generation {
-                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(r.vbo));
-                    gl.buffer_data_u8_slice(
-                        glow::ARRAY_BUFFER,
-                        bytemuck::cast_slice(&self.model.vertices),
-                        glow::DYNAMIC_DRAW,
-                    );
-                    gl.buffer_data_u8_slice(
-                        glow::ELEMENT_ARRAY_BUFFER,
-                        bytemuck::cast_slice(&self.model.indices),
-                        glow::DYNAMIC_DRAW,
-                    );
-                    r.generation = self.id;
-                }
-                gl.depth_mask(true);
                 if !self.overlay {
+                    gl.depth_mask(true);
                     gl.clear_depth_f32(1.0);
                     gl.clear(glow::DEPTH_BUFFER_BIT);
                 }
-                gl.enable(glow::DEPTH_TEST);
-                gl.depth_func(glow::LESS);
-                gl.disable(glow::CULL_FACE);
-                gl.disable(glow::BLEND);
-                gl.use_program(Some(r.program));
-                let program = r.program;
-                let loc = |n: &str| gl.get_uniform_location(program, n);
-                let overlay = loc("gap_overlay");
-                let projection = self.photo.as_ref().filter(|p| {
-                    self.mode == 0
-                        && p.observation.depth.len() == 640 * 480
-                        && p.observation.rgb.len() == 640 * 480
-                });
-                gl.uniform_1_i32(
-                    loc("project_view").as_ref(),
-                    i32::from(projection.is_some()),
-                );
-                if let Some(p) = projection {
-                    let f = &p.observation;
-                    let upload = !Weak::ptr_eq(&r.observation, &Arc::downgrade(f));
-                    let hd = f.color_uv.len() == 640 * 480
-                        && p.pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT;
-                    gl.uniform_1_i32(loc("native_hd").as_ref(), i32::from(hd));
-                    gl.uniform_1_i32(loc("camera_uv").as_ref(), 2);
-                    gl.uniform_1_i32(loc("camera_original").as_ref(), 3);
-                    for (unit, tex) in r.rgbd.iter().take(if hd { 4 } else { 2 }).enumerate() {
-                        gl.active_texture(glow::TEXTURE0 + unit as u32);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
-                        if upload {
-                            let (internal, format, kind, bytes, filter) = match unit {
-                                0 => (
-                                    glow::RGB8,
-                                    glow::RGB,
-                                    glow::UNSIGNED_BYTE,
-                                    bytemuck::cast_slice(&f.rgb),
-                                    glow::LINEAR,
-                                ),
-                                1 => (
-                                    glow::R16,
-                                    glow::RED,
-                                    glow::UNSIGNED_SHORT,
-                                    bytemuck::cast_slice(&f.depth),
-                                    glow::NEAREST,
-                                ),
-                                2 => (
-                                    glow::RG16,
-                                    glow::RG,
-                                    glow::UNSIGNED_SHORT,
-                                    bytemuck::cast_slice(&f.color_uv),
-                                    glow::LINEAR,
-                                ),
-                                _ => (
-                                    glow::RGB8,
-                                    glow::RGB,
-                                    glow::UNSIGNED_BYTE,
-                                    bytemuck::cast_slice(&p.pixels),
-                                    glow::LINEAR,
-                                ),
-                            };
-                            let (width, height) = if unit == 3 {
-                                (crate::hires::WIDTH as i32, crate::hires::HEIGHT as i32)
-                            } else {
-                                (640, 480)
-                            };
-                            for target in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                                gl.tex_parameter_i32(glow::TEXTURE_2D, target, filter as i32);
-                            }
-                            gl.tex_image_2d(
-                                glow::TEXTURE_2D,
-                                0,
-                                internal as i32,
-                                width,
-                                height,
-                                0,
-                                format,
-                                kind,
-                                glow::PixelUnpackData::Slice(Some(bytes)),
-                            );
-                        }
-                    }
-                    r.observation = Arc::downgrade(f);
-                    gl.uniform_1_i32(loc("camera_color").as_ref(), 0);
-                    gl.uniform_1_i32(loc("camera_depth").as_ref(), 1);
-                    let view = Mat4::look_to_rh(p.position.into(), p.forward.into(), p.up.into());
-                    gl.uniform_matrix_4_f32_slice(
-                        loc("camera_view").as_ref(),
-                        false,
-                        &view.to_cols_array(),
-                    );
-                    gl.uniform_4_f32(loc("intrinsics").as_ref(), f.fx, f.fy, f.cx, f.cy);
-                }
-                gl.uniform_1_i32(overlay.as_ref(), 0);
-                gl.uniform_matrix_4_f32_slice(
-                    loc("transform").as_ref(),
-                    false,
-                    &self.mat.to_cols_array(),
-                );
-                gl.uniform_1_i32(loc("mode").as_ref(), self.mode);
-                gl.uniform_2_f32(loc("range").as_ref(), self.range[0], self.range[1]);
-                gl.uniform_3_f32(
-                    loc("aspect").as_ref(),
-                    self.rect.aspect_ratio(),
-                    1.,
-                    -self.mat.row(1).truncate().length() * 10.,
-                );
-                gl.uniform_1_f32(loc("spot").as_ref(), 2.4 * info.pixels_per_point);
-                if self.mode == 3 || self.model.indices.is_empty() {
-                    gl.enable(glow::PROGRAM_POINT_SIZE);
-                    gl.draw_arrays(glow::POINTS, 0, self.model.vertices.len() as i32);
-                    gl.disable(glow::PROGRAM_POINT_SIZE);
-                } else {
-                    if self.mode == 4 {
-                        gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE);
-                    }
-                    gl.draw_elements(
-                        glow::TRIANGLES,
-                        self.model.indices.len() as i32,
-                        glow::UNSIGNED_INT,
-                        0,
-                    );
-                    if self.mode == 4 {
-                        gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
-                    }
-                    if let Some(gaps) = self.gaps.as_ref().filter(|gaps| !gaps.is_empty()) {
-                        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(r.gaps_ibo));
-                        if !r
-                            .gaps_generation
-                            .as_ref()
-                            .is_some_and(|(generation, cache)| {
-                                *generation == self.id && cache.as_ptr() == Arc::as_ptr(gaps)
-                            })
-                        {
-                            gl.buffer_data_u8_slice(
-                                glow::ELEMENT_ARRAY_BUFFER,
-                                bytemuck::cast_slice(gaps),
-                                glow::DYNAMIC_DRAW,
-                            );
-                            r.gaps_generation = Some((self.id, Arc::downgrade(gaps)));
-                        }
-                        gl.uniform_1_i32(overlay.as_ref(), 1);
-                        gl.depth_mask(false);
-                        gl.depth_func(glow::LEQUAL);
-                        gl.line_width(1.0);
-                        gl.draw_elements(glow::LINES, gaps.len() as i32, glow::UNSIGNED_INT, 0);
-                        gl.depth_mask(true);
-                        gl.depth_func(glow::LESS);
-                        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(r.ibo));
-                    }
-                }
-                if projection.is_some() {
+                let projected = self.paint(gl, &mut r, 2.4 * info.pixels_per_point);
+                if projected {
                     for unit in [
                         glow::TEXTURE3,
                         glow::TEXTURE2,
@@ -300,6 +139,173 @@ impl Scene {
                 gl.enable(glow::BLEND);
             })),
         });
+    }
+
+    unsafe fn paint(&self, gl: &glow::Context, r: &mut Renderer, spot: f32) -> bool {
+        gl.bind_vertex_array(Some(r.vao));
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(r.ibo));
+        if self.id != r.generation {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(r.vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&self.model.vertices),
+                glow::DYNAMIC_DRAW,
+            );
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(&self.model.indices),
+                glow::DYNAMIC_DRAW,
+            );
+            r.generation = self.id;
+        }
+        gl.depth_mask(true);
+        gl.enable(glow::DEPTH_TEST);
+        gl.depth_func(glow::LESS);
+        gl.disable(glow::CULL_FACE);
+        gl.disable(glow::BLEND);
+        gl.use_program(Some(r.program));
+        let program = r.program;
+        let loc = |n: &str| gl.get_uniform_location(program, n);
+        let overlay = loc("gap_overlay");
+        gl.uniform_1_f32(loc("clip_y").as_ref(), self.clip_y);
+        let projection = self.photo.as_ref().filter(|p| {
+            self.mode == 0
+                && p.observation.depth.len() == 640 * 480
+                && p.observation.rgb.len() == 640 * 480
+        });
+        gl.uniform_1_i32(
+            loc("project_view").as_ref(),
+            i32::from(projection.is_some()),
+        );
+        if let Some(p) = projection {
+            let f = &p.observation;
+            let upload = !Weak::ptr_eq(&r.observation, &Arc::downgrade(f));
+            let hd = f.color_uv.len() == 640 * 480
+                && p.pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT;
+            gl.uniform_1_i32(loc("native_hd").as_ref(), i32::from(hd));
+            gl.uniform_1_i32(loc("camera_uv").as_ref(), 2);
+            gl.uniform_1_i32(loc("camera_original").as_ref(), 3);
+            for (unit, tex) in r.rgbd.iter().take(if hd { 4 } else { 2 }).enumerate() {
+                gl.active_texture(glow::TEXTURE0 + unit as u32);
+                gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
+                if upload {
+                    let (internal, format, kind, bytes, filter) = match unit {
+                        0 => (
+                            glow::RGB8,
+                            glow::RGB,
+                            glow::UNSIGNED_BYTE,
+                            bytemuck::cast_slice(&f.rgb),
+                            glow::LINEAR,
+                        ),
+                        1 => (
+                            glow::R16,
+                            glow::RED,
+                            glow::UNSIGNED_SHORT,
+                            bytemuck::cast_slice(&f.depth),
+                            glow::NEAREST,
+                        ),
+                        2 => (
+                            glow::RG16,
+                            glow::RG,
+                            glow::UNSIGNED_SHORT,
+                            bytemuck::cast_slice(&f.color_uv),
+                            glow::LINEAR,
+                        ),
+                        _ => (
+                            glow::RGB8,
+                            glow::RGB,
+                            glow::UNSIGNED_BYTE,
+                            bytemuck::cast_slice(&p.pixels),
+                            glow::LINEAR,
+                        ),
+                    };
+                    let (width, height) = if unit == 3 {
+                        (crate::hires::WIDTH as i32, crate::hires::HEIGHT as i32)
+                    } else {
+                        (640, 480)
+                    };
+                    for target in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, target, filter as i32);
+                    }
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        internal as i32,
+                        width,
+                        height,
+                        0,
+                        format,
+                        kind,
+                        glow::PixelUnpackData::Slice(Some(bytes)),
+                    );
+                }
+            }
+            r.observation = Arc::downgrade(f);
+            gl.uniform_1_i32(loc("camera_color").as_ref(), 0);
+            gl.uniform_1_i32(loc("camera_depth").as_ref(), 1);
+            let view = Mat4::look_to_rh(p.position.into(), p.forward.into(), p.up.into());
+            gl.uniform_matrix_4_f32_slice(
+                loc("camera_view").as_ref(),
+                false,
+                &view.to_cols_array(),
+            );
+            gl.uniform_4_f32(loc("intrinsics").as_ref(), f.fx, f.fy, f.cx, f.cy);
+        }
+        gl.uniform_1_i32(overlay.as_ref(), 0);
+        gl.uniform_matrix_4_f32_slice(loc("transform").as_ref(), false, &self.mat.to_cols_array());
+        gl.uniform_1_i32(loc("mode").as_ref(), self.mode);
+        gl.uniform_2_f32(loc("range").as_ref(), self.range[0], self.range[1]);
+        gl.uniform_3_f32(
+            loc("aspect").as_ref(),
+            self.rect.aspect_ratio(),
+            1.,
+            -self.mat.row(1).truncate().length() * 10.,
+        );
+        gl.uniform_1_f32(loc("spot").as_ref(), spot);
+        if self.mode == 3 || self.model.indices.is_empty() {
+            gl.enable(glow::PROGRAM_POINT_SIZE);
+            gl.draw_arrays(glow::POINTS, 0, self.model.vertices.len() as i32);
+            gl.disable(glow::PROGRAM_POINT_SIZE);
+        } else {
+            if self.mode == 4 {
+                gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE);
+            }
+            gl.draw_elements(
+                glow::TRIANGLES,
+                self.model.indices.len() as i32,
+                glow::UNSIGNED_INT,
+                0,
+            );
+            if self.mode == 4 {
+                gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
+            }
+            if let Some(gaps) = self.gaps.as_ref().filter(|gaps| !gaps.is_empty()) {
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(r.gaps_ibo));
+                if !r
+                    .gaps_generation
+                    .as_ref()
+                    .is_some_and(|(generation, cache)| {
+                        *generation == self.id && cache.as_ptr() == Arc::as_ptr(gaps)
+                    })
+                {
+                    gl.buffer_data_u8_slice(
+                        glow::ELEMENT_ARRAY_BUFFER,
+                        bytemuck::cast_slice(gaps),
+                        glow::DYNAMIC_DRAW,
+                    );
+                    r.gaps_generation = Some((self.id, Arc::downgrade(gaps)));
+                }
+                gl.uniform_1_i32(overlay.as_ref(), 1);
+                gl.depth_mask(false);
+                gl.depth_func(glow::LEQUAL);
+                gl.line_width(1.0);
+                gl.draw_elements(glow::LINES, gaps.len() as i32, glow::UNSIGNED_INT, 0);
+                gl.depth_mask(true);
+                gl.depth_func(glow::LESS);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(r.ibo));
+            }
+        }
+        projection.is_some()
     }
 }
 
@@ -420,11 +426,14 @@ pub fn project(mat: Mat4, rect: Rect, v: Vec3) -> (Pos2, f32) {
         q.z,
     )
 }
-pub fn pick(model: &Model, mat: Mat4, rect: Rect, mouse: Pos2) -> Option<Vec3> {
+pub fn pick(model: &Model, mat: Mat4, rect: Rect, mouse: Pos2, clip_y: f32) -> Option<Vec3> {
     let mut best = f32::INFINITY;
     let mut hit = None;
     for v in &model.vertices {
         let world = Vec3::from(v.position);
+        if world.y > clip_y {
+            continue;
+        }
         let (p, z) = project(mat, rect, world);
         let d = p.distance_sq(mouse);
         if d < 64. && z.abs() < 1. {

@@ -61,8 +61,10 @@ mod motor;
 mod photos;
 mod pixels;
 mod recording;
+mod registration;
 mod render;
 mod replay;
+mod sections;
 #[cfg(test)]
 mod sim_subjects;
 mod studio;
@@ -378,12 +380,12 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         Some("--open") if args.len() >= 2 => ui::launch(),
-        Some("--review-recording") if args.len() >= 3 => ui::launch(),
+        Some("--review-recording"|"--review-room") if args.len() >= 3 => ui::launch(),
         Some("--benchmark-scan") if args.len()==3 => ui::launch(),
         Some("--benchmark") if args.len() == 2 => ui::launch(),
         None => ui::launch(),
         _ => Err(concat!(
-            "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
+            "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
             "--recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),

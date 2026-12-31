@@ -18,6 +18,7 @@ const METADATA_RESERVE: u64 = 4096;
 const QUEUE_CAPACITY: usize = 4;
 
 struct View {
+    section: usize,
     reason: Option<String>,
     photo: Photo,
     submitted_unix_ms: u64,
@@ -73,11 +74,18 @@ impl Archive {
 
     /// Queue a tracked view. When the queue is full, discard the incoming view.
     pub fn submit(&mut self, photo: Photo) {
-        self.enqueue(photo, None);
+        self.enqueue(photo, None, 0);
     }
 
+    pub fn submit_section(&mut self, photo: Photo, section: usize) {
+        if section == 0 {
+            self.submit(photo)
+        } else {
+            self.enqueue(photo, None, section)
+        }
+    }
     pub fn submit_untracked(&mut self, photo: Photo, reason: String) {
-        self.enqueue(photo, Some(reason));
+        self.enqueue(photo, Some(reason), 0);
     }
 
     pub fn untracked_count(&self) -> usize {
@@ -90,11 +98,12 @@ impl Archive {
             Some((unix_ms(), error.chars().take(320).collect()));
     }
 
-    fn enqueue(&mut self, photo: Photo, reason: Option<String>) {
+    fn enqueue(&mut self, photo: Photo, reason: Option<String>, section: usize) {
         let Some(sender) = &self.sender else { return };
         if self.counts.closed.load(Relaxed)
             || sender
                 .try_send(View {
+                    section,
                     reason,
                     photo,
                     submitted_unix_ms: unix_ms(),
@@ -227,16 +236,20 @@ fn save_view(
     let source = staging.path().join("view");
     photos::save_all(std::slice::from_ref(&view.photo), &source)?;
     let tracked = view.reason.is_none();
-    if !tracked {
+    if !tracked || view.section > 0 {
         let manifest = source.join("views.json");
         let mut data: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         let entry = data[0].as_object_mut().ok_or("Missing view metadata.")?;
-        for key in ["accepted_frame", "camera_position_m", "forward", "up"] {
-            entry.remove(key);
+        if !tracked {
+            for key in ["accepted_frame", "camera_position_m", "forward", "up"] {
+                entry.remove(key);
+            }
+            entry.insert("tracked".into(), json!(false));
+        } else {
+            entry.insert("room_section".into(), json!(view.section + 1));
         }
-        entry.insert("tracked".into(), json!(false));
         let mut file = File::options()
             .write(true)
             .truncate(true)
@@ -249,6 +262,7 @@ fn save_view(
         &json!({
             "submitted_unix_ms": view.submitted_unix_ms,
             "accepted_frame": tracked.then_some(view.photo.frame),
+            "room_section":tracked.then_some(view.section+1),
             "tracked": tracked,
             "tracking_error": view.reason,
         }),
@@ -326,6 +340,20 @@ mod tests {
             assert!(view.join("aligned-01.png").is_file());
             assert!(view.join("views.json").is_file());
         }
+    }
+
+    #[test]
+    fn preserves_section_identity_without_mixing_pose_origins() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("room");
+        let mut archive = Archive::start(&folder).unwrap();
+        archive.submit_section(photo(15), 1);
+        archive.finish().unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("view-000001/views.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta[0]["room_section"], 2);
+        assert!(meta[0]["camera_position_m"].is_array());
     }
 
     #[test]

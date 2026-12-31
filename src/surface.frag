@@ -12,6 +12,7 @@ uniform sampler2D camera_uv;
 uniform sampler2D camera_original;
 in float depth;
 uniform int mode;
+uniform float clip_y;
 uniform bool gap_overlay;
 uniform vec2 range;
 uniform vec3 aspect;
@@ -62,6 +63,7 @@ vec3 reproject(vec3 base) {
     return mix(base,color,.82*weight);
 }
 void main(){
+    if(world_pos.y>clip_y) discard;
 if(gap_overlay){
 result=vec4(.78,.29,1.,1.);
 return;
