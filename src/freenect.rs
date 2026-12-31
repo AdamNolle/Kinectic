@@ -1,0 +1,642 @@
+//! Runtime bindings for the OpenKinect Kinect v1 camera API.
+
+use crate::Frame;
+use libloading::Library;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_int, c_long, c_void, CStr};
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const WIDTH: usize = 640;
+const HEIGHT: usize = 480;
+const PIXELS: usize = WIDTH * HEIGHT;
+const MAX_MM: usize = 10_000;
+const REG_X_SCALE: i64 = 256;
+const DEVICE_CAMERA: c_int = 2;
+const RESOLUTION_MEDIUM: c_int = 1;
+const RESOLUTION_HIGH: c_int = 2;
+const VIDEO_RGB: c_int = 0;
+const VIDEO_BAYER: c_int = 1;
+const DEPTH_PACKED: c_int = 2;
+const PACKED_BYTES: usize = PIXELS * 11 / 8;
+const LOG_WARNING: c_int = 2;
+const USB_INTERRUPTED: c_int = -10;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const PAIR_TOLERANCE: Duration = Duration::from_millis(45);
+
+#[cfg(target_os = "windows")]
+const LIBRARIES: &[&str] = &["freenect.dll", "libfreenect.dll"];
+#[cfg(target_os = "macos")]
+const LIBRARIES: &[&str] = &[
+    "libfreenect.0.dylib",
+    "libfreenect.dylib",
+    "/opt/homebrew/opt/libfreenect/lib/libfreenect.dylib",
+    "/usr/local/opt/libfreenect/lib/libfreenect.dylib",
+    "/opt/local/lib/libfreenect.dylib",
+];
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const LIBRARIES: &[&str] = &["libfreenect.so.0", "libfreenect.so"];
+
+// Definitions from libfreenect.h and libfreenect_registration.h. The mode
+// format is an anonymous C union of 32-bit values.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Mode {
+    reserved: u32,
+    resolution: c_int,
+    format: c_int,
+    bytes: i32,
+    width: i16,
+    height: i16,
+    data_bits_per_pixel: i8,
+    padding_bits_per_pixel: i8,
+    framerate: i8,
+    is_valid: i8,
+}
+
+#[repr(C)]
+struct ZeroPlane {
+    emitter_distance: f32,
+    camera_distance: f32,
+    reference_distance: f32,
+    reference_pixel_size: f32,
+}
+
+#[repr(C)]
+struct Registration {
+    reg_info: [i32; 29],
+    start_lines: u16,
+    end_lines: u16,
+    cropping_lines: u16,
+    zero_plane: ZeroPlane,
+    const_shift: f64,
+    raw_to_mm: *mut u16,
+    depth_to_rgb: *mut i32,
+    table: *mut [i32; 2],
+}
+
+#[repr(C)]
+struct TimeVal {
+    seconds: c_long,
+    #[cfg(target_os = "macos")]
+    microseconds: c_int,
+    #[cfg(not(target_os = "macos"))]
+    microseconds: c_long,
+}
+
+type Context = *mut c_void;
+type Device = *mut c_void;
+type FrameCallback = unsafe extern "C" fn(Device, *mut c_void, u32);
+type ChunkCallback = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int, *mut c_void);
+type LogCallback = unsafe extern "C" fn(Context, c_int, *const c_char);
+
+macro_rules! api {
+    ($($name:ident: $signature:ty),+ $(,)?) => {
+        struct Api {
+            $($name: $signature,)+
+            _library: Library,
+        }
+
+        impl Api {
+            unsafe fn load(path: &Path) -> Result<Self, String> {
+                let library = unsafe { Library::new(path) }
+                    .map_err(|error| error.to_string())?;
+                Ok(Self {
+                    $($name: *unsafe {
+                        library.get::<$signature>(
+                            concat!(stringify!($name), "\0").as_bytes()
+                        )
+                    }.map_err(|error| format!("{}: {error}", stringify!($name)))?,)+
+                    _library: library,
+                })
+            }
+        }
+    };
+}
+
+api! {
+    freenect_init: unsafe extern "C" fn(*mut Context, *mut c_void) -> c_int,
+    freenect_shutdown: unsafe extern "C" fn(Context) -> c_int,
+    freenect_select_subdevices: unsafe extern "C" fn(Context, c_int),
+    freenect_num_devices: unsafe extern "C" fn(Context) -> c_int,
+    freenect_open_device: unsafe extern "C" fn(Context, *mut Device, c_int) -> c_int,
+    freenect_close_device: unsafe extern "C" fn(Device) -> c_int,
+    freenect_set_log_callback: unsafe extern "C" fn(Context, Option<LogCallback>),
+    freenect_set_log_level: unsafe extern "C" fn(Context, c_int),
+    freenect_find_depth_mode: unsafe extern "C" fn(c_int, c_int) -> Mode,
+    freenect_find_video_mode: unsafe extern "C" fn(c_int, c_int) -> Mode,
+    freenect_set_depth_mode: unsafe extern "C" fn(Device, Mode) -> c_int,
+    freenect_set_video_mode: unsafe extern "C" fn(Device, Mode) -> c_int,
+    freenect_set_depth_callback: unsafe extern "C" fn(Device, Option<FrameCallback>),
+    freenect_set_video_callback: unsafe extern "C" fn(Device, Option<FrameCallback>),
+    freenect_set_video_chunk_callback: unsafe extern "C" fn(Device, Option<ChunkCallback>),
+    freenect_start_depth: unsafe extern "C" fn(Device) -> c_int,
+    freenect_start_video: unsafe extern "C" fn(Device) -> c_int,
+    freenect_stop_depth: unsafe extern "C" fn(Device) -> c_int,
+    freenect_stop_video: unsafe extern "C" fn(Device) -> c_int,
+    freenect_process_events_timeout: unsafe extern "C" fn(Context, *mut TimeVal) -> c_int,
+    freenect_copy_registration: unsafe extern "C" fn(Device) -> Registration,
+    freenect_destroy_registration: unsafe extern "C" fn(*mut Registration) -> c_int,
+}
+
+impl Api {
+    fn discover() -> Result<Self, String> {
+        if let Some(path) = std::env::var_os("KINECT_FREENECT_LIB") {
+            let path = Path::new(&path);
+            return unsafe { Self::load(path) }.map_err(|error| {
+                format!("Could not load libfreenect at {}: {error}", path.display())
+            });
+        }
+
+        let mut errors = Vec::new();
+        for path in LIBRARIES {
+            match unsafe { Self::load(Path::new(path)) } {
+                Ok(api) => return Ok(api),
+                Err(error) => errors.push(format!("{path}: {error}")),
+            }
+        }
+        Err(format!(
+            "Could not load libfreenect. Install OpenKinect libfreenect or set \
+             KINECT_FREENECT_LIB to its shared library path. {}",
+            errors.join(" | ")
+        ))
+    }
+}
+
+struct Session<'a> {
+    api: &'a Api,
+    context: Context,
+    device: Device,
+    depth_started: bool,
+    video_started: bool,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.device.is_null() {
+                (self.api.freenect_set_depth_callback)(self.device, None);
+                (self.api.freenect_set_video_callback)(self.device, None);
+                (self.api.freenect_set_video_chunk_callback)(self.device, None);
+                if self.video_started {
+                    (self.api.freenect_stop_video)(self.device);
+                }
+                if self.depth_started {
+                    (self.api.freenect_stop_depth)(self.device);
+                }
+                (self.api.freenect_close_device)(self.device);
+            }
+            (self.api.freenect_shutdown)(self.context);
+        }
+    }
+}
+
+struct Calibration<'a> {
+    api: &'a Api,
+    registration: Registration,
+}
+
+impl Drop for Calibration<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.api.freenect_destroy_registration)(&mut self.registration) };
+    }
+}
+
+impl Calibration<'_> {
+    fn focal_length(&self) -> Result<f32, String> {
+        let plane = &self.registration.zero_plane;
+        // The reference pixel size is for the 1280-wide IR sensor. A
+        // medium-resolution IR pixel spans two sensor pixels on each axis.
+        let focal = plane.reference_distance / (2.0 * plane.reference_pixel_size);
+        if focal.is_finite() && focal > 0.0 {
+            Ok(focal)
+        } else {
+            Err("The Kinect returned invalid factory depth calibration.".to_string())
+        }
+    }
+
+    fn register_color(
+        &self,
+        depth: &mut [u16],
+        rgb: &[[u8; 3]],
+        mapping: &mut [usize],
+        nearest: &mut [u16],
+        hd: bool,
+    ) -> Vec<[u8; 3]> {
+        // These table lengths are fixed by libfreenect's 640x480 registration ABI.
+        let table = unsafe { std::slice::from_raw_parts(self.registration.table, PIXELS) };
+        let shifts = unsafe { std::slice::from_raw_parts(self.registration.depth_to_rgb, MAX_MM) };
+        let y_offset = i64::from(self.registration.start_lines) * HEIGHT as i64;
+        nearest.fill(u16::MAX);
+
+        for ((distance, coordinate), target) in depth.iter_mut().zip(table).zip(mapping.iter_mut())
+        {
+            *target = PIXELS;
+            let mm = usize::from(*distance);
+            if mm == 0 || mm >= MAX_MM {
+                *distance = 0;
+                continue;
+            }
+
+            let x_fixed = i64::from(coordinate[0]) + i64::from(shifts[mm]);
+            let y = i64::from(coordinate[1]) - y_offset;
+            if !(0..WIDTH as i64 * REG_X_SCALE).contains(&x_fixed)
+                || !(0..HEIGHT as i64).contains(&y)
+            {
+                continue;
+            }
+            let x = (x_fixed / REG_X_SCALE) as usize;
+            let index = y as usize * WIDTH + x;
+            *target = index;
+            nearest[index] = nearest[index].min(*distance);
+        }
+
+        depth
+            .iter()
+            .zip(mapping.iter())
+            .map(|(&distance, &index)| {
+                if index < PIXELS && nearest[index] == distance {
+                    if hd {
+                        let x = index % WIDTH;
+                        let y = index / WIDTH;
+                        crate::hires::sample_registered(rgb, x, y)
+                    } else {
+                        rgb[index]
+                    }
+                } else {
+                    [0; 3]
+                }
+            })
+            .collect()
+    }
+}
+
+struct Timed<T> {
+    time: Instant,
+    pixels: Vec<T>,
+}
+
+#[derive(Default)]
+struct Capture {
+    depth: VecDeque<Timed<u8>>,
+    rgb: VecDeque<Timed<[u8; 3]>>,
+    rgb_pixels: usize,
+    video_frames: usize,
+    depth_frames: usize,
+    hd_packets: crate::hires::Packets,
+    hd_ready: Option<Timed<u8>>,
+}
+
+fn push_frame<T: Copy>(queue: &mut VecDeque<Timed<T>>, data: *mut c_void, count: usize) {
+    if queue.len() == 3 {
+        queue.pop_front();
+    }
+    let pixels = unsafe { std::slice::from_raw_parts(data.cast::<T>(), count) };
+    queue.push_back(Timed {
+        time: Instant::now(),
+        pixels: pixels.to_vec(),
+    });
+}
+
+impl Capture {
+    fn take_pair(&mut self) -> Option<(Vec<u8>, Vec<[u8; 3]>)> {
+        loop {
+            let rgb_time = self.rgb.front()?.time;
+            // At high resolution several depth frames can arrive for one photo.
+            // Use the nearest available observation, keeping later frames queued.
+            let skew = |t: Instant| t.max(rgb_time).duration_since(t.min(rgb_time));
+            while self.depth.len() > 1 && skew(self.depth[1].time) < skew(self.depth[0].time) {
+                self.depth.pop_front();
+            }
+            let depth_time = self.depth.front()?.time;
+            // libusb delivers both streams from the event loop. Bound the
+            // difference in arrival time and discard unmatched old frames.
+            if depth_time > rgb_time + PAIR_TOLERANCE {
+                self.rgb.pop_front();
+            } else if rgb_time > depth_time + PAIR_TOLERANCE {
+                self.depth.pop_front();
+            } else {
+                return Some((self.depth.pop_front()?.pixels, self.rgb.pop_front()?.pixels));
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CAPTURE: Cell<*mut Capture> = const { Cell::new(ptr::null_mut()) };
+    static LAST_LOG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+unsafe extern "C" fn on_depth(_: Device, data: *mut c_void, _: u32) {
+    CAPTURE.with(|active| {
+        let capture = active.get();
+        if !capture.is_null() && !data.is_null() {
+            unsafe {
+                (*capture).depth_frames += 1;
+                push_frame(&mut (*capture).depth, data, PACKED_BYTES);
+            }
+        }
+    });
+}
+
+unsafe extern "C" fn on_video(_: Device, data: *mut c_void, _: u32) {
+    CAPTURE.with(|active| {
+        let capture = active.get();
+        if !capture.is_null() && !data.is_null() {
+            unsafe {
+                (*capture).video_frames += 1;
+                push_frame(&mut (*capture).rgb, data, (*capture).rgb_pixels);
+            }
+        }
+    });
+}
+
+unsafe extern "C" fn on_hd_chunk(
+    _: *mut c_void,
+    data: *mut c_void,
+    number: c_int,
+    len: c_int,
+    _: *mut c_void,
+) {
+    CAPTURE.with(|active| {
+        let capture = active.get();
+        if capture.is_null() || data.is_null() || number < 0 || len <= 0 {
+            return;
+        }
+        let capture = unsafe { &mut *capture };
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
+        if let Some(pixels) = capture.hd_packets.push(number as usize, bytes) {
+            capture.video_frames += 1;
+            capture.hd_ready = Some(Timed {
+                time: Instant::now(),
+                pixels,
+            });
+        }
+    });
+}
+
+unsafe extern "C" fn on_log(_: Context, _: c_int, message: *const c_char) {
+    if !message.is_null() {
+        let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+        LAST_LOG.with(|log| *log.borrow_mut() = Some(message.trim().to_owned()));
+    }
+}
+
+fn check(status: c_int, action: &str) -> Result<(), String> {
+    if status >= 0 {
+        return Ok(());
+    }
+    let detail = LAST_LOG.with(|log| log.borrow_mut().take());
+    let detail = detail.map_or_else(String::new, |log| format!(" {log}"));
+    Err(format!(
+        "libfreenect could not {action} (error {status}).{detail}"
+    ))
+}
+
+pub fn stream(stop: &AtomicBool, mut emit: impl FnMut(Frame)) -> Result<(), String> {
+    stream_photos(stop, |frame, _| emit(frame))
+}
+pub fn stream_photos(
+    stop: &AtomicBool,
+    emit: impl FnMut(Frame, Vec<[u8; 3]>),
+) -> Result<(), String> {
+    stream_mode(stop, emit, false)
+}
+
+/// Capture 640×480 depth with registered color and a native high-resolution photo.
+/// The photo has the dimensions in `crate::hires`.
+pub fn stream_hd(stop: &AtomicBool, emit: impl FnMut(Frame, Vec<[u8; 3]>)) -> Result<(), String> {
+    stream_mode(stop, emit, true)
+}
+
+fn stream_mode(
+    stop: &AtomicBool,
+    mut emit: impl FnMut(Frame, Vec<[u8; 3]>),
+    hd: bool,
+) -> Result<(), String> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let api = Api::discover()?;
+    LAST_LOG.with(|log| *log.borrow_mut() = None);
+
+    let mut context = ptr::null_mut();
+    unsafe {
+        check(
+            (api.freenect_init)(&mut context, ptr::null_mut()),
+            "initialize USB",
+        )?
+    };
+    let mut session = Session {
+        api: &api,
+        context,
+        device: ptr::null_mut(),
+        depth_started: false,
+        video_started: false,
+    };
+
+    let (rgb_width, rgb_height, rgb_resolution) = if hd {
+        (crate::hires::WIDTH, crate::hires::HEIGHT, RESOLUTION_HIGH)
+    } else {
+        (WIDTH, HEIGHT, RESOLUTION_MEDIUM)
+    };
+    let (calibration, focal) = unsafe {
+        (api.freenect_set_log_level)(context, LOG_WARNING);
+        (api.freenect_set_log_callback)(context, Some(on_log));
+        (api.freenect_select_subdevices)(context, DEVICE_CAMERA);
+        let count = (api.freenect_num_devices)(context);
+        check(count, "enumerate devices")?;
+        if count == 0 {
+            return Err(
+                "No Kinect v1 camera detected. Check the powered USB adapter and camera driver."
+                    .to_string(),
+            );
+        }
+
+        check(
+            (api.freenect_open_device)(context, &mut session.device, 0),
+            "open the first Kinect camera",
+        )
+        .map_err(|error| format!("{error} Check USB permissions and close other apps using it."))?;
+        let device = session.device;
+        let depth_mode = (api.freenect_find_depth_mode)(RESOLUTION_MEDIUM, DEPTH_PACKED);
+        let rgb_mode = (api.freenect_find_video_mode)(
+            rgb_resolution,
+            if hd { VIDEO_BAYER } else { VIDEO_RGB },
+        );
+        let (advertised_height, rgb_bytes) = if hd {
+            (1024, rgb_width * 1024)
+        } else {
+            (rgb_height, rgb_width * rgb_height * 3)
+        };
+        for (mode, bytes, width, height) in [
+            (depth_mode, PACKED_BYTES, WIDTH, HEIGHT),
+            (rgb_mode, rgb_bytes, rgb_width, advertised_height),
+        ] {
+            if mode.is_valid == 0
+                || mode.width != width as i16
+                || mode.height != height as i16
+                || mode.bytes != bytes as i32
+            {
+                return Err(format!(
+                    "libfreenect does not expose the requested {width}×{height} mode."
+                ));
+            }
+        }
+        check(
+            (api.freenect_set_depth_mode)(device, depth_mode),
+            "configure packed 11-bit depth",
+        )?;
+        check(
+            (api.freenect_set_video_mode)(device, rgb_mode),
+            "configure RGB video",
+        )?;
+        let calibration = Calibration {
+            api: &api,
+            registration: (api.freenect_copy_registration)(device),
+        };
+        if calibration.registration.raw_to_mm.is_null()
+            || calibration.registration.table.is_null()
+            || calibration.registration.depth_to_rgb.is_null()
+        {
+            return Err(
+                "libfreenect did not provide factory color registration tables.".to_string(),
+            );
+        }
+        let focal = calibration.focal_length()?;
+        (api.freenect_set_depth_callback)(device, Some(on_depth));
+        check((api.freenect_start_depth)(device), "start the depth stream")?;
+        session.depth_started = true;
+        if hd {
+            (api.freenect_set_video_chunk_callback)(device, Some(on_hd_chunk));
+        } else {
+            (api.freenect_set_video_callback)(device, Some(on_video));
+        }
+        check((api.freenect_start_video)(device), "start the RGB stream")?;
+        session.video_started = true;
+        (calibration, focal)
+    };
+
+    let mut capture = Capture {
+        rgb_pixels: rgb_width * rgb_height,
+        ..Capture::default()
+    };
+    let mut mapping = vec![PIXELS; PIXELS];
+    let mut nearest = vec![u16::MAX; PIXELS];
+    let mut last_frame = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let mut timeout = TimeVal {
+            seconds: 0,
+            microseconds: 50_000,
+        };
+        // libusb invokes callbacks on the thread pumping this private context.
+        // The state is only exposed while that call is active.
+        let status = CAPTURE.with(|active| {
+            active.set(&mut capture);
+            let status = unsafe { (api.freenect_process_events_timeout)(context, &mut timeout) };
+            active.set(ptr::null_mut());
+            status
+        });
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if status != USB_INTERRUPTED {
+            check(status, "read USB camera frames")?;
+        }
+        if let Some(raw) = capture.hd_ready.take() {
+            if capture.rgb.len() >= 3 {
+                capture.rgb.pop_front();
+            }
+            capture.rgb.push_back(Timed {
+                time: raw.time,
+                pixels: crate::hires::demosaic(&raw.pixels),
+            });
+        }
+        while let Some((packed, raw_rgb)) = capture.take_pair() {
+            let lut =
+                unsafe { std::slice::from_raw_parts(calibration.registration.raw_to_mm, 2048) };
+            let mut depth = unpack(&packed, lut);
+            let rgb =
+                calibration.register_color(&mut depth, &raw_rgb, &mut mapping, &mut nearest, hd);
+            emit(
+                Frame {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    depth,
+                    rgb,
+                    fx: focal,
+                    fy: focal,
+                    cx: WIDTH as f32 / 2.0,
+                    cy: HEIGHT as f32 / 2.0,
+                },
+                raw_rgb,
+            );
+            last_frame = Instant::now();
+        }
+        if last_frame.elapsed() >= FRAME_TIMEOUT {
+            return Err(format!("Timed out waiting for paired Kinect depth and RGB frames. Received {} depth and {} RGB frames. Connect the powered adapter directly to a USB port and close other camera apps.", capture.depth_frames, capture.video_frames));
+        }
+    }
+    Ok(())
+}
+
+// Eight consecutive 11-bit disparities occupy eleven bytes, most significant bit first.
+// Resolve them against the sensor's factory table while unpacking.
+fn unpack(bytes: &[u8], lut: &[u16]) -> Vec<u16> {
+    let mut output = Vec::with_capacity(bytes.len() / 11 * 8);
+    for src in bytes.as_chunks::<11>().0 {
+        let b = |i: usize| u16::from(src[i]);
+        let d = [
+            b(0) << 3 | b(1) >> 5,
+            b(1) << 6 | b(2) >> 2,
+            b(2) << 9 | b(3) << 1 | b(4) >> 7,
+            b(4) << 4 | b(5) >> 4,
+            b(5) << 7 | b(6) >> 1,
+            b(6) << 10 | b(7) << 2 | b(8) >> 6,
+            b(8) << 5 | b(9) >> 3,
+            b(9) << 8 | b(10),
+        ];
+        output.extend(d.map(|x| lut[(x & 2047) as usize]));
+    }
+    output
+}
+#[test]
+fn packed_disparity_roundtrip() {
+    let lut: Vec<_> = (0..2048u16).map(|x| 2047 - x).collect();
+    let mut bytes = Vec::new();
+    for i in 0..256u128 {
+        let mut word = 0u128;
+        for j in 0..8 {
+            word = word << 11 | (i * 8 + j);
+        }
+        bytes.extend_from_slice(&word.to_be_bytes()[5..]);
+    }
+    assert_eq!(unpack(&bytes, &lut), lut);
+}
+
+#[test]
+fn pairs_closest_depth_and_rejects_stale_observations() {
+    let mut c = Capture::default();
+    let t = Instant::now();
+    for i in [0, 33, 66] {
+        c.depth.push_back(Timed {
+            time: t + Duration::from_millis(i),
+            pixels: vec![i as u8],
+        });
+    }
+    c.rgb.push_back(Timed {
+        time: t + Duration::from_millis(34),
+        pixels: vec![[5; 3]],
+    });
+    assert_eq!(c.take_pair().unwrap().0, [33]);
+    assert_eq!(c.depth.len(), 1);
+    c.rgb.push_back(Timed {
+        time: t + Duration::from_millis(150),
+        pixels: vec![[7; 3]],
+    });
+    assert!(c.take_pair().is_none());
+    assert!(c.depth.is_empty());
+}

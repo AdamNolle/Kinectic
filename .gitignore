@@ -1,0 +1,10 @@
+/target/
+/dist/
+/Kinectic Scans/
+/Kinectic Sessions/
+*.ply
+*.photos/
+.env
+.env.*
+*.log
+__pycache__/

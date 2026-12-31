@@ -1,0 +1,460 @@
+use crate::{
+    body, freenect,
+    fusion::{self, Fusion, Model},
+    Frame,
+};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub crop: u16,
+    pub near: u16,
+    pub far: u16,
+    pub voxel: f32,
+    pub body: bool,
+    pub detail: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            crop: 100,
+            near: 650,
+            far: 2900,
+            voxel: 6.,
+            body: false,
+            detail: false,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Live,
+    Burst,
+    Fuse,
+    Finish,
+    Review,
+}
+pub struct Update {
+    pub map: Option<crate::coverage::Map>,
+    pub coverage: f32,
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+    pub sequence: u64,
+    pub model: Option<Model>,
+    pub mode: Mode,
+    pub good: usize,
+    pub rejected: usize,
+    pub message: String,
+    pub fps: f32,
+    pub center: Option<u16>,
+}
+type Slot<T> = Arc<Mutex<Option<T>>>;
+pub struct Preview {
+    pub edges: Arc<Vec<u32>>,
+    pub sequence: u64,
+    pub accepted: usize,
+    pub model: Model,
+}
+pub struct Camera {
+    pub picture: Slot<crate::photos::Pixels>,
+    pub matched: Slot<(u64, crate::photos::Photo)>,
+    pub preview: Slot<Preview>,
+    pub tx: Sender<(Mode, Settings)>,
+    pub latest: Arc<Mutex<Option<Update>>>,
+    pub error: Arc<Mutex<Option<String>>>,
+    pub paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Camera {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn median(frames: &[Frame]) -> Frame {
+    let mut f = frames[frames.len() / 2].clone();
+    for i in 0..f.depth.len() {
+        let mut samples = [0u16; 9];
+        let mut n = 0;
+        for frame in frames {
+            let d = frame.depth[i];
+            if d > 0 {
+                samples[n] = d;
+                n += 1;
+            }
+        }
+        samples[..n].sort_unstable();
+        let mid = samples[n / 2];
+        let tolerance = 10 + (mid as u32 * mid as u32 / 250000) as u16;
+        let mut sum = 0u32;
+        let mut count = 0;
+        for &d in &samples[..n] {
+            if mid.abs_diff(d) <= tolerance {
+                sum += d as u32;
+
+                count += 1;
+            }
+        }
+        f.depth[i] = if count > frames.len() as u32 / 2 {
+            ((sum + count / 2) / count) as u16
+        } else {
+            0
+        };
+    }
+    f
+}
+impl Settings {
+    pub fn samples(self) -> usize {
+        if self.detail {
+            21
+        } else {
+            9
+        }
+    }
+}
+pub fn still(frames: &[Frame], s: Settings) -> Result<Model, String> {
+    let f = if s.detail {
+        let mut stacked = crate::detail::stack(frames);
+        process(&mut stacked, s)?;
+        stacked
+    } else {
+        median(frames)
+    };
+    let m = fusion::preview(&f, s.near, s.far);
+    if m.indices.is_empty() {
+        return Err("No stable surface in range. Hold still and try again.".into());
+    }
+    Ok(m)
+}
+pub fn process(f: &mut Frame, s: Settings) -> Result<(), String> {
+    if s.crop < 100 {
+        let pad_x = f.width * (100 - s.crop as usize) / 200;
+        let pad_y = f.height * (100 - s.crop as usize) / 200;
+        for (y, row) in f.depth.chunks_exact_mut(f.width).enumerate() {
+            if y < pad_y || y >= f.height - pad_y {
+                row.fill(0)
+            } else {
+                row[..pad_x].fill(0);
+                row[f.width - pad_x..].fill(0);
+            }
+        }
+    }
+    if s.detail {
+        crate::detail::isolate(f, s.near, s.far)?;
+    }
+    if s.body {
+        body::isolate(f, s.near, s.far)?;
+    }
+    Ok(())
+}
+impl Camera {
+    pub fn start(initial: Settings) -> Self {
+        Self::create(initial, false, false)
+    }
+    pub fn interactive(initial: Settings, hd: bool) -> Self {
+        Self::create(initial, true, hd)
+    }
+    fn create(initial: Settings, interactive: bool, hd: bool) -> Self {
+        let picture = Arc::new(Mutex::new(None));
+        let photo = picture.clone();
+        let matched = Arc::new(Mutex::new(None));
+        let accepted_photo = matched.clone();
+        let preview = Arc::new(Mutex::new(None));
+        let staged = preview.clone();
+        let (tx, rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let error = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (halt, out, err) = (stop.clone(), latest.clone(), error.clone());
+        let paused = Arc::new(AtomicBool::new(false));
+        let hold = paused.clone();
+        let worker = thread::spawn(move || {
+            let input = Arc::new(Mutex::new(None));
+            let buffer = input.clone();
+            let quit = halt.clone();
+            let failed = err.clone();
+            let sensor = thread::spawn(move || {
+                let receive = |f: Frame, rgb: Vec<[u8; 3]>| {
+                    let raw = Arc::new(rgb);
+                    if interactive {
+                        *photo.lock().unwrap() = Some(raw.clone());
+                    }
+                    *buffer.lock().unwrap() = Some((f, raw));
+                };
+                let result = if hd {
+                    freenect::stream_hd(&quit, receive)
+                } else {
+                    freenect::stream_photos(&quit, receive)
+                };
+                if let Err(e) = result {
+                    *failed.lock().unwrap() = Some(e);
+                }
+            });
+            let mut last_frame = Instant::now();
+            let mut last_snapshot = Instant::now() - Duration::from_secs(1);
+            let mut mesher: Option<thread::JoinHandle<()>> = None;
+            let mut s = initial;
+            let mut mode = Mode::Live;
+            let mut sequence = 0;
+            let mut fusion = Fusion::new(s.voxel);
+            let mut burst = Vec::new();
+            let (mut good, mut rejected) = (0, 0);
+            let mut start = Instant::now();
+            let mut fps = 0.;
+            let mut count = 0;
+            while !halt.load(Ordering::Relaxed) {
+                while let Ok((next, settings)) = rx.try_recv() {
+                    sequence += 1;
+                    s = settings;
+                    mode = next;
+                    burst.clear();
+                    if matches!(mode, Mode::Fuse | Mode::Live | Mode::Burst) {
+                        fusion = Fusion::new(s.voxel);
+                        good = 0;
+                        rejected = 0;
+                    }
+                }
+                if mode == Mode::Finish {
+                    let m = fusion.model();
+                    fusion = Fusion::new(s.voxel);
+                    let ok = !m.indices.is_empty();
+                    mode = if ok { Mode::Review } else { Mode::Live };
+                    *out.lock().unwrap() = Some(Update {
+                        map: None,
+                        position: fusion.position(),
+                        forward: fusion.orientation(),
+                        coverage: 0.,
+                        sequence,
+                        model: ok.then_some(m),
+                        mode,
+                        good,
+                        rejected,
+                        message: if ok {
+                            "Scan ready".into()
+                        } else {
+                            "No surface captured. Adjust the range and try again.".into()
+                        },
+                        fps,
+                        center: None,
+                    });
+                    continue;
+                }
+                if mode == Mode::Review {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                let next = input.lock().unwrap().take();
+                let Some((mut f, raw)) = next else {
+                    if last_frame.elapsed() > Duration::from_secs(7) {
+                        let mut problem = err.lock().unwrap();
+                        if problem.is_none() {
+                            *problem=Some("The Kinect stream stopped. Finish a partial scan, then reconnect the powered USB adapter.".into());
+                        }
+                        last_frame = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(3));
+                    continue;
+                };
+                last_frame = Instant::now();
+                count += 1;
+                if start.elapsed().as_secs_f32() > 1.0 {
+                    fps = count as f32 / start.elapsed().as_secs_f32();
+                    count = 0;
+                    start = Instant::now();
+                }
+                let mut distances = [0u16; 121];
+                let mut n = 0;
+                for y in f.height / 2 - 5..=f.height / 2 + 5 {
+                    for x in f.width / 2 - 5..=f.width / 2 + 5 {
+                        let d = f.depth[y * f.width + x];
+                        if d > 0 {
+                            distances[n] = d;
+                            n += 1;
+                        }
+                    }
+                }
+                distances[..n].sort_unstable();
+                let center = (n >= 12).then_some(distances[n / 2]);
+                let coverage = f
+                    .depth
+                    .iter()
+                    .step_by(8)
+                    .filter(|&&d| d >= s.near && d <= s.far)
+                    .count() as f32
+                    / (f.depth.len() / 8) as f32;
+                let mut message = String::new();
+                let prev_good = good;
+                let was = mode;
+                let mut map = None;
+                let model = match if s.detail && mode == Mode::Burst {
+                    Ok(())
+                } else {
+                    process(&mut f, s)
+                } {
+                    Err(e) => {
+                        message = e;
+                        rejected += 1;
+                        if mode == Mode::Burst {
+                            burst.clear();
+                            good = 0;
+                        }
+                        if mode == Mode::Live {
+                            Some(fusion::preview(&f, s.near, s.far))
+                        } else {
+                            None
+                        }
+                    }
+                    Ok(()) => {
+                        if interactive && matches!(mode, Mode::Live | Mode::Fuse) {
+                            map = Some(crate::coverage::Map::from_frame(&f, s.near, s.far));
+                        }
+                        match mode {
+                            Mode::Burst => {
+                                burst.push(f);
+                                good = burst.len();
+                                if good == s.samples() {
+                                    let result = still(&burst, s);
+                                    burst.clear();
+                                    match result {
+                                        Ok(m) => {
+                                            mode = Mode::Review;
+                                            message = "Capture ready".into();
+                                            Some(m)
+                                        }
+                                        Err(e) => {
+                                            message = e;
+                                            mode = Mode::Live;
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            Mode::Fuse if hold.load(Ordering::Relaxed) => None,
+                            Mode::Fuse => {
+                                match fusion.integrate(&f, s.near, s.far) {
+                                    Ok(()) => {
+                                        good += 1;
+                                        if interactive
+                                            && last_snapshot.elapsed() >= Duration::from_millis(250)
+                                            && mesher.as_ref().is_none_or(|task| task.is_finished())
+                                        {
+                                            let volume = fusion.snapshot();
+                                            let stage = staged.clone();
+                                            last_snapshot = Instant::now();
+                                            mesher = Some(thread::spawn(move || {
+                                                let model = volume.live_model();
+                                                if !model.indices.is_empty() {
+                                                    *stage.lock().unwrap() = Some(Preview {
+                                                        edges: Arc::new(crate::render::open_edges(
+                                                            &model,
+                                                        )),
+                                                        sequence,
+                                                        accepted: good,
+                                                        model,
+                                                    });
+                                                }
+                                            }));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        rejected += 1;
+                                        message = e;
+                                    }
+                                }
+                                None
+                            }
+                            Mode::Live => Some(fusion::preview(&f, s.near, s.far)),
+                            _ => None,
+                        }
+                    }
+                };
+                if interactive
+                    && good > prev_good
+                    && (was == Mode::Fuse || (was == Mode::Burst && mode == Mode::Review))
+                {
+                    *accepted_photo.lock().unwrap() = Some((
+                        sequence,
+                        crate::photos::Photo {
+                            frame: good,
+                            position: fusion.position(),
+                            forward: fusion.orientation(),
+                            pixels: raw,
+                        },
+                    ));
+                }
+                *out.lock().unwrap() = Some(Update {
+                    map,
+                    position: fusion.position(),
+                    forward: fusion.orientation(),
+                    coverage,
+                    sequence,
+                    model,
+                    mode,
+                    good,
+                    rejected,
+                    message,
+                    fps,
+                    center,
+                });
+            }
+            // A USB driver can block in teardown after a disconnect. Its thread
+            // retains the library and handles until it returns.
+            let wait = Instant::now();
+            while !sensor.is_finished() && wait.elapsed() < Duration::from_millis(1100) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if sensor.is_finished() {
+                let _ = sensor.join();
+            }
+        });
+        Self {
+            picture,
+            matched,
+            preview,
+            tx,
+            latest,
+            error,
+            stop,
+            paused,
+            thread: Some(worker),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_moving_edges() {
+        let mut frames = Vec::new();
+        for i in 0..9 {
+            frames.push(Frame {
+                width: 2,
+                height: 1,
+                fx: 1.,
+                fy: 1.,
+                cx: 0.,
+                cy: 0.,
+                depth: vec![
+                    if i == 8 { 3000 } else { 1000 },
+                    if i < 4 { 800 } else { 0 },
+                ],
+                rgb: vec![],
+            })
+        }
+        assert_eq!(median(&frames).depth, [1000, 0]);
+    }
+}

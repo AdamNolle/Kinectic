@@ -1,0 +1,1776 @@
+use crate::pixels::*;
+use crate::{
+    advisor, body,
+    capture::{Camera, Mode, Settings},
+    export,
+    fusion::Model,
+    preset,
+    render::{self, Orbit, Renderer},
+};
+use eframe::{egui::*, glow::HasContext};
+use glam::Vec3;
+use std::{
+    path::PathBuf,
+    sync::{
+        mpsc::{self, Receiver},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+fn label(text: &str) -> RichText {
+    RichText::new(text.to_uppercase())
+        .font(FontId::monospace(12.))
+        .extra_letter_spacing(1.1)
+        .color(MUTED)
+}
+fn note(ui: &mut Ui, t: &str) {
+    ui.label(RichText::new(t).size(13.).color(MUTED));
+}
+fn stat(ui: &mut Ui, t: &str, v: impl ToString) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t).color(MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(v.to_string()).monospace());
+        });
+    });
+}
+fn action(ui: &mut Ui, t: &str, primary: bool) -> bool {
+    let button = Button::new(RichText::new(t).size(15.).color(PALE))
+        .corner_radius(2.)
+        .stroke(Stroke::new(1_f32, if primary { VIOLET } else { LINE }))
+        .fill(if primary {
+            ROYAL
+        } else {
+            Color32::from_gray(38)
+        });
+    let response = ui.add_sized(
+        [ui.available_width(), if primary { 44. } else { 36. }],
+        button,
+    );
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            response.rect,
+            2.,
+            Stroke::new(1_f32, LILAC),
+            StrokeKind::Inside,
+        );
+    }
+    response.clicked()
+}
+fn rule(ui: &mut Ui) {
+    ui.add_space(4.);
+    ui.separator();
+    ui.add_space(4.);
+}
+fn segments(ui: &mut Ui, choice: &mut usize, labels: &[&str]) -> bool {
+    let was = *choice;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.;
+        let w = (ui.available_width() + 3.) / labels.len() as f32 - 3.;
+        for (i, &name) in labels.iter().enumerate() {
+            let active = i == *choice;
+            if ui
+                .add_sized(
+                    [w, 30.],
+                    Button::new(RichText::new(name).size(13.).color(if active {
+                        LILAC
+                    } else {
+                        MUTED
+                    }))
+                    .fill(if active {
+                        Color32::from_rgb(54, 31, 90)
+                    } else {
+                        INK
+                    })
+                    .corner_radius(1.),
+                )
+                .clicked()
+            {
+                *choice = i
+            }
+        }
+    });
+    *choice != was
+}
+fn style(ctx: &Context) {
+    let mut f = FontDefinitions::default();
+    for (name, data, family) in [
+        (
+            "Archivo",
+            include_bytes!("../assets/Archivo.ttf").as_slice(),
+            FontFamily::Proportional,
+        ),
+        (
+            "Pixel",
+            include_bytes!("../assets/Silkscreen.ttf").as_slice(),
+            FontFamily::Name("Pixel".into()),
+        ),
+    ] {
+        f.font_data
+            .insert(name.into(), Arc::new(FontData::from_static(data)));
+        f.families.entry(family).or_default().insert(0, name.into());
+    }
+    ctx.set_fonts(f);
+    ctx.set_theme(Theme::Dark);
+    let mut v = Visuals::dark();
+    v.panel_fill = PANEL;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = INK;
+    v.override_text_color = Some(PALE);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, LINE);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(42, 41, 46);
+    v.selection.bg_fill = ROYAL;
+    v.selection.stroke = Stroke::new(1_f32, LILAC);
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = CornerRadius::same(2);
+    }
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(64, 41, 98);
+    v.widgets.hovered.bg_stroke = Stroke::new(1_f32, VIOLET);
+    v.widgets.active.weak_bg_fill = ROYAL;
+    v.selection.stroke = Stroke::new(1_f32, PALE);
+    ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = vec2(9., 9.);
+        s.spacing.button_padding = vec2(9., 7.);
+        s.spacing.interact_size.y = 26.;
+        s.spacing.slider_width = 125.;
+        for k in [TextStyle::Body, TextStyle::Button] {
+            s.text_styles.insert(k, FontId::proportional(14.));
+        }
+    });
+}
+pub fn launch() -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+            fn FreeConsole() -> i32;
+        }
+        let mut ids = [0; 2];
+        if GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
+    }
+    let opts = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("Kinectic")
+            .with_icon(icon())
+            .with_inner_size([1340., 850.])
+            .with_min_inner_size([1000., 660.]),
+        depth_buffer: 24,
+        vsync: true,
+        ..Default::default()
+    };
+    eframe::run_native("Kinectic", opts, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
+        .map_err(|e| e.to_string())
+}
+type Reply = Receiver<Result<String, String>>;
+struct App {
+    map: Option<crate::coverage::Map>,
+    show_gaps: bool,
+    gaps: Option<Arc<Vec<u32>>>,
+    benchmark: Option<(Instant, usize)>,
+    hd: bool,
+    originals: Vec<crate::photos::Photo>,
+    selected_photo: usize,
+    review_photo: Option<TextureHandle>,
+    writing: Option<Reply>,
+    photo: Option<TextureHandle>,
+    anchor: Option<TextureHandle>,
+    anchored_at: usize,
+    shown: usize,
+    library: crate::library::Library,
+    camera_large: bool,
+    pattern: Pattern,
+    route: Vec<Vec2>,
+    forward: Vec2,
+    paused: bool,
+    start_time: Option<Instant>,
+    last_turn: f32,
+    valid_fraction: f32,
+
+    renderer: Arc<Mutex<Renderer>>,
+    gpu: String,
+    cam: Option<Camera>,
+    mode: Mode,
+    settings: Settings,
+    profile: usize,
+    tab: usize,
+    material: usize,
+    model: Arc<Model>,
+    generation: u64,
+    sequence: u64,
+    orbit: Orbit,
+    viewport: Rect,
+    bounds: [Vec3; 2],
+    fps: f32,
+    center: Option<u16>,
+    good: usize,
+    rejected: usize,
+    tracking: String,
+    error: String,
+    notice: String,
+    fraction: f32,
+    show_section: bool,
+    section: Option<body::Section>,
+    points: Vec<Vec3>,
+    path: Option<PathBuf>,
+    service: usize,
+    model_name: String,
+    key: String,
+    prompt: String,
+    attach: bool,
+    answer: String,
+    request: Option<Reply>,
+    tilt: i32,
+    motor: Option<Receiver<Result<f32, String>>>,
+    motor_msg: String,
+    timer: Option<(Instant, Mode)>,
+    delay: bool,
+    reference: f32,
+    closing: bool,
+    confirm: bool,
+    format: usize,
+}
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+        style(&cc.egui_ctx);
+        let gl = cc.gl.as_ref().ok_or("OpenGL 3.3 required")?;
+        let gpu = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
+        eprintln!("OpenGL: {gpu}");
+        let renderer = Arc::new(Mutex::new(unsafe { Renderer::new(gl)? }));
+        let settings = preset("room")?;
+        let path = std::env::args_os()
+            .nth(1)
+            .filter(|v| v == "--open" || v == "--benchmark")
+            .and_then(|_| std::env::args_os().nth(2))
+            .map(PathBuf::from);
+        let mut app = Self {
+            map: None,
+            show_gaps: true,
+            gaps: None,
+            benchmark: None,
+            hd: false,
+            originals: vec![],
+            selected_photo: 0,
+            review_photo: None,
+            writing: None,
+            photo: None,
+            anchor: None,
+            anchored_at: 0,
+            shown: 0,
+            library: Default::default(),
+            camera_large: false,
+            pattern: Pattern::new(&cc.egui_ctx),
+            route: Vec::new(),
+            forward: Vec2::new(0., -1.),
+            paused: false,
+            start_time: None,
+            last_turn: 0.,
+            valid_fraction: 0.,
+
+            renderer,
+            gpu,
+            cam: if path.is_none() {
+                Some(Camera::interactive(settings, false))
+            } else {
+                None
+            },
+            mode: Mode::Live,
+            settings,
+            profile: 1,
+            tab: 0,
+            material: 0,
+            model: Arc::default(),
+            generation: 0,
+            sequence: 0,
+            orbit: Orbit::default(),
+            viewport: Rect::from_min_size(Pos2::ZERO, vec2(900., 680.)),
+            bounds: [Vec3::ZERO; 2],
+            fps: 0.,
+            center: None,
+            good: 0,
+            rejected: 0,
+            tracking: String::new(),
+            error: String::new(),
+            notice: String::new(),
+            fraction: 0.55,
+            show_section: false,
+            section: None,
+            points: vec![],
+            path: None,
+            service: 0,
+            model_name: advisor::OPENAI_MODEL.into(),
+            key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
+            prompt: String::new(),
+            attach: false,
+            answer: String::new(),
+            request: None,
+            tilt: 0,
+            motor: None,
+            motor_msg: String::new(),
+            timer: None,
+            delay: false,
+            reference: 100.,
+            closing: false,
+            confirm: false,
+            format: 0,
+        };
+        if let Some(p) = path {
+            let m = export::load(&p).map_err(|e| e.to_string())?;
+            if m.vertices.is_empty() {
+                return Err("Empty mesh".into());
+            }
+            app.path = Some(p);
+            app.review(m);
+            if std::env::args_os()
+                .nth(1)
+                .is_some_and(|v| v == "--benchmark")
+            {
+                app.benchmark = Some((Instant::now(), 0));
+            }
+        }
+        Ok(app)
+    }
+    fn command(&mut self, m: Mode) {
+        self.timer = None;
+        if matches!(m, Mode::Live | Mode::Burst | Mode::Fuse) {
+            self.shown = 0;
+            self.gaps = None;
+            self.map = None;
+            self.originals.clear();
+            self.review_photo = None;
+            self.selected_photo = 0;
+            self.anchor = None;
+            self.anchored_at = 0;
+            if let Some(c) = &self.cam {
+                c.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.route.clear();
+            self.good = 0;
+            self.rejected = 0;
+            self.last_turn = 0.;
+            self.paused = false;
+            self.start_time = (m == Mode::Fuse).then(Instant::now);
+        }
+        self.mode = m;
+        self.tracking.clear();
+        self.notice.clear();
+        if let Some(c) = &self.cam {
+            c.latest.lock().unwrap().take();
+            self.sequence += 1;
+            let _ = c.tx.send((m, self.settings));
+        }
+    }
+    fn reset(&mut self) {
+        self.confirm = false;
+        self.tab = 0;
+        self.points.clear();
+        self.path = None;
+        self.section = None;
+        self.show_section = false;
+        self.answer.clear();
+        self.request = None;
+        self.attach = false;
+        self.orbit = Orbit::default();
+        if self.profile == 0 || self.profile == 3 {
+            self.orbit.scale = 1.75;
+        }
+        self.model = Arc::default();
+        self.generation += 1;
+        self.error.clear();
+        self.fps = 0.;
+        self.center = None;
+        self.cam.take();
+        self.photo = None;
+        self.cam = Some(Camera::interactive(self.settings, self.hd));
+        self.sequence = 0;
+        self.command(Mode::Live);
+    }
+    fn review(&mut self, m: Model) {
+        self.mode = Mode::Review;
+        self.gaps = None;
+        self.map = None;
+        self.photo = None;
+        self.anchor = None;
+        self.camera_large = false;
+        self.cam.take();
+        self.timer = None;
+        self.error.clear();
+        self.generation += 1;
+        self.model = Arc::new(m);
+        self.bounds = bounds(&self.model);
+        self.orbit.fit(self.bounds, self.viewport.aspect_ratio());
+        self.tab = 1;
+        self.points.clear();
+        self.section = None;
+        self.show_section = self.settings.body;
+        if self.show_section {
+            self.section = body::section(&self.model, self.fraction)
+        }
+    }
+    fn poll(&mut self, ctx: &Context) {
+        if let Some((end, m)) = self.timer {
+            if Instant::now() >= end {
+                self.command(m)
+            }
+        }
+        if let Some(c) = &self.cam {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            let raw = c.picture.lock().unwrap().take();
+            if let Some(raw) = raw {
+                let image =
+                    ColorImage::from_rgb(crate::photos::size(&raw), bytemuck::cast_slice(&raw));
+                if let Some(texture) = &mut self.photo {
+                    texture.set(image, TextureOptions::LINEAR)
+                } else {
+                    self.photo = Some(ctx.load_texture("viewfinder", image, TextureOptions::LINEAR))
+                }
+            }
+            let matched = c.matched.lock().unwrap().take();
+            if let Some((seq, p)) = matched {
+                if seq == self.sequence {
+                    if self.mode == Mode::Fuse
+                        && (self.anchor.is_none() || p.frame >= self.anchored_at + 3)
+                    {
+                        self.anchored_at = p.frame;
+                        let img = ColorImage::from_rgb(
+                            crate::photos::size(&p.pixels),
+                            bytemuck::cast_slice(&p.pixels),
+                        );
+                        if let Some(t) = &mut self.anchor {
+                            t.set(img, TextureOptions::LINEAR)
+                        } else {
+                            self.anchor =
+                                Some(ctx.load_texture("tracked", img, TextureOptions::LINEAR));
+                        }
+                    }
+                    p.retain(&mut self.originals);
+                }
+            }
+            if self.mode == Mode::Fuse {
+                if let Some(part) = c
+                    .preview
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .filter(|m| m.sequence == self.sequence)
+                {
+                    if self.shown == 0 {
+                        let b = bounds(&part.model);
+                        self.orbit.fit(b, self.viewport.aspect_ratio());
+                        self.orbit.scale *= 0.86;
+                    }
+                    self.generation += 1;
+                    self.shown = part.accepted;
+                    self.gaps = Some(part.edges);
+                    self.model = Arc::new(part.model);
+                }
+            }
+            let err = c.error.lock().unwrap().take();
+            if let Some(e) = err {
+                self.error = e;
+                self.timer = None;
+            }
+            let update = c.latest.lock().unwrap().take();
+            if let Some(u) = update {
+                // A camera frame can finish processing after the user changed mode or range.
+                if u.sequence != self.sequence {
+                    return;
+                }
+                if u.mode == Mode::Fuse && u.good != self.good && u.good > 0 {
+                    self.route.push(vec2(u.position[0], u.position[2]));
+                    self.forward = vec2(u.forward[0], u.forward[2]);
+                    self.last_turn = self
+                        .last_turn
+                        .max((-u.forward[2]).clamp(-1., 1.).acos().to_degrees());
+                    if self.route.len() > 3000 {
+                        self.route = self.route.iter().step_by(2).copied().collect();
+                    }
+                }
+                if matches!(u.mode, Mode::Live | Mode::Fuse) {
+                    self.valid_fraction = u.coverage;
+                    self.map = u.map;
+                }
+                if u.mode == Mode::Live && self.mode == Mode::Burst {
+                    self.notice = u.message.clone();
+                }
+                self.mode = u.mode;
+                self.fps = u.fps;
+                self.good = u.good;
+                self.rejected = u.rejected;
+                self.center = u.center;
+                self.tracking = u.message;
+                if let Some(m) = u.model {
+                    if self.mode == Mode::Review {
+                        self.review(m)
+                    } else {
+                        self.model = Arc::new(m);
+                        self.generation += 1;
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.motor {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            if let Ok(reply) = rx.try_recv() {
+                self.motor_msg = match reply {
+                    Ok(d) => {
+                        self.tilt = d.round() as i32;
+                        format!("Measured {d:.1}°")
+                    }
+                    Err(e) => e,
+                };
+                self.motor = None;
+            }
+        }
+        if let Some(rx) = &self.writing {
+            ctx.request_repaint_after(Duration::from_millis(80));
+            if let Ok(res) = rx.try_recv() {
+                self.notice = res.unwrap_or_else(|e| e);
+                self.writing = None;
+            }
+        }
+        if let Some(rx) = &self.request {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            if let Ok(answer) = rx.try_recv() {
+                self.answer = answer.unwrap_or_else(|e| e);
+                self.request = None;
+            }
+        }
+    }
+    fn profile_name(&self) -> &'static str {
+        ["object", "room", "body", "close"][self.profile]
+    }
+    fn start(&mut self, m: Mode) {
+        if self.delay {
+            self.timer = Some((Instant::now() + Duration::from_secs(5), m));
+        } else {
+            self.command(m)
+        }
+    }
+    fn capture(&mut self, ui: &mut Ui) {
+        if self.mode == Mode::Review {
+            ui.label(label("Scan complete"));
+            note(
+                ui,
+                "Camera released. Open Inspect to measure and save this mesh.",
+            );
+            if action(ui, "Inspect scan", true) {
+                self.tab = 1
+            }
+            return;
+        }
+        let ready = self.mode == Mode::Live && self.timer.is_none();
+        if ready {
+            ui.label(label("What are you scanning?"));
+            if segments(
+                ui,
+                &mut self.profile,
+                &["Object", "Room", "Person", "Close-up"],
+            ) {
+                self.settings = preset(self.profile_name()).unwrap();
+                self.delay = self.settings.body;
+                self.fit();
+                self.command(Mode::Live);
+                self.model = Arc::default();
+                self.generation += 1;
+            }
+            note(ui,match self.profile{
+                0=>"Frame the object from at least 0.8 m. Adjust the crop to exclude nearby surfaces.",
+                1=>"Aim at a corner or furniture. Start still, then pan slowly with overlapping views.",
+                2=>"Level the camera. Stand about 2.5 m away, arms clear of the waist. Center the torso.",
+                _=>"Center one matte object 0.8–1.1 m away. Set the camera down for the 21-frame still."
+            });
+        }
+        if !self.error.is_empty() {
+            ui.colored_label(LILAC, &self.error);
+            if self.mode == Mode::Fuse && self.good > 0 && action(ui, "Finish partial scan", true) {
+                self.command(Mode::Finish)
+            }
+            if self.mode == Mode::Finish {
+                ui.spinner();
+                return;
+            }
+            if self.hd && action(ui, "Switch to standard color", false) {
+                self.hd = false;
+                self.reset();
+            }
+            if action(ui, "Reconnect", false) {
+                self.reset()
+            }
+            return;
+        }
+        if let Some((when, _)) = self.timer {
+            ui.label(format!(
+                "Capture in {:.1} s",
+                when.saturating_duration_since(Instant::now()).as_secs_f32()
+            ));
+            if action(ui, "Cancel timer", false) {
+                self.timer = None
+            }
+            return;
+        }
+        if self.mode == Mode::Finish {
+            ui.spinner();
+            ui.label("Building full resolution mesh…");
+            return;
+        }
+        if self.mode == Mode::Burst {
+            ui.label(RichText::new("Hold still").font(pixel(18.)));
+            meter(ui, self.good as f32 / self.settings.samples() as f32);
+            stat(
+                ui,
+                "Frames",
+                format!("{} / {}", self.good, self.settings.samples()),
+            );
+            if !self.tracking.is_empty() {
+                ui.label(&self.tracking);
+            }
+            if action(ui, "Cancel", false) {
+                self.command(Mode::Live)
+            }
+            return;
+        }
+        if self.mode == Mode::Fuse {
+            let elapsed = self.start_time.map_or(0, |t| t.elapsed().as_secs());
+            stat(
+                ui,
+                if self.paused {
+                    "Paused"
+                } else if self.tracking.is_empty() {
+                    "Scanning"
+                } else {
+                    "Tracking lost"
+                },
+                format!("{:02}:{:02}", elapsed / 60, elapsed % 60),
+            );
+            if action(ui, "Finish scan", true) {
+                self.command(Mode::Finish);
+                return;
+            }
+            if action(
+                ui,
+                if self.paused {
+                    "Resume here"
+                } else {
+                    "Pause scan"
+                },
+                false,
+            ) {
+                self.paused = !self.paused;
+                if let Some(cam) = &self.cam {
+                    cam.paused
+                        .store(self.paused, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if self.paused {
+                note(ui, "Match the last camera angle before resuming.")
+            } else if !self.tracking.is_empty() {
+                ui.colored_label(LILAC, &self.tracking);
+            } else {
+                note(
+                    ui,
+                    "Move slowly. Keep the same corners in view as you reveal new surfaces.",
+                );
+            }
+            ui.checkbox(&mut self.show_gaps, "Highlight open edges");
+            if self.show_gaps {
+                note(
+                    ui,
+                    if self.material == 3 {
+                        "Switch from Points to Color to see open edges."
+                    } else {
+                        "Purple edges mark holes and the outer rim. Approach gaps from another angle."
+                    },
+                );
+                if let Some(map) = &self.map {
+                    map.draw(ui);
+                }
+            }
+            stat(ui, "Photos fused", self.good);
+            stat(ui, "Skipped", self.rejected);
+            stat(
+                ui,
+                "Mesh preview",
+                if self.shown > 0 {
+                    format!("{} frames", self.shown)
+                } else {
+                    "Preparing…".into()
+                },
+            );
+            meter(
+                ui,
+                self.good as f32 / (self.good + self.rejected).max(1) as f32,
+            );
+            path_plot(ui, &self.route, self.forward);
+            stat(ui, "Largest turn", format!("{:.0}°", self.last_turn));
+            if let Some(photo) = &self.anchor {
+                ui.label(label("Last tracked view"));
+                ui.image((photo.id(), vec2(160., 160. / photo.aspect_ratio())));
+            }
+            return;
+        }
+        rule(ui);
+        let room = self.profile == 1;
+        let enabled = self.motor.is_none()
+            && !self.model.indices.is_empty()
+            && (!(self.settings.body || self.settings.detail) || self.tracking.is_empty());
+        ui.add_enabled_ui(enabled, |ui| {
+            let still = if self.settings.detail {
+                "Capture detail"
+            } else {
+                "Capture still"
+            };
+            if action(ui, if room { "Start room scan" } else { still }, true) {
+                self.start(if room { Mode::Fuse } else { Mode::Burst })
+            }
+            if action(
+                ui,
+                if room {
+                    "Capture a still"
+                } else {
+                    "Start multi-view scan"
+                },
+                false,
+            ) {
+                self.start(if room { Mode::Burst } else { Mode::Fuse })
+            }
+        });
+        ui.checkbox(&mut self.delay, "5 second timer");
+        if !self.tracking.is_empty() {
+            ui.colored_label(LILAC, &self.tracking);
+        }
+        rule(ui);
+        stat(
+            ui,
+            "Center distance",
+            self.center.map_or("No reading".to_owned(), |d| {
+                format!("{:.2} m", f32::from(d) / 1000.)
+            }),
+        );
+        meter(ui, self.valid_fraction);
+        stat(
+            ui,
+            "Depth in range",
+            format!("{:.0}%", 100. * self.valid_fraction),
+        );
+        let guidance = match self.center {
+            None => "Aim at a matte surface. Move back if the subject is very close.",
+            Some(d) if d < self.settings.near => "Move back or lower the near limit.",
+            Some(d) if d > self.settings.far => "Move closer or raise the far limit.",
+            Some(_) if self.valid_fraction < 0.1 => "Little depth visible. Try another angle.",
+            Some(_) if self.settings.detail => "Keep still while the camera combines the frames.",
+            _ => "Center in range.",
+        };
+        note(ui, guidance);
+        ui.collapsing("Find depth gaps", |ui| {
+            if let Some(map) = &self.map {
+                map.draw(ui);
+            }
+        });
+        rule(ui);
+        ui.label(label("Camera quality"));
+        let mut profile = usize::from(self.hd);
+        if segments(ui, &mut profile, &["Fast color", "High resolution"]) {
+            self.hd = profile == 1;
+            self.reset();
+            return;
+        }
+        note(
+            ui,
+            if self.hd {
+                "1280 × 959 color, about 12 fps. Hold still for the sharpest photos."
+            } else {
+                "640 × 480 color, up to 30 fps. Best for handheld movement."
+            },
+        );
+        rule(ui);
+        ui.collapsing("Range, crop and resolution",|ui|{
+            let before=self.settings;
+            Grid::new("depth-range").num_columns(2).spacing(vec2(10.,8.)).show(ui,|ui|{
+                ui.label("Near");
+                ui.add(Slider::new(&mut self.settings.near,400..=self.settings.far-100).suffix(" mm"));
+                ui.end_row();
+                ui.label("Far");
+                ui.add(Slider::new(&mut self.settings.far,self.settings.near+100..=6000).suffix(" mm"));
+                ui.end_row();
+                ui.label("Voxel");
+                ui.add(Slider::new(&mut self.settings.voxel,2.0..=20.0).step_by(1.).suffix(" mm"));
+                ui.end_row();
+                if self.profile==0{
+                    ui.label("Crop");ui.add(Slider::new(&mut self.settings.crop,20..=100).suffix(" %"));
+                    ui.end_row();
+                }
+            });
+            if self.settings!=before{self.command(Mode::Live)}
+            note(ui,"Smaller voxels add mesh detail and use more memory. Sensor accuracy varies with distance.");
+        });
+        ui.collapsing("Motor tilt", |ui| {
+            ui.spacing_mut().slider_width = 86.;
+            ui.add_enabled_ui(self.motor.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(Slider::new(&mut self.tilt, -25..=25).suffix("°"));
+                    let read = ui.button("Read").clicked();
+                    let set = ui.button("Move").clicked();
+                    if read || set {
+                        let angle = self.tilt;
+                        let (tx, rx) = mpsc::channel();
+                        self.motor = Some(rx);
+                        self.motor_msg = "Checking angle…".into();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(if read {
+                                crate::motor::read()
+                            } else {
+                                crate::motor::set(angle)
+                            });
+                        });
+                    }
+                });
+            });
+            if !self.motor_msg.is_empty() {
+                note(ui, &self.motor_msg)
+            }
+        });
+    }
+
+    fn metrics(&self) -> String {
+        let d = (self.bounds[1] - self.bounds[0]) * 1000.;
+        let mut t=format!("Kinect v1 observed surface, {} vertices, {} triangles. Axis-aligned visible extents in millimeters X {:.1}, Y {:.1}, Z {:.1}. Missing surfaces, motion and sensor noise can affect dimensions.",self.model.vertices.len(),self.model.indices.len()/3,d.x,d.y,d.z);
+        if self.points.len() == 2 {
+            t += &format!(
+                " Selected straight distance {:.1} mm.",
+                self.points[0].distance(self.points[1]) * 1000.
+            )
+        }
+        if let Some(c) = &self.section {
+            t+=&format!(" Section at {:.1}% of trimmed vertical range, width {:.1} mm, depth {:.1} mm, perimeter {}.",self.fraction*100.,c.width_mm,c.depth_mm,c.perimeter_mm.map(|n|format!("{n:.1} mm")).unwrap_or_else(||"unavailable".into()));
+        }
+        t
+    }
+    fn save(&mut self, ext: &str) {
+        let default = scan_dir();
+        let dialog = rfd::FileDialog::new()
+            .set_directory(default)
+            .set_file_name(format!("scan.{ext}"))
+            .add_filter(ext, [ext].as_slice());
+        if let Some(mut path) = dialog.save_file() {
+            if path.extension().is_none() {
+                path.set_extension(ext);
+            }
+            match export::save(&path, &self.model) {
+                Ok(()) => {
+                    self.notice = format!("Saved {}", path.display());
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ply"))
+                    {
+                        self.path = Some(path)
+                    }
+                }
+                Err(e) => self.notice = e.to_string(),
+            }
+        }
+    }
+    fn inspect(&mut self, ui: &mut Ui) {
+        if self.mode != Mode::Review {
+            note(ui,"Capture a still, finish a multi-view scan or open a saved PLY to measure a fixed surface.");
+            return;
+        }
+        let dims = (self.bounds[1] - self.bounds[0]) * 1000.;
+        ui.label(label("Dimensions   /   mm"));
+        ui.columns(3, |cols| {
+            for (col, (name, x)) in
+                cols.iter_mut()
+                    .zip([("Width", dims.x), ("Height", dims.y), ("Depth", dims.z)])
+            {
+                note(col, name);
+                col.label(RichText::new(format!("{x:.0}")).size(25.));
+            }
+        });
+        rule(ui);
+        ui.horizontal(|ui| {
+            ui.label(label("Ruler"));
+            if !self.points.is_empty() && ui.small_button("Clear").clicked() {
+                self.points.clear();
+            }
+        });
+        match self.points.len() {
+            2 => {
+                let delta = (self.points[1] - self.points[0]) * 1000.;
+                ui.label(
+                    RichText::new(format!("{:.1} mm", delta.length()))
+                        .size(23.)
+                        .color(LILAC),
+                );
+                note(
+                    ui,
+                    &format!(
+                        "ΔX {:.1}     ΔY {:.1}     ΔZ {:.1} mm",
+                        delta.x, delta.y, delta.z
+                    ),
+                );
+                ui.collapsing("Set scale from a known length", |ui| {
+                    note(
+                        ui,
+                        "Enter the true distance between A and B. This rescales the whole mesh.",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            DragValue::new(&mut self.reference)
+                                .range(1.0..=20000.0)
+                                .suffix(" mm"),
+                        );
+                        let factor = self.reference / delta.length();
+                        if ui
+                            .add_enabled((0.5..=2.0).contains(&factor), Button::new("Apply scale"))
+                            .clicked()
+                        {
+                            for v in &mut Arc::make_mut(&mut self.model).vertices {
+                                for x in &mut v.position {
+                                    *x *= factor;
+                                }
+                            }
+                            for p in &mut self.points {
+                                *p *= factor;
+                            }
+                            self.generation += 1;
+                            self.bounds = bounds(&self.model);
+                            self.orbit.center *= factor;
+                            self.orbit.scale /= factor;
+                            if self.show_section {
+                                self.section = body::section(&self.model, self.fraction)
+                            }
+                            self.path = None;
+                            self.notice = format!(
+                                "Scaled by {factor:.4}. Save a new PLY to keep this change."
+                            );
+                        }
+                    });
+                });
+            }
+            1 => note(ui, "Click a second point on the surface."),
+            _ => note(
+                ui,
+                "Click two points on the mesh to measure their straight-line distance.",
+            ),
+        }
+        rule(ui);
+        let changed = ui
+            .checkbox(&mut self.show_section, "Horizontal cross-section")
+            .changed();
+        if self.show_section {
+            let mut percent = self.fraction * 100.;
+            let slide = ui.add(
+                Slider::new(&mut percent, 1.0..=99.)
+                    .suffix(" %")
+                    .text("Height"),
+            );
+            self.fraction = percent / 100.;
+            if changed || slide.changed() {
+                self.section = body::section(&self.model, self.fraction)
+            }
+            if let Some(c) = &self.section {
+                stat(ui, "Plane Y", format!("{:.0} mm", c.y * 1000.));
+                stat(ui, "Visible width", format!("{:.1} mm", c.width_mm));
+                stat(ui, "Visible depth", format!("{:.1} mm", c.depth_mm));
+                stat(
+                    ui,
+                    "Perimeter",
+                    c.perimeter_mm
+                        .map(|v| format!("~{v:.0} mm"))
+                        .unwrap_or_else(|| "Open contour".into()),
+                );
+            } else {
+                note(ui, "No connected contour at this height.")
+            }
+        } else {
+            self.section = None
+        }
+        rule(ui);
+        if !self.originals.is_empty() {
+            ui.collapsing(
+                format!("Original photos  ({})", self.originals.len()),
+                |ui| {
+                    let mut n = self.selected_photo + 1;
+                    if self.originals.len() > 1
+                        && ui
+                            .add(Slider::new(&mut n, 1..=self.originals.len()).text("View"))
+                            .changed()
+                    {
+                        self.selected_photo = n - 1;
+                        self.review_photo = None;
+                    }
+                    let sample = &self.originals[self.selected_photo];
+                    let size = crate::photos::size(&sample.pixels);
+                    let texture = self.review_photo.get_or_insert_with(|| {
+                        ui.ctx().load_texture(
+                            "source",
+                            ColorImage::from_rgb(size, bytemuck::cast_slice(&sample.pixels)),
+                            TextureOptions::LINEAR,
+                        )
+                    });
+                    let width = ui.available_width();
+                    ui.image((texture.id(), vec2(width, width / texture.aspect_ratio())));
+                    note(
+                        ui,
+                        &format!(
+                            "{} × {}   /   Frame {}. Photos include the full background.",
+                            size[0], size[1], sample.frame
+                        ),
+                    );
+                    if self.writing.is_some() {
+                        ui.spinner();
+                    } else if action(ui, "Save original photos…", false) {
+                        if let Some(root) = rfd::FileDialog::new().pick_folder() {
+                            let dest = root.join(format!(
+                                "Kinectic-photos-{}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs()
+                            ));
+                            let (tx, rx) = mpsc::channel();
+                            self.writing = Some(rx);
+                            let photos = self.originals.clone();
+                            std::thread::spawn(move || {
+                                let r = crate::photos::save_all(&photos, &dest)
+                                    .map(|_| format!("Photos saved to {}", dest.display()));
+                                let _ = tx.send(r);
+                            });
+                        }
+                    }
+                },
+            );
+            rule(ui);
+        }
+        ui.label(label("Export"));
+        segments(ui, &mut self.format, &["PLY", "OBJ", "STL"]);
+        let ext = ["ply", "obj", "stl"][self.format];
+        note(
+            ui,
+            [
+                "Color mesh in meters. Reopens in Kinectic.",
+                "Vertex RGB in meters.",
+                "Triangles in millimeters. Check for holes before printing.",
+            ][self.format],
+        );
+        if action(ui, "Save mesh…", true) {
+            self.save(ext)
+        }
+        if action(ui, "Blender + OpenSCAD…", false) {
+            if self.path.is_none() {
+                self.save("ply")
+            }
+            if let Some(p) = &self.path {
+                let mut dest = p.clone();
+                dest.set_file_name(format!("{}-CAD", p.file_stem().unwrap().to_string_lossy()));
+                self.notice = crate::cad::bundle(p, &dest)
+                    .map(|_| format!("CAD files ready in {}", dest.display()))
+                    .unwrap_or_else(|e| e);
+            }
+        }
+        if ui.button("Copy measurements").clicked() {
+            ui.ctx().copy_text(self.metrics())
+        }
+    }
+    fn assistant(&mut self, ui: &mut Ui) {
+        if self.mode != Mode::Review {
+            note(
+                ui,
+                "Capture or open a scan to ask about its shape, dimensions or CAD workflow.",
+            );
+            return;
+        }
+        ui.label(label("Connection"));
+        if segments(ui, &mut self.service, &["OpenAI", "Local Ollama"]) {
+            self.model_name = if self.service == 0 {
+                advisor::OPENAI_MODEL
+            } else {
+                advisor::OLLAMA_MODEL
+            }
+            .into();
+        }
+        ui.label("Model");
+        ui.add(TextEdit::singleline(&mut self.model_name).desired_width(f32::INFINITY));
+        if self.service == 0 {
+            ui.add(
+                TextEdit::singleline(&mut self.key)
+                    .password(true)
+                    .hint_text("OpenAI API key")
+                    .desired_width(f32::INFINITY),
+            );
+            note(ui, "Key stays in memory. API usage is billed separately.");
+        } else {
+            note(
+                ui,
+                "Uses localhost:11434. Choose an installed vision model for attachments.",
+            )
+        }
+        rule(ui);
+        ui.label(label("Question"));
+        ui.add(
+            TextEdit::multiline(&mut self.prompt)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text("What should I rescan before modeling this part?"),
+        );
+        ui.checkbox(&mut self.attach, "Include a color view of this scan");
+        note(ui,"Send includes your question and measurements. Attach a view only with the subject’s consent.");
+        ui.add_enabled_ui(
+            self.request.is_none()
+                && !self.prompt.trim().is_empty()
+                && (self.service == 1 || !self.key.is_empty()),
+            |ui| {
+                if action(
+                    ui,
+                    if self.service == 0 {
+                        "Send to OpenAI"
+                    } else {
+                        "Send to Ollama"
+                    },
+                    true,
+                ) {
+                    let png = if self.attach {
+                        match render::image(
+                            &self.model,
+                            self.orbit.transform(self.viewport),
+                            self.viewport.aspect_ratio(),
+                        ) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                self.answer = e;
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    self.request = Some(rx);
+                    let (local, model, key, context, q) = (
+                        self.service == 1,
+                        self.model_name.clone(),
+                        self.key.clone(),
+                        self.metrics(),
+                        self.prompt.clone(),
+                    );
+                    self.attach = false;
+                    self.answer.clear();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(advisor::ask(
+                            local,
+                            &model,
+                            &key,
+                            &context,
+                            &q,
+                            png.as_deref(),
+                        ));
+                    });
+                }
+            },
+        );
+        if self.request.is_some() {
+            ui.spinner();
+        }
+        if !self.answer.is_empty() {
+            ui.label(&self.answer);
+            if ui.button("Copy answer").clicked() {
+                ui.ctx().copy_text(self.answer.clone())
+            }
+        }
+    }
+    fn viewport(&mut self, ui: &mut Ui) {
+        let review = self.mode == Mode::Review;
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        self.viewport = rect;
+        let painter = ui.painter_at(rect);
+        let center = rect.center();
+        if response.double_clicked() {
+            self.fit()
+        }
+        if response.dragged() {
+            ui.ctx().request_repaint();
+        }
+        if response.dragged_by(PointerButton::Primary) {
+            let d = response.drag_delta();
+            self.orbit.yaw += d.x * 0.008;
+            self.orbit.pitch = (self.orbit.pitch + d.y * 0.008).clamp(-1.56, 1.56);
+        }
+        if response.dragged_by(PointerButton::Secondary) {
+            self.orbit.pan += response.drag_delta();
+        }
+        if response.hovered() {
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            self.orbit.scale = (self.orbit.scale * (dy * 0.0025).exp()).clamp(0.05, 500.);
+        }
+        let mat = self.orbit.transform(rect);
+        if !self.model.vertices.is_empty() {
+            render::Scene {
+                gaps: if self.mode == Mode::Fuse && self.show_gaps {
+                    self.gaps.clone()
+                } else {
+                    None
+                },
+                model: self.model.clone(),
+                id: self.generation,
+                mode: self.material as i32,
+                mat,
+                range: [
+                    self.settings.near as f32 * 0.001,
+                    self.settings.far as f32 * 0.001,
+                ],
+                rect,
+            }
+            .draw(&painter, self.renderer.clone());
+            if review && response.clicked() && self.tab == 1 {
+                if let Some(hit) = response
+                    .interact_pointer_pos()
+                    .and_then(|p| render::pick(&self.model, mat, rect, p))
+                {
+                    if self.points.len() == 2 {
+                        self.points.clear()
+                    }
+                    self.points.push(hit)
+                }
+            }
+            let screen = |v| render::project(mat, rect, v).0;
+            if let Some(c) = &self.section {
+                painter.add(Shape::line(
+                    c.outline.iter().map(|&v| screen(Vec3::from(v))).collect(),
+                    Stroke::new(2_f32, LILAC),
+                ));
+            }
+            if self.points.len() == 2 {
+                painter.line_segment(
+                    [screen(self.points[0]), screen(self.points[1])],
+                    Stroke::new(2_f32, LILAC),
+                );
+            }
+            for (i, &v) in self.points.iter().enumerate() {
+                let p = screen(v);
+                painter.circle_filled(p, 6., INK);
+                painter.circle_stroke(p, 5., Stroke::new(2_f32, LILAC));
+                painter.text(
+                    p + vec2(8., -8.),
+                    Align2::LEFT_BOTTOM,
+                    ["A", "B"][i],
+                    FontId::proportional(16.),
+                    LILAC,
+                );
+            }
+        } else {
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                if !self.error.is_empty() {
+                    "Camera unavailable"
+                } else if self.generation == 0 {
+                    "Connecting to Kinect…"
+                } else {
+                    "No surface in range"
+                },
+                pixel(21.),
+                MUTED,
+            );
+        }
+        if !review && self.mode != Mode::Fuse && !self.model.vertices.is_empty() {
+            for offset in [vec2(9., 0.), vec2(0., 9.)] {
+                painter.line_segment([center - offset, center + offset], Stroke::new(3_f32, INK));
+                painter.line_segment(
+                    [center - offset, center + offset],
+                    Stroke::new(1.3_f32, LILAC),
+                );
+            }
+        }
+        if let Some((when, _)) = self.timer {
+            painter.circle_filled(center, 50., INK);
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                format!(
+                    "{}",
+                    when.saturating_duration_since(Instant::now()).as_secs() + 1
+                ),
+                pixel(68.),
+                LILAC,
+            );
+        }
+        if !review {
+            if let Some(photo) = &self.photo {
+                let w = if self.camera_large {
+                    (rect.width() * 0.72).min(rect.height() * 1.05)
+                } else {
+                    (rect.width() * 0.23).clamp(148., 250.)
+                };
+                let size = vec2(w, w / photo.aspect_ratio());
+                let frame = if self.camera_large {
+                    Rect::from_center_size(center, size)
+                } else {
+                    Rect::from_min_size(rect.right_top() + vec2(-w - 17., 37.), size)
+                };
+                let border = if self.mode == Mode::Fuse && !self.tracking.is_empty() {
+                    PALE
+                } else {
+                    VIOLET
+                };
+                painter.rect_filled(frame.expand(2.), 0, border);
+                texture(&painter, frame, photo);
+                let caption = Rect::from_min_size(frame.min - vec2(2., 23.), vec2(w + 4., 23.));
+                painter.rect_filled(caption, 0, ROYAL);
+                painter.text(
+                    caption.left_center() + vec2(8., 0.),
+                    Align2::LEFT_CENTER,
+                    if self.camera_large {
+                        "CAMERA  [-]"
+                    } else {
+                        "CAMERA  [+]"
+                    },
+                    FontId::monospace(12.),
+                    PALE,
+                );
+                let q = frame.center();
+                for a in [vec2(8., 0.), vec2(0., 8.)] {
+                    painter.line_segment([q - a, q + a], Stroke::new(3_f32, INK));
+                    painter.line_segment([q - a, q + a], Stroke::new(1_f32, PALE));
+                }
+                if ui
+                    .interact(
+                        frame.union(caption),
+                        ui.id().with("camera-zoom"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.camera_large = !self.camera_large;
+                }
+            }
+            if self.mode == Mode::Fuse {
+                let text = if self.paused {
+                    "[ II ]  PAUSED"
+                } else if !self.tracking.is_empty() {
+                    "[ ! ]  RETURN TO LAST VIEW"
+                } else if self.shown == 0 {
+                    "[ + ]  STARTING MESH"
+                } else {
+                    "[ + ]  LIVE MESH"
+                };
+                let r = Rect::from_min_size(
+                    rect.min + vec2(15., 14.),
+                    vec2(text.len() as f32 * 8. + 20., 30.),
+                );
+                painter.rect_filled(
+                    r,
+                    0,
+                    if self.tracking.is_empty() {
+                        ROYAL
+                    } else {
+                        PALE
+                    },
+                );
+                painter.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    text,
+                    FontId::monospace(13.),
+                    if self.tracking.is_empty() { PALE } else { INK },
+                );
+            }
+        }
+        if rect.width() > 600. {
+            let hint = if review {
+                "Drag to orbit  ·  Scroll to zoom  ·  Right-drag to pan"
+            } else {
+                "Space to capture  ·  Click camera to enlarge"
+            };
+            let tag = Rect::from_min_size(rect.right_bottom() - vec2(341., 45.), vec2(326., 30.));
+            painter.rect_filled(tag, 3., Color32::from_black_alpha(205));
+            painter.text(
+                tag.center(),
+                Align2::CENTER_CENTER,
+                hint,
+                FontId::proportional(12.),
+                MUTED,
+            );
+        }
+        let ppm = self.orbit.scale * rect.height() * 0.5;
+        let mm = [
+            1., 2., 5., 10., 20., 50., 100., 200., 500., 1000., 2000., 5000.,
+        ]
+        .into_iter()
+        .find(|n| n * ppm / 1000. >= 58.)
+        .unwrap_or(5000.);
+        let a = rect.left_bottom() + vec2(23., -25.);
+        let b = a + vec2(mm * ppm / 1000., 0.);
+        painter.rect_filled(
+            Rect::from_min_max(a - vec2(10., 29.), b + vec2(10., 10.)),
+            5.,
+            Color32::from_black_alpha(170),
+        );
+        painter.line_segment([a, b], Stroke::new(1_f32, PALE));
+        for q in [a, b] {
+            painter.line_segment(
+                [q - vec2(0., 4.), q + vec2(0., 4.)],
+                Stroke::new(1_f32, PALE),
+            );
+        }
+        painter.text(
+            a - vec2(0., 7.),
+            Align2::LEFT_BOTTOM,
+            format!("{mm} mm"),
+            FontId::proportional(12.),
+            PALE,
+        );
+    }
+    fn fit(&mut self) {
+        if self.mode == Mode::Review || (self.mode == Mode::Fuse && self.shown > 0) {
+            self.orbit
+                .fit(bounds(&self.model), self.viewport.aspect_ratio());
+        } else {
+            self.orbit = Orbit::default();
+            if self.profile == 0 || self.profile == 3 {
+                self.orbit.scale = 1.75;
+            }
+        }
+    }
+}
+fn bounds(m: &Model) -> [Vec3; 2] {
+    m.vertices.iter().fold(
+        [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)],
+        |[a, b], v| {
+            let p = Vec3::from(v.position);
+            [a.min(p), b.max(p)]
+        },
+    )
+}
+pub fn scan_dir() -> PathBuf {
+    let root = std::env::var_os("KINECTIC_SCANS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .unwrap_or_default(),
+            )
+            .join("Kinectic Scans")
+        });
+    let _ = std::fs::create_dir_all(&root);
+    root
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        if let Some((start, frames)) = &mut self.benchmark {
+            let t = start.elapsed().as_secs_f32();
+            self.orbit.yaw = 0.38 * (t * 1.35).sin();
+            if t > 1. {
+                *frames += 1;
+            }
+            if t >= 7. {
+                println!(
+                    "Viewport {:.1} frames/s over {:.2} s with {} triangles on {}",
+                    *frames as f32 / (t - 1.),
+                    t - 1.,
+                    self.model.indices.len() / 3,
+                    self.gpu
+                );
+                self.benchmark = None;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+        }
+        if !self.confirm && !self.library.visible && !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(Key::F)) {
+                self.fit();
+            }
+            if ctx.input(|i| i.key_pressed(Key::Space))
+                && self.tab == 0
+                && self.timer.is_none()
+                && self.motor.is_none()
+            {
+                if self.mode == Mode::Fuse {
+                    self.command(Mode::Finish)
+                } else if self.mode == Mode::Live
+                    && self.error.is_empty()
+                    && !self.model.indices.is_empty()
+                    && (!self.settings.detail || self.tracking.is_empty())
+                {
+                    self.start(if self.profile == 1 {
+                        Mode::Fuse
+                    } else {
+                        Mode::Burst
+                    })
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && (self.writing.is_some() || self.mode == Mode::Finish)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.notice = "Please wait until processing finishes before closing.".into();
+        } else if ctx.input(|i| i.viewport().close_requested())
+            && ((self.mode == Mode::Review && self.path.is_none()) || self.mode == Mode::Fuse)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.closing = true;
+            self.confirm = true;
+        }
+        let review = self.mode == Mode::Review;
+        TopBottomPanel::top("header")
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(19, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let origin = ui.cursor().min - vec2(19., 10.);
+                    texture(
+                        ui.painter(),
+                        Rect::from_min_size(origin, vec2(312., 60.)),
+                        &self.pattern.header,
+                    );
+                    let (word, _) = ui.allocate_exact_size(vec2(302., 40.), Sense::hover());
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(word)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
+                            sensor(ui);
+                            ui.label(RichText::new("Kinectic").font(pixel(27.)).color(PALE));
+                        },
+                    );
+                    ui.add_space((word.right() - ui.cursor().left()).max(0.));
+                    let (status, tint) = if !self.error.is_empty() {
+                        ("OFFLINE", LILAC)
+                    } else {
+                        match self.mode {
+                            Mode::Live if self.generation == 0 => ("CONNECTING", MUTED),
+                            Mode::Live => ("LIVE", LILAC),
+                            Mode::Burst | Mode::Fuse => ("CAPTURING", LILAC),
+                            Mode::Finish => ("MESHING", LILAC),
+                            Mode::Review => ("REVIEW", LILAC),
+                        }
+                    };
+                    let (r, _) = ui.allocate_exact_size(vec2(9., 10.), Sense::hover());
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(r.center(), Vec2::splat(8.)),
+                        0,
+                        tint,
+                    );
+                    ui.label(label(status).color(tint));
+                    if !review {
+                        ui.label(RichText::new("Kinect 360").monospace());
+                        if self.fps > 0. {
+                            note(ui, &format!("{:.0} fps", self.fps))
+                        }
+                    } else if let Some(p) = &self.path {
+                        ui.add_sized(
+                            [(ui.available_width() - 316.).clamp(62., 238.), 26.],
+                            Label::new(p.file_name().unwrap().to_string_lossy()).truncate(),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                matches!(self.mode, Mode::Live | Mode::Review)
+                                    && self.timer.is_none()
+                                    && (!review || self.path.is_some()),
+                                Button::new("Library"),
+                            )
+                            .clicked()
+                        {
+                            self.library.refresh();
+                        }
+                        if review && ui.button("New scan").clicked() {
+                            self.closing = false;
+                            if self.path.is_some() {
+                                self.reset()
+                            } else {
+                                self.confirm = true;
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                matches!(self.mode, Mode::Live | Mode::Review)
+                                    && (!review || self.path.is_some()),
+                                Button::new("Open PLY…"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_directory(scan_dir())
+                                .add_filter("Kinectic mesh", &["ply"])
+                                .pick_file()
+                            {
+                                match export::load(&p) {
+                                    Ok(m) if !m.vertices.is_empty() => {
+                                        self.path = Some(p);
+                                        self.originals.clear();
+                                        self.review_photo = None;
+                                        self.selected_photo = 0;
+                                        self.notice.clear();
+                                        self.answer.clear();
+                                        self.request = None;
+                                        self.attach = false;
+                                        self.review(m)
+                                    }
+                                    Ok(_) => self.notice = "Empty mesh".into(),
+                                    Err(e) => self.notice = e.to_string(),
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        TopBottomPanel::bottom("footer")
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(18, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    note(
+                        ui,
+                        &format!(
+                            "{} vertices      {} triangles",
+                            self.model.vertices.len(),
+                            self.model.indices.len() / 3
+                        ),
+                    );
+                    if let Some(d) = self.center.filter(|_| !review) {
+                        ui.separator();
+                        note(ui, &format!("Center   {d} mm"))
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            Label::new(RichText::new(&self.gpu).size(12.).color(MUTED)).truncate(),
+                        );
+                    });
+                });
+            });
+        SidePanel::right("controls")
+            .exact_width(354.)
+            .resizable(false)
+            .frame(Frame::new().fill(PANEL).inner_margin(18))
+            .show(ctx, |ui| {
+                if review {
+                    let mut choice = self.tab.saturating_sub(1);
+                    segments(ui, &mut choice, &["Inspect", "Ask AI"]);
+                    self.tab = choice + 1;
+                } else {
+                    self.tab = 0;
+                    ui.label(
+                        RichText::new(match self.mode {
+                            Mode::Live => "Scan setup",
+                            Mode::Fuse => "Live capture",
+                            _ => "Capture",
+                        })
+                        .size(21.)
+                        .color(PALE),
+                    );
+                }
+                rule(ui);
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if !self.notice.is_empty() {
+                            ui.label(RichText::new(&self.notice).color(LILAC));
+                            if ui.small_button("Dismiss").clicked() {
+                                self.notice.clear();
+                            }
+                        }
+                        match self.tab {
+                            0 => self.capture(ui),
+                            1 => self.inspect(ui),
+                            _ => self.assistant(ui),
+                        }
+                    });
+            });
+        CentralPanel::default()
+            .frame(Frame::new().fill(INK))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (i, t) in ["Color", "Clay", "Depth", "Points", "Wireframe"]
+                                .iter()
+                                .enumerate()
+                            {
+                                if ui
+                                    .selectable_label(
+                                        self.material == i,
+                                        RichText::new(*t).size(13.),
+                                    )
+                                    .clicked()
+                                {
+                                    self.material = i;
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Fit view").clicked() {
+                                    self.fit()
+                                }
+                            });
+                        });
+                    });
+                ui.separator();
+
+                self.viewport(ui);
+            });
+        if let Some((path, model)) = self.library.show(ctx) {
+            self.path = Some(path);
+            self.originals.clear();
+            self.review_photo = None;
+            self.notice.clear();
+            self.answer.clear();
+            self.request = None;
+            self.attach = false;
+            self.review(model);
+        }
+        if self.confirm {
+            Window::new("Discard unsaved scan?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep scan").clicked() {
+                            self.closing = false;
+                            self.confirm = false;
+                        }
+                        if ui
+                            .button(if self.closing {
+                                "Discard and exit"
+                            } else {
+                                "Discard and start over"
+                            })
+                            .clicked()
+                        {
+                            if self.closing {
+                                self.mode = Mode::Live;
+                                ctx.send_viewport_cmd(ViewportCommand::Close)
+                            } else {
+                                self.reset();
+                            }
+                        }
+                    });
+                });
+        }
+    }
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            unsafe { self.renderer.lock().unwrap().destroy(gl) }
+        }
+    }
+}

@@ -1,0 +1,1181 @@
+use crate::Frame;
+use bytemuck::{Pod, Zeroable};
+use nalgebra::{Isometry3, SMatrix, SVector, Translation3, UnitQuaternion, Vector3};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub color: [u8; 4],
+}
+
+#[derive(Clone, Default)]
+pub struct Model {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+type Vec3 = Vector3<f32>;
+type Pose = Isometry3<f32>;
+type Grid = [i32; 3];
+type Matrix6 = SMatrix<f64, 6, 6>;
+type Vector6 = SVector<f64, 6>;
+
+const NO_COLOR: [u8; 3] = [164, 186, 202];
+const COLOR_SCALE: f32 = 256.0;
+const BLOCK: i32 = 8;
+const VOXELS_PER_BLOCK: usize = (BLOCK * BLOCK * BLOCK) as usize;
+const MAX_BLOCKS: usize = 32_768;
+const KEYFRAME_LIMIT: usize = 5;
+const KEYFRAME_INTERVAL: usize = 8;
+const CORNERS: [Grid; 8] = [
+    [0, 0, 0],
+    [1, 0, 0],
+    [0, 1, 0],
+    [1, 1, 0],
+    [0, 0, 1],
+    [1, 0, 1],
+    [0, 1, 1],
+    [1, 1, 1],
+];
+const TETRAHEDRA: [[usize; 4]; 6] = [
+    [0, 1, 3, 7],
+    [0, 3, 2, 7],
+    [0, 2, 6, 7],
+    [0, 6, 4, 7],
+    [0, 4, 5, 7],
+    [0, 5, 1, 7],
+];
+
+#[derive(Clone, Copy)]
+struct Camera {
+    width: usize,
+    height: usize,
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+}
+
+impl Camera {
+    fn point(self, x: usize, y: usize, depth: f32) -> Vec3 {
+        Vec3::new(
+            (x as f32 - self.cx) * depth / self.fx,
+            (self.cy - y as f32) * depth / self.fy,
+            -depth,
+        )
+    }
+
+    fn project(self, point: Vec3) -> Option<usize> {
+        let depth = -point.z;
+        if depth <= 0.0 {
+            return None;
+        }
+        let x = (point.x * self.fx / depth + self.cx).round();
+        let y = (self.cy - point.y * self.fy / depth).round();
+        (x >= 0.0 && x < self.width as f32 && y >= 0.0 && y < self.height as f32)
+            .then(|| y as usize * self.width + x as usize)
+    }
+
+    fn downsample(self) -> Self {
+        Self {
+            width: self.width / 2,
+            height: self.height / 2,
+            fx: self.fx * 0.5,
+            fy: self.fy * 0.5,
+            cx: (self.cx - 0.5) * 0.5,
+            cy: (self.cy - 0.5) * 0.5,
+        }
+    }
+}
+
+struct DepthMap {
+    camera: Camera,
+    depth: Vec<f32>,
+    points: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    normal_count: usize,
+}
+
+impl DepthMap {
+    fn from_frame(frame: &Frame, near_mm: u16, far_mm: u16) -> Option<Self> {
+        let camera = Camera {
+            width: frame.width,
+            height: frame.height,
+            fx: frame.fx,
+            fy: frame.fy,
+            cx: frame.cx,
+            cy: frame.cy,
+        };
+        if near_mm >= far_mm
+            || camera.width < 3
+            || camera.height < 3
+            || camera.width.checked_mul(camera.height)? != frame.depth.len()
+            || ![camera.fx, camera.fy, camera.cx, camera.cy]
+                .iter()
+                .all(|v| v.is_finite())
+            || camera.fx <= 0.0
+            || camera.fy <= 0.0
+        {
+            return None;
+        }
+
+        let raw: Vec<_> = frame
+            .depth
+            .iter()
+            .map(|&d| {
+                if d != 0 && (near_mm..=far_mm).contains(&d) {
+                    f32::from(d) * 0.001
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut filtered = vec![0.0; raw.len()];
+        for y in 0..camera.height {
+            for x in 0..camera.width {
+                let i = y * camera.width + x;
+                let center = raw[i];
+                if center == 0.0 {
+                    continue;
+                }
+                let sigma = 0.005 + 0.003 * center * center;
+                let mut weight = 0.0;
+                let mut depth = 0.0;
+                for yy in y.saturating_sub(1)..=(y + 1).min(camera.height - 1) {
+                    for xx in x.saturating_sub(1)..=(x + 1).min(camera.width - 1) {
+                        let sample = raw[yy * camera.width + xx];
+                        let difference = (sample - center).abs() / sigma;
+                        if sample > 0.0 && difference < 2.5 {
+                            let spatial = (1 + x.abs_diff(xx) + y.abs_diff(yy)) as f32;
+                            let w = 1.0 / (spatial * (1.0 + difference * difference));
+                            weight += w;
+                            depth += w * sample;
+                        }
+                    }
+                }
+                filtered[i] = depth / weight;
+            }
+        }
+        Some(Self::new(camera, filtered))
+    }
+
+    fn new(camera: Camera, depth: Vec<f32>) -> Self {
+        let points: Vec<_> = depth
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| camera.point(i % camera.width, i / camera.width, d))
+            .collect();
+        let mut normals = vec![Vec3::zeros(); depth.len()];
+        let mut normal_count = 0;
+        for y in 1..camera.height - 1 {
+            for x in 1..camera.width - 1 {
+                let i = y * camera.width + x;
+                let d = depth[i];
+                let neighbors = [i - 1, i + 1, i - camera.width, i + camera.width];
+                let limit = 0.04 + 0.03 * d;
+                if d == 0.0
+                    || neighbors
+                        .iter()
+                        .any(|&j| depth[j] == 0.0 || (depth[j] - d).abs() > limit)
+                {
+                    continue;
+                }
+                let horizontal = points[neighbors[1]] - points[neighbors[0]];
+                let vertical = points[neighbors[3]] - points[neighbors[2]];
+                if let Some(normal) = vertical.cross(&horizontal).try_normalize(1.0e-10) {
+                    normals[i] = normal;
+                    normal_count += 1;
+                }
+            }
+        }
+
+        Self {
+            camera,
+            depth,
+            points,
+            normals,
+            normal_count,
+        }
+    }
+
+    fn downsample(&self) -> Self {
+        let camera = self.camera.downsample();
+        let old_width = self.camera.width;
+        let mut depth = vec![0.0; camera.width * camera.height];
+        for y in 0..camera.height {
+            for x in 0..camera.width {
+                let i = 2 * (y * old_width + x);
+                let mut samples = [
+                    self.depth[i],
+                    self.depth[i + 1],
+                    self.depth[i + old_width],
+                    self.depth[i + old_width + 1],
+                ];
+                samples.sort_unstable_by(f32::total_cmp);
+                let Some(median) = samples.iter().copied().filter(|&d| d > 0.0).nth(1) else {
+                    continue;
+                };
+                let mut sum = 0.0;
+                let mut count = 0;
+                for sample in samples {
+                    if sample > 0.0 && (sample - median).abs() <= 0.035 + 0.015 * median {
+                        sum += sample;
+                        count += 1;
+                    }
+                }
+                if count >= 2 {
+                    depth[y * camera.width + x] = sum / count as f32;
+                }
+            }
+        }
+        Self::new(camera, depth)
+    }
+}
+
+fn pyramid(full: DepthMap) -> Vec<DepthMap> {
+    let mut maps = vec![full];
+    while maps.len() < 3 {
+        let previous = maps.last().unwrap();
+        if previous.camera.width < 24 || previous.camera.height < 24 {
+            break;
+        }
+        maps.push(previous.downsample());
+    }
+    maps
+}
+
+struct Correspondences {
+    hessian: Matrix6,
+    rhs: Vector6,
+    count: usize,
+    squared_error: f64,
+}
+
+fn correspondences(
+    current: &DepthMap,
+    previous: &DepthMap,
+    pose: &Pose,
+    distance: f32,
+    step: usize,
+) -> Correspondences {
+    let mut result = Correspondences {
+        hessian: Matrix6::zeros(),
+        rhs: Vector6::zeros(),
+        count: 0,
+        squared_error: 0.0,
+    };
+    for y in (1..current.camera.height - 1).step_by(step) {
+        for x in (1..current.camera.width - 1).step_by(step) {
+            let i = y * current.camera.width + x;
+            let normal = current.normals[i];
+            if normal == Vec3::zeros() {
+                continue;
+            }
+            let point = pose.rotation * current.points[i] + pose.translation.vector;
+            let Some(j) = previous.camera.project(point) else {
+                continue;
+            };
+            let target_normal = previous.normals[j];
+            if (pose.rotation * normal).dot(&target_normal) < 0.8 {
+                continue;
+            }
+            let difference = point - previous.points[j];
+            if difference.norm_squared() > distance * distance {
+                continue;
+            }
+            let residual = f64::from(difference.dot(&target_normal));
+            let huber = f64::from((distance * 0.24).min(0.016));
+            let weight = if residual.abs() > huber {
+                huber / residual.abs()
+            } else {
+                1.0
+            };
+            let angular = point.cross(&target_normal);
+            let row = [
+                angular.x,
+                angular.y,
+                angular.z,
+                target_normal.x,
+                target_normal.y,
+                target_normal.z,
+            ]
+            .map(f64::from);
+            for a in 0..6 {
+                let weighted = row[a] * weight;
+                result.rhs[a] -= weighted * residual;
+                for b in 0..=a {
+                    result.hessian[(a, b)] += weighted * row[b];
+                }
+            }
+            result.count += 1;
+            result.squared_error += residual * residual;
+        }
+    }
+    for a in 0..6 {
+        for b in 0..a {
+            result.hessian[(b, a)] = result.hessian[(a, b)];
+        }
+    }
+    result
+}
+
+fn track(current: &[DepthMap], previous: &[DepthMap], initial: Pose) -> Result<Pose, String> {
+    // Align current camera coordinates to the last accepted camera, coarse to fine.
+    let mut pose = initial;
+    for level in (0..current.len().min(previous.len())).rev() {
+        let distance = [0.035, 0.065, 0.12][level];
+        let iterations = [7, 9, 12][level];
+        let step = if level == 0 && current[0].depth.len() > 50_000 {
+            2
+        } else {
+            1
+        };
+        for _ in 0..iterations {
+            let data = correspondences(&current[level], &previous[level], &pose, distance, step);
+            if data.count < 12 {
+                break;
+            }
+            let mut regularized = data.hessian;
+            let damping = regularized.trace() * 1.0e-6;
+            for j in 0..6 {
+                regularized[(j, j)] += damping;
+            }
+            let Some(factor) = regularized.cholesky() else {
+                break;
+            };
+            let delta = factor.solve(&data.rhs).cast::<f32>();
+            let rotation = Vec3::new(delta[0], delta[1], delta[2]);
+            let translation = Vec3::new(delta[3], delta[4], delta[5]);
+            if !delta.iter().all(|v| v.is_finite())
+                || translation.norm() > 0.2
+                || rotation.norm() > 0.25
+            {
+                return Err("Motion estimate diverged. Return to the last tracked view and move more slowly.".into());
+            }
+            let update = Pose::from_parts(
+                Translation3::from(translation),
+                UnitQuaternion::from_scaled_axis(rotation),
+            );
+            pose = update * pose;
+            if translation.norm_squared() + rotation.norm_squared() < 1.0e-9 {
+                break;
+            }
+        }
+    }
+
+    let data = correspondences(&current[0], &previous[0], &pose, 0.035, 1);
+    let available = current[0].normal_count.max(previous[0].normal_count);
+    if data.count < 32
+        || data.count * 100 < available * 28
+        || (data.squared_error / data.count as f64).sqrt() > 0.013
+        || pose.translation.vector.norm() > 0.55
+        || pose.rotation.angle() > 0.60
+        || (initial.translation.vector - pose.translation.vector).norm() > 0.30
+        || initial.rotation.angle_to(&pose.rotation) > 0.40
+    {
+        return Err("Too little matching depth. Return to the last tracked view and keep more of the same surfaces visible.".into());
+    }
+
+    let eigenvalues = data.hessian.symmetric_eigen().eigenvalues;
+    // Damping lets an iteration solve a weak system. The undamped system must
+    // still observe all six motion axes before a pose can enter the volume.
+    if eigenvalues.min() < eigenvalues.max() * 8.0e-6 {
+        return Err("The visible depth does not constrain camera motion. Include corners or surfaces at different angles.".into());
+    }
+    Ok(pose)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Voxel {
+    distance: f32,
+    weight: f32,
+    color: [u16; 3],
+    color_weight: u8,
+}
+
+impl Voxel {
+    fn update(&mut self, distance: f32, weight: f32, color: Option<[u8; 3]>) {
+        self.distance += (distance - self.distance) * (weight / (self.weight + weight));
+        self.weight = (self.weight + weight).min(32.0);
+        if let Some(color) = color {
+            let divisor = f32::from(self.color_weight) + 1.0;
+            for (channel, sample) in self.color.iter_mut().zip(color) {
+                let mean = f32::from(*channel);
+                let sample = f32::from(sample) * COLOR_SCALE;
+                *channel = (mean + (sample - mean) / divisor).round() as u16;
+            }
+            self.color_weight = self.color_weight.saturating_add(1).min(24);
+        }
+    }
+
+    fn rgb(self) -> [u8; 3] {
+        self.color
+            .map(|c| (f32::from(c) / COLOR_SCALE).round() as u8)
+    }
+}
+
+struct Reference {
+    maps: Arc<[DepthMap]>,
+    pose: Pose,
+}
+
+pub struct Fusion {
+    voxel: f32,
+    blocks: HashMap<Grid, Arc<[Voxel; VOXELS_PER_BLOCK]>>,
+    previous: Arc<[DepthMap]>,
+    pose: Pose,
+    keyframes: VecDeque<Reference>,
+    accepted: usize,
+    tracked_motion: Pose,
+}
+
+impl Fusion {
+    pub fn new(voxel_mm: f32) -> Self {
+        let voxel_mm = if voxel_mm.is_finite() {
+            voxel_mm.clamp(2.0, 100.0)
+        } else {
+            8.0
+        };
+        Self {
+            voxel: voxel_mm * 0.001,
+            blocks: HashMap::new(),
+            previous: Arc::from([]),
+            pose: Pose::identity(),
+            keyframes: VecDeque::new(),
+            accepted: 0,
+            tracked_motion: Pose::identity(),
+        }
+    }
+
+    pub fn position(&self) -> [f32; 3] {
+        self.pose.translation.vector.into()
+    }
+
+    pub fn orientation(&self) -> [f32; 3] {
+        (self.pose.rotation * -Vec3::z()).into()
+    }
+
+    /// Capture the current volume for mesh extraction on another thread.
+    /// Only the block index is copied. Integration detaches blocks it writes.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            voxel: self.voxel,
+            blocks: self.blocks.clone(),
+            pose: self.pose,
+            previous: Arc::from([]),
+            keyframes: VecDeque::new(),
+            accepted: 0,
+            tracked_motion: Pose::identity(),
+        }
+    }
+
+    fn estimate(&self, maps: &[DepthMap]) -> Result<Pose, String> {
+        if self.previous.is_empty() {
+            return Ok(Pose::identity());
+        }
+
+        let sequential = track(maps, &self.previous, Pose::identity()).or_else(|failure| {
+            if self.tracked_motion.translation.vector.norm() > 0.008
+                || self.tracked_motion.rotation.angle() > 0.015
+            {
+                track(maps, &self.previous, self.tracked_motion).map_err(|_| failure)
+            } else {
+                Err(failure)
+            }
+        });
+        let predicted = sequential
+            .as_ref()
+            .map_or(self.pose, |pose| self.pose * *pose);
+        let recovering = sequential.is_err();
+        if recovering || self.accepted.is_multiple_of(KEYFRAME_INTERVAL) {
+            let mut candidates: Vec<_> = self
+                .keyframes
+                .iter()
+                .filter_map(|reference| {
+                    if Arc::ptr_eq(&self.previous, &reference.maps) {
+                        return None;
+                    }
+                    let initial = reference.pose.inverse() * predicted;
+                    let distance = initial.translation.vector.norm();
+                    let angle = initial.rotation.angle();
+                    (distance < 0.40 && angle < 0.45).then_some((
+                        distance + 0.35 * angle,
+                        reference,
+                        initial,
+                    ))
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, reference, initial) in
+                candidates.into_iter().take(if recovering { 3 } else { 1 })
+            {
+                let Ok(relative) = track(maps, &reference.maps, initial) else {
+                    continue;
+                };
+                let correction = initial.inverse() * relative;
+                let (distance, angle) = if recovering {
+                    (0.22, 0.30)
+                } else {
+                    (0.06, 0.10)
+                };
+                if correction.translation.vector.norm() <= distance
+                    && correction.rotation.angle() <= angle
+                {
+                    return Ok(reference.pose * relative);
+                }
+            }
+        }
+
+        sequential.map(|relative| self.pose * relative)
+    }
+
+    pub fn integrate(&mut self, frame: &Frame, near_mm: u16, far_mm: u16) -> Result<(), String> {
+        let depth = DepthMap::from_frame(frame, near_mm, far_mm)
+            .ok_or("Invalid depth frame, calibration, or depth range.")?;
+        if depth.normal_count < 32 {
+            return Err("Too little valid depth in range.".into());
+        }
+        let maps: Arc<[DepthMap]> = pyramid(depth).into();
+        let pose = self.estimate(&maps)?;
+        let map = &maps[0];
+        let truncation = 3.0 * self.voxel;
+        let block_size = BLOCK as f32 * self.voxel;
+        let mut active = HashSet::new();
+        // Mark the blocks around observed surfaces, then project their voxel
+        // centers back to the camera. Each frame contributes once per voxel.
+        for y in (0..map.camera.height).step_by(2) {
+            let mut last_bounds = None;
+            for x in (0..map.camera.width).step_by(2) {
+                let i = y * map.camera.width + x;
+                if map.depth[i] == 0.0 {
+                    continue;
+                }
+                let point = pose.rotation * map.points[i] + pose.translation.vector;
+                let lower = point.map(|v| ((v - truncation) / block_size).floor() as i32);
+                let upper = point.map(|v| ((v + truncation) / block_size).floor() as i32);
+                let bounds = (lower, upper);
+                if last_bounds == Some(bounds) {
+                    continue;
+                }
+                last_bounds = Some(bounds);
+                for z in lower.z..=upper.z {
+                    for yy in lower.y..=upper.y {
+                        for xx in lower.x..=upper.x {
+                            active.insert([xx, yy, z]);
+                        }
+                    }
+                }
+            }
+            if active.len() > MAX_BLOCKS {
+                return Err(
+                    "Scan volume is full. Start a new scan or increase the voxel size.".into(),
+                );
+            }
+        }
+        if self.blocks.len()
+            + active
+                .iter()
+                .filter(|key| !self.blocks.contains_key(*key))
+                .count()
+            > MAX_BLOCKS
+        {
+            return Err("Scan volume is full. Start a new scan or increase the voxel size.".into());
+        }
+
+        let rgb = (frame.rgb.len() == map.depth.len()).then_some(frame.rgb.as_slice());
+        let inverse = pose.inverse();
+        let step = [
+            inverse.rotation * Vec3::new(self.voxel, 0.0, 0.0),
+            inverse.rotation * Vec3::new(0.0, self.voxel, 0.0),
+            inverse.rotation * Vec3::new(0.0, 0.0, self.voxel),
+        ];
+        for block in active {
+            let origin = world_position(block.map(|v| v * BLOCK), self.voxel);
+            let camera_origin = inverse.rotation * origin + inverse.translation.vector;
+            let mut voxels = self.blocks.remove(&block);
+            let mut writable = None;
+            let mut pending = Some(&mut voxels);
+            let mut z_point = camera_origin;
+            for z in 0..BLOCK {
+                let mut y_point = z_point;
+                for y in 0..BLOCK {
+                    let mut point = y_point;
+                    for x in 0..BLOCK {
+                        if let Some(i) = map.camera.project(point) {
+                            let d = map.depth[i];
+                            // Free space is positive and the interior is negative.
+                            let distance = d + point.z;
+                            if d > 0.0 && distance.abs() <= truncation {
+                                let normal = map.normals[i];
+                                let incidence = if normal == Vec3::zeros() {
+                                    0.25
+                                } else {
+                                    (-normal.dot(&point) / point.norm()).clamp(0.15, 1.0)
+                                };
+                                let weight = incidence / (1.0 + 0.25 * d * d);
+                                let color = rgb
+                                    .filter(|_| distance.abs() <= 1.7 * self.voxel)
+                                    .map(|colors| colors[i])
+                                    .filter(|color| *color != [0; 3]);
+                                let voxels = writable.get_or_insert_with(|| {
+                                    Arc::make_mut(pending.take().unwrap().get_or_insert_with(
+                                        || Arc::new([Voxel::default(); VOXELS_PER_BLOCK]),
+                                    ))
+                                });
+                                voxels[block_index([x, y, z])].update(
+                                    distance / truncation,
+                                    weight,
+                                    color,
+                                );
+                            }
+                        }
+                        point += step[0];
+                    }
+                    y_point += step[1];
+                }
+                z_point += step[2];
+            }
+            if let Some(voxels) = voxels {
+                self.blocks.insert(block, voxels);
+            }
+        }
+        let add_keyframe = self.keyframes.back().is_none_or(|reference| {
+            let motion = reference.pose.inverse() * pose;
+            motion.translation.vector.norm() >= 0.17 || motion.rotation.angle() >= 0.20
+        });
+        if add_keyframe {
+            if self.keyframes.len() == KEYFRAME_LIMIT {
+                self.keyframes.pop_front();
+            }
+            self.keyframes.push_back(Reference {
+                maps: maps.clone(),
+                pose,
+            });
+        }
+        self.tracked_motion = self.pose.inverse() * pose;
+        self.pose = pose;
+        self.accepted += 1;
+        self.previous = maps;
+        Ok(())
+    }
+
+    pub fn model(&self) -> Model {
+        self.mesh_at_stride(1)
+    }
+
+    pub fn live_model(&self) -> Model {
+        self.mesh_at_stride(2)
+    }
+
+    fn mesh_at_stride(&self, stride: i32) -> Model {
+        let mut mesh = MeshBuilder {
+            model: Model::default(),
+            edges: HashMap::new(),
+            voxel: self.voxel,
+        };
+        let mut blocks: Vec<_> = self.blocks.iter().collect();
+        blocks.sort_unstable_by_key(|(&grid, _)| grid);
+        let corners = CORNERS.map(|corner| corner.map(|axis| axis * stride));
+        let last = BLOCK - stride;
+        for (&block, voxels) in blocks {
+            let mixed = stride > 1
+                || (voxels.iter().any(|v| v.weight > 0.0 && v.distance < 0.0)
+                    && voxels.iter().any(|v| v.weight > 0.0 && v.distance >= 0.0));
+            let origin = block.map(|v| v * BLOCK);
+            // Adjacent cubes repeatedly sample the same neighboring blocks.
+            let mut boundary_blocks = None;
+            for z in (0..BLOCK).step_by(stride as usize) {
+                for y in (0..BLOCK).step_by(stride as usize) {
+                    // A uniform block can cross the surface only where a cube
+                    // reaches a neighbor along a positive grid axis.
+                    let start = if mixed || y == last || z == last {
+                        0
+                    } else {
+                        last
+                    };
+                    for x in (start..BLOCK).step_by(stride as usize) {
+                        let local = [x, y, z];
+                        let first = voxels[block_index(local)];
+                        if first.weight == 0.0 {
+                            continue;
+                        }
+                        let mut samples = [first; 8];
+                        let mut observed = 1u8;
+                        let mut negative = u8::from(first.distance < 0.0);
+                        let interior = x < last && y < last && z < last;
+                        for j in 1..8 {
+                            let local_corner = add(local, corners[j]);
+                            let sample = if interior {
+                                Some(voxels[block_index(local_corner)])
+                            } else {
+                                let index = usize::from(local_corner[0] >= BLOCK)
+                                    | (usize::from(local_corner[1] >= BLOCK) << 1)
+                                    | (usize::from(local_corner[2] >= BLOCK) << 2);
+                                if index == 0 {
+                                    Some(voxels[block_index(local_corner)])
+                                } else {
+                                    let neighbors = boundary_blocks.get_or_insert_with(|| {
+                                        CORNERS.map(|offset| self.blocks.get(&add(block, offset)))
+                                    });
+                                    neighbors[index].map(|neighbor| {
+                                        neighbor[block_index(local_corner.map(|axis| axis % BLOCK))]
+                                    })
+                                }
+                            };
+                            if let Some(sample) = sample.filter(|voxel| voxel.weight > 0.0) {
+                                samples[j] = sample;
+                                observed |= 1 << j;
+                                negative |= u8::from(sample.distance < 0.0) << j;
+                            } else if stride == 1 {
+                                break;
+                            }
+                        }
+                        if (stride == 1 && observed != u8::MAX) || observed.count_ones() < 4 {
+                            continue;
+                        }
+                        if negative != 0 && negative != observed {
+                            let base = add(origin, local);
+                            let grid = corners.map(|corner| add(base, corner));
+                            for tetrahedron in TETRAHEDRA {
+                                // Keep coarse tetrahedra with measured corners
+                                // even if part of the cube is outside the TSDF band.
+                                if observed == u8::MAX
+                                    || tetrahedron.iter().all(|&i| observed & (1 << i) != 0)
+                                {
+                                    mesh.tetrahedron(tetrahedron, &grid, &samples);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mesh.model
+    }
+}
+
+fn add(a: Grid, b: Grid) -> Grid {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn block_index(grid: Grid) -> usize {
+    ((grid[2] * BLOCK + grid[1]) * BLOCK + grid[0]) as usize
+}
+
+fn world_position(grid: Grid, voxel: f32) -> Vec3 {
+    Vec3::from(grid.map(|v| (v as f32 + 0.5) * voxel))
+}
+
+fn rgba(color: [u8; 3]) -> [u8; 4] {
+    [color[0], color[1], color[2], 255]
+}
+
+struct MeshBuilder {
+    model: Model,
+    edges: HashMap<(Grid, Grid), u32>,
+    voxel: f32,
+}
+
+impl MeshBuilder {
+    fn crossing(&mut self, a: usize, b: usize, corners: &[Grid; 8], samples: &[Voxel; 8]) -> u32 {
+        let first = samples[a];
+        let second = samples[b];
+        let t = (first.distance / (first.distance - second.distance)).clamp(0.0, 1.0);
+        let key = if t <= 1.0e-6 {
+            (corners[a], corners[a])
+        } else if t >= 1.0 - 1.0e-6 {
+            (corners[b], corners[b])
+        } else {
+            (corners[a].min(corners[b]), corners[a].max(corners[b]))
+        };
+        *self.edges.entry(key).or_insert_with(|| {
+            let position = world_position(corners[a], self.voxel)
+                .lerp(&world_position(corners[b], self.voxel), t);
+            let color = match (first.color_weight > 0, second.color_weight > 0) {
+                (true, true) => std::array::from_fn(|i| {
+                    let from = f32::from(first.color[i]);
+                    ((from + (f32::from(second.color[i]) - from) * t) / COLOR_SCALE).round() as u8
+                }),
+                (true, false) => first.rgb(),
+                (false, true) => second.rgb(),
+                (false, false) => NO_COLOR,
+            };
+            let index = self.model.vertices.len() as u32;
+            self.model.vertices.push(Vertex {
+                position: position.into(),
+                color: rgba(color),
+            });
+            index
+        })
+    }
+
+    fn triangle(&mut self, triangle: [u32; 3], outward: Vec3) {
+        let [a, b, c] = triangle.map(|i| Vec3::from(self.model.vertices[i as usize].position));
+        let normal = (b - a).cross(&(c - a));
+        if normal.norm_squared() <= (self.voxel * self.voxel * 1.0e-5).powi(2) {
+            return;
+        }
+        if normal.dot(&outward) >= 0.0 {
+            self.model.indices.extend(triangle);
+        } else {
+            self.model
+                .indices
+                .extend([triangle[0], triangle[2], triangle[1]]);
+        }
+    }
+
+    fn tetrahedron(&mut self, tetra: [usize; 4], corners: &[Grid; 8], samples: &[Voxel; 8]) {
+        let mut inside = [0; 4];
+        let mut outside = [0; 4];
+        let mut ni = 0;
+        let mut no = 0;
+        for i in tetra {
+            if samples[i].distance < 0.0 {
+                inside[ni] = i;
+                ni += 1;
+            } else {
+                outside[no] = i;
+                no += 1;
+            }
+        }
+        if ni == 0 || no == 0 {
+            return;
+        }
+        let position = |i: usize| Vec3::from(corners[i].map(|v| v as f32));
+        let centroid = |indices: &[usize]| {
+            indices.iter().map(|&i| position(i)).sum::<Vec3>() / indices.len() as f32
+        };
+        let outward = centroid(&outside[..no]) - centroid(&inside[..ni]);
+        if ni == 2 {
+            let a = self.crossing(inside[0], outside[0], corners, samples);
+            let b = self.crossing(inside[0], outside[1], corners, samples);
+            let c = self.crossing(inside[1], outside[1], corners, samples);
+            let d = self.crossing(inside[1], outside[0], corners, samples);
+            self.triangle([a, b, c], outward);
+            self.triangle([a, c, d], outward);
+        } else {
+            let (tip, face) = if ni == 1 {
+                (inside[0], outside)
+            } else {
+                (outside[0], inside)
+            };
+            let triangle = std::array::from_fn(|i| self.crossing(tip, face[i], corners, samples));
+            self.triangle(triangle, outward);
+        }
+    }
+}
+
+pub fn preview(frame: &Frame, near_mm: u16, far_mm: u16) -> Model {
+    let mut model = Model::default();
+    let camera = Camera {
+        width: frame.width,
+        height: frame.height,
+        fx: frame.fx,
+        fy: frame.fy,
+        cx: frame.cx,
+        cy: frame.cy,
+    };
+    if camera.width == 0
+        || camera.height == 0
+        || camera.width.checked_mul(camera.height) != Some(frame.depth.len())
+        || ![camera.fx, camera.fy, camera.cx, camera.cy]
+            .iter()
+            .all(|v| v.is_finite())
+        || camera.fx <= 0.0
+        || camera.fy <= 0.0
+        || near_mm >= far_mm
+    {
+        return model;
+    }
+
+    let step = 1;
+    let width = camera.width.div_ceil(step);
+    let height = camera.height.div_ceil(step);
+    let mut lookup = vec![u32::MAX; width * height];
+    let rgb = (frame.rgb.len() == frame.depth.len()).then_some(frame.rgb.as_slice());
+    model.vertices.reserve(lookup.len());
+    model.indices.reserve(lookup.len() * 6);
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * camera.width + x) * step;
+            let depth = frame.depth[i];
+            if depth == 0 || !(near_mm..=far_mm).contains(&depth) {
+                continue;
+            }
+            let point = camera.point(x * step, y * step, f32::from(depth) * 0.001);
+            lookup[y * width + x] = model.vertices.len() as u32;
+            let color = rgb
+                .map(|rgb| rgb[i])
+                .filter(|color| *color != [0; 3])
+                .unwrap_or(NO_COLOR);
+            model.vertices.push(Vertex {
+                position: point.into(),
+                color: rgba(color),
+            });
+        }
+    }
+
+    for y in 0..height - 1 {
+        for x in 0..width - 1 {
+            let i = y * width + x;
+            let [a, b, c, d] = [
+                lookup[i],
+                lookup[i + 1],
+                lookup[i + width],
+                lookup[i + width + 1],
+            ];
+            for triangle in [[a, c, b], [b, c, d]] {
+                if triangle.contains(&u32::MAX) {
+                    continue;
+                }
+                let [a, b, c] = triangle.map(|j| model.vertices[j as usize].position[2]);
+                let min = a.min(b).min(c);
+                let max = a.max(b).max(c);
+                if max - min <= 0.025 - 0.018 * max {
+                    model.indices.extend(triangle);
+                }
+            }
+        }
+    }
+    model
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(pose: Pose, corners: bool) -> Frame {
+        let width = 128;
+        let height = 96;
+        let camera = Camera {
+            width,
+            height,
+            fx: 107.0,
+            fy: 107.0,
+            cx: 63.5,
+            cy: 47.5,
+        };
+        let mut depth = Vec::with_capacity(width * height);
+        let mut rgb = Vec::with_capacity(width * height);
+        let origin = pose.translation.vector;
+        for y in 0..height {
+            for x in 0..width {
+                let ray = pose.rotation * camera.point(x, y, 1.0);
+                let mut distance = (-2.1 - origin.z) / ray.z;
+                if corners {
+                    if ray.x < 0.0 {
+                        distance = distance.min((-0.67 - origin.x) / ray.x);
+                    }
+                    if ray.y < 0.0 {
+                        distance = distance.min((-0.51 - origin.y) / ray.y);
+                    }
+                }
+                depth.push((distance * 1000.0).round() as u16);
+                rgb.push([24, 92, 143]);
+            }
+        }
+        Frame {
+            width,
+            height,
+            depth,
+            rgb,
+            fx: camera.fx,
+            fy: camera.fy,
+            cx: camera.cx,
+            cy: camera.cy,
+        }
+    }
+
+    #[test]
+    fn tracks_six_degree_motion_in_a_room() {
+        let previous =
+            pyramid(DepthMap::from_frame(&scene(Pose::identity(), true), 500, 4000).unwrap());
+        let expected = Pose::from_parts(
+            Translation3::new(0.048, -0.021, 0.024),
+            UnitQuaternion::from_euler_angles(0.025, -0.034, 0.016),
+        );
+        let current = pyramid(DepthMap::from_frame(&scene(expected, true), 500, 4000).unwrap());
+        let pose = track(&current, &previous, Pose::identity()).unwrap();
+        assert!(
+            (expected.translation.vector - pose.translation.vector).norm() < 0.012,
+            "{pose:?}"
+        );
+        assert!(
+            expected.rotation.angle_to(&pose.rotation) < 0.009,
+            "{pose:?}"
+        );
+    }
+
+    #[test]
+    fn recovers_against_last_keyframe_when_consecutive_overlap_is_lost() {
+        let mut fusion = Fusion::new(25.0);
+        let first = scene(Pose::identity(), true);
+        fusion.integrate(&first, 500, 4000).unwrap();
+
+        let mut occluded = scene(Pose::identity(), true);
+        occluded.depth.fill(0);
+        assert!(fusion.integrate(&occluded, 500, 4000).is_err());
+        assert_eq!(fusion.position(), [0.0; 3]);
+        assert_eq!(fusion.accepted, 1);
+
+        // Simulate a preceding reference that cannot see the geometry
+        // visible in the keyframe.
+        fusion.previous = pyramid(DepthMap::from_frame(&occluded, 500, 4000).unwrap()).into();
+        let expected = Pose::from_parts(
+            Translation3::new(0.036, -0.027, 0.013),
+            UnitQuaternion::from_euler_angles(0.025, -0.036, 0.013),
+        );
+        let current = scene(expected, true);
+        fusion.integrate(&current, 500, 4000).unwrap();
+        assert!((Vec3::from(fusion.position()) - expected.translation.vector).norm() < 0.012);
+        assert!((Vec3::from(fusion.orientation()) - expected.rotation * -Vec3::z()).norm() < 0.009);
+    }
+
+    #[test]
+    fn keyframe_corrects_accumulated_local_pose_error() {
+        let mut fusion = Fusion::new(25.0);
+        let first = scene(Pose::identity(), true);
+        fusion.integrate(&first, 500, 4000).unwrap();
+        let second_pose = Pose::translation(0.025, 0.012, -0.017);
+        let second = scene(second_pose, true);
+        fusion.integrate(&second, 500, 4000).unwrap();
+        fusion.pose.translation.vector.x += 0.035;
+        fusion.accepted = KEYFRAME_INTERVAL;
+        fusion.integrate(&second, 500, 4000).unwrap();
+        assert!((Vec3::from(fusion.position()) - second_pose.translation.vector).norm() < 0.012);
+    }
+
+    #[test]
+    fn rejects_underconstrained_motion_without_modifying_volume() {
+        let mut fusion = Fusion::new(28.0);
+        let plane = scene(Pose::identity(), false);
+        fusion.integrate(&plane, 500, 4000).unwrap();
+        let before = fusion.model();
+        assert!(fusion.integrate(&plane, 500, 4000).is_err());
+        assert_eq!(before.indices, fusion.model().indices);
+        assert_eq!(fusion.pose, Pose::identity());
+    }
+
+    #[test]
+    fn builds_welded_triangles_with_metric_positions_and_rgb() {
+        let mut fusion = Fusion::new(25.0);
+        fusion
+            .integrate(&scene(Pose::identity(), true), 500, 4000)
+            .unwrap();
+        let next = Pose::translation(0.023, -0.012, 0.015);
+        fusion.integrate(&scene(next, true), 500, 4000).unwrap();
+        let model = fusion.model();
+        assert!(
+            model.indices.len() > 900,
+            "only {} indices",
+            model.indices.len()
+        );
+        assert!(model.vertices.len() < model.indices.len() / 2);
+        assert!(model.vertices.iter().any(|vertex| {
+            (vertex.position[2] + 2.1).abs() < 0.015 && vertex.color == [24, 92, 143, 255]
+        }));
+        assert!(model
+            .indices
+            .iter()
+            .all(|&i| (i as usize) < model.vertices.len()));
+    }
+
+    #[test]
+    fn live_snapshot_shares_storage_and_keeps_accepted_colors() {
+        let mut fusion = Fusion::new(25.0);
+        let mut frame = scene(Pose::identity(), true);
+        fusion.integrate(&frame, 500, 4000).unwrap();
+        let snapshot = fusion.snapshot();
+        let original_rgb = [24, 92, 143, 255];
+        assert!(snapshot.previous.is_empty());
+        assert!(snapshot
+            .blocks
+            .iter()
+            .all(|(key, block)| Arc::ptr_eq(block, &fusion.blocks[key])));
+
+        frame.rgb.fill([0; 3]);
+        fusion.integrate(&frame, 500, 4000).unwrap();
+        assert!(snapshot
+            .blocks
+            .iter()
+            .any(|(key, block)| !Arc::ptr_eq(block, &fusion.blocks[key])));
+        assert!(fusion
+            .live_model()
+            .vertices
+            .iter()
+            .filter(|v| v.color != rgba(NO_COLOR))
+            .all(|v| v.color == original_rgb));
+        frame.rgb.fill([204, 60, 111]);
+        fusion.integrate(&frame, 500, 4000).unwrap();
+        let refreshed = fusion.live_model();
+        assert!(refreshed
+            .vertices
+            .iter()
+            .any(|v| v.color == [114, 76, 127, 255]));
+
+        let snapshot_mesh = std::thread::spawn(move || snapshot.live_model())
+            .join()
+            .unwrap();
+        assert!(snapshot_mesh.indices.len() > 900);
+        assert!(snapshot_mesh.indices.len() < fusion.model().indices.len() / 2);
+        assert!(snapshot_mesh
+            .vertices
+            .iter()
+            .any(|v| v.color == original_rgb));
+        assert!(snapshot_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color != rgba(NO_COLOR))
+            .all(|v| v.color == original_rgb));
+    }
+
+    #[test]
+    fn both_mesh_resolutions_cross_block_boundaries() {
+        let mut fusion = Fusion::new(25.0);
+        let mut volume = [Voxel::default(); VOXELS_PER_BLOCK];
+        for z in 0..BLOCK {
+            for y in 0..BLOCK {
+                for x in 0..BLOCK {
+                    let voxel = &mut volume[block_index([x, y, z])];
+                    voxel.update((z as f32 - 4.25) / 5.0, 1.0, Some([24, 92, 143]));
+                }
+            }
+        }
+        fusion.blocks.insert([-1, 0, 0], Arc::new(volume));
+        fusion.blocks.insert([0, 0, 0], Arc::new(volume));
+        for mesh in [fusion.model(), fusion.live_model()] {
+            assert!(mesh.indices.as_chunks::<3>().0.iter().any(|face| {
+                let positions = face.iter().map(|&i| mesh.vertices[i as usize].position);
+                positions.clone().any(|point| point[0] < 0.0)
+                    && positions.clone().any(|point| point[0] > 0.0)
+                    && positions
+                        .clone()
+                        .all(|point| (point[2] - 0.11875).abs() < 1.0e-6)
+            }));
+        }
+    }
+
+    #[test]
+    fn preview_does_not_bridge_a_depth_discontinuity() {
+        let frame = Frame {
+            width: 4,
+            height: 2,
+            depth: vec![1000, 1000, 2000, 2000, 1000, 1000, 2000, 2000],
+            rgb: Vec::new(),
+            fx: 8.0,
+            fy: 8.0,
+            cx: 1.5,
+            cy: 0.5,
+        };
+        let model = preview(&frame, 500, 3000);
+        assert_eq!(model.indices.len(), 12);
+        assert!(model.indices.as_chunks::<3>().0.iter().all(|face| {
+            let z = model.vertices[face[0] as usize].position[2];
+            face.iter()
+                .all(|&i| model.vertices[i as usize].position[2] == z)
+        }));
+    }
+}
