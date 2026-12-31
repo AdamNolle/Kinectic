@@ -4,6 +4,12 @@ use std::io::ErrorKind;
 use std::{path::Path, sync::Arc};
 pub type Pixels = Arc<Vec<[u8; 3]>>;
 
+pub fn hd_height(count: usize) -> Option<usize> {
+    [crate::hires::HEIGHT, crate::hires::COMPLETE_HEIGHT]
+        .into_iter()
+        .find(|h| count == crate::hires::WIDTH * h)
+}
+
 #[derive(Clone)]
 pub struct Photo {
     pub pixels: Pixels,
@@ -14,8 +20,8 @@ pub struct Photo {
     pub frame: usize,
 }
 pub fn size(pixels: &[[u8; 3]]) -> [usize; 2] {
-    if pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT {
-        [crate::hires::WIDTH, crate::hires::HEIGHT]
+    if let Some(h) = hd_height(pixels.len()) {
+        [crate::hires::WIDTH, h]
     } else {
         [640, 480]
     }
@@ -111,7 +117,29 @@ pub fn save_all(photos: &[Photo], dest: &Path) -> Result<(), String> {
             png::BitDepth::Eight,
             bytemuck::cast_slice(&f.rgb),
         )?;
+        let coordinates =
+            if hd_height(photo.pixels.len()).is_some() && f.color_uv.len() == f.width * f.height {
+                let uv_name = format!("uv-{:02}.png", i + 1);
+                // Two lossless unsigned 16-bit channels, U then V. Zero pairs mark occlusions.
+                let uv: Vec<_> = f
+                    .color_uv
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect();
+                write_png(
+                    &folder.join(&uv_name),
+                    dims,
+                    png::ColorType::GrayscaleAlpha,
+                    png::BitDepth::Sixteen,
+                    &uv,
+                )?;
+                Some(uv_name)
+            } else {
+                None
+            };
         manifest.push(serde_json::json!({
+            "color_uv_unorm16": coordinates,
             "image":name,"size":size(&photo.pixels),"accepted_frame":photo.frame,
             "depth_mm":depth_name,"invalid_depth":0,"aligned_color":aligned_name,
             "depth_intrinsics":{"size":dims,"fx":f.fx,"fy":f.fy,"cx":f.cx,"cy":f.cy},

@@ -95,7 +95,7 @@ try {
     Copy-Item -LiteralPath $assemblyFiles -Destination $package
     Copy-Item -LiteralPath (Join-Path $root 'README.md'), (Join-Path $root 'assets/kinectic.ico'),
         (Join-Path $root 'tools/Set up camera.cmd') -Destination $package
-    foreach ($doc in @('distribution.md', 'freenect.md', 'motor.md', 'cad.md', 'mcp.md', 'scanning.md', 'kinectic.png', 'review.png')) {
+    foreach ($doc in @('distribution.md', 'freenect.md', 'motor.md', 'cad.md', 'mcp.md', 'scanning.md', 'preservation.md', 'kinectic.png', 'review.png')) {
         Copy-Item -LiteralPath (Join-Path $root "docs/$doc") -Destination $docs
     }
     foreach ($license in @('archivo-OFL.txt', 'instrumentserif-OFL.txt')) {
@@ -103,6 +103,9 @@ try {
     }
     Copy-Item -LiteralPath $sourceArchive -Destination $sources
     Copy-Item -LiteralPath (Join-Path $root 'tools/winusb.cpp') -Destination $sources
+    foreach ($license in @('NOTICE', 'CONTRIB', 'APACHE20')) {
+        Copy-Item -LiteralPath (Join-Path $root "src/native/control/$license") -Destination (Join-Path $licenses "Rust-camera-$license.txt")
+    }
     foreach ($license in @('APACHE20', 'GPL2')) {
         Copy-Item -LiteralPath (Join-Path $openKinect $license) -Destination (Join-Path $licenses "OpenKinect-$license.txt")
     }

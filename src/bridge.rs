@@ -7,31 +7,35 @@ use std::io::{self, Read};
 #[cfg(any(windows, test))]
 use std::time::{Duration, Instant};
 
-const MAGIC: &[u8; 8] = b"KINRGBD3";
+const MAGIC: &[u8; 8] = b"KINRGBD5";
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 const PIXELS: usize = WIDTH * HEIGHT;
-const HEADER: usize = 16;
+const HEADER: usize = 20;
 const ERROR_MARKER: &[u8; 8] = b"KINECT!\x00";
 const MAX_ERROR_BYTES: usize = 4096;
 type Photo = Vec<[u8; 3]>;
 
-fn photo_size(hd: bool) -> usize {
+fn valid_size(hd: bool, count: usize) -> bool {
     if hd {
-        crate::hires::WIDTH * crate::hires::HEIGHT
+        count == 0 || crate::photos::hd_height(count).is_some()
     } else {
-        PIXELS
+        count == PIXELS
     }
 }
 
 #[cfg(any(windows, test))]
 fn write_frame(out: &mut impl Write, frame: Frame, photo: Photo, hd: bool) -> io::Result<()> {
+    let valid_color = if hd && photo.is_empty() {
+        frame.rgb.is_empty() && frame.color_uv.is_empty()
+    } else {
+        frame.rgb.len() == PIXELS && (!hd || frame.color_uv.len() == PIXELS)
+    };
     if frame.width != WIDTH
         || frame.height != HEIGHT
         || frame.depth.len() != PIXELS
-        || frame.rgb.len() != PIXELS
-        || (hd && frame.color_uv.len() != PIXELS)
-        || photo.len() != photo_size(hd)
+        || !valid_color
+        || !valid_size(hd, photo.len())
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -47,6 +51,7 @@ fn write_frame(out: &mut impl Write, frame: Frame, photo: Photo, hd: bool) -> io
     {
         field.copy_from_slice(&value.to_le_bytes());
     }
+    intrinsics[16..].copy_from_slice(&(photo.len() as u32).to_le_bytes());
     out.write_all(&intrinsics)?;
     let mut depth = vec![0; PIXELS * 2];
     for (bytes, value) in depth.as_chunks_mut::<2>().0.iter_mut().zip(frame.depth) {
@@ -91,16 +96,26 @@ fn read_frame(input: &mut impl Read, hd: bool) -> io::Result<(Frame, Photo)> {
             "Invalid Kinect bridge intrinsics",
         ));
     }
-    let mut depth_bytes = vec![0; PIXELS * 2];
-    let mut rgb = vec![[0; 3]; PIXELS];
-    let mut photo = vec![[0; 3]; photo_size(hd)];
-    input.read_exact(&mut depth_bytes)?;
-    input.read_exact(bytemuck::cast_slice_mut(&mut rgb))?;
-    let mut color_uv = if hd { vec![[0u16; 2]; PIXELS] } else { vec![] };
-    if hd {
-        input.read_exact(bytemuck::cast_slice_mut(&mut color_uv))?;
+    let count = u32::from_le_bytes(header[16..].try_into().unwrap()) as usize;
+    if !valid_size(hd, count) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected Kinect photo dimensions",
+        ));
     }
-    input.read_exact(bytemuck::cast_slice_mut(&mut photo))?;
+    let mut depth_bytes = vec![0; PIXELS * 2];
+    input.read_exact(&mut depth_bytes)?;
+    let (mut rgb, mut color_uv, mut photo) = (Vec::new(), Vec::new(), Vec::new());
+    if count != 0 {
+        rgb.resize(PIXELS, [0; 3]);
+        input.read_exact(bytemuck::cast_slice_mut(&mut rgb))?;
+        if hd {
+            color_uv.resize(PIXELS, [0u16; 2]);
+        }
+        input.read_exact(bytemuck::cast_slice_mut(&mut color_uv))?;
+        photo.resize(count, [0; 3]);
+        input.read_exact(bytemuck::cast_slice_mut(&mut photo))?;
+    }
     let depth = depth_bytes
         .as_chunks::<2>()
         .0
@@ -121,6 +136,19 @@ fn read_frame(input: &mut impl Read, hd: bool) -> io::Result<(Frame, Photo)> {
         },
         photo,
     ))
+}
+
+fn read_sample(
+    input: &mut impl Read,
+    hd: bool,
+    include_depth_only: bool,
+) -> io::Result<(Frame, Photo)> {
+    loop {
+        let sample = read_frame(input, hd)?;
+        if include_depth_only || !sample.1.is_empty() {
+            return Ok(sample);
+        }
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -203,7 +231,7 @@ pub fn serve(hd: bool) -> Result<(), String> {
     let progress = Arc::new(Mutex::new(CameraProgress::Starting(Instant::now())));
     let camera_progress = Arc::clone(&progress);
     let camera_stop = Arc::clone(&stop);
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (tx, rx) = mpsc::sync_channel(4);
     let camera = std::thread::spawn(move || {
         freenect::stream_bridge(
             &camera_stop,
@@ -319,9 +347,27 @@ mod client {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn stream(
         stop: &AtomicBool,
         hd: bool,
+        emit: impl FnMut(Frame, Photo),
+    ) -> Result<(), String> {
+        stream_samples(stop, hd, false, emit)
+    }
+
+    pub fn stream_interactive(
+        stop: &AtomicBool,
+        hd: bool,
+        emit: impl FnMut(Frame, Photo),
+    ) -> Result<(), String> {
+        stream_samples(stop, hd, true, emit)
+    }
+
+    fn stream_samples(
+        stop: &AtomicBool,
+        hd: bool,
+        include_depth_only: bool,
         mut emit: impl FnMut(Frame, Photo),
     ) -> Result<(), String> {
         if stop.load(Ordering::Relaxed) {
@@ -360,7 +406,7 @@ mod client {
                 return;
             }
             loop {
-                let frame = read_frame(&mut stream, hd);
+                let frame = read_sample(&mut stream, hd, include_depth_only);
                 let end = frame.is_err();
                 if tx.send(frame).is_err() || end {
                     break;
@@ -430,13 +476,95 @@ mod client {
     }
 }
 
-pub use client::stream;
+pub use client::stream_interactive;
 #[cfg(target_os = "linux")]
-pub use client::{enabled, tilt};
+pub use client::{enabled, stream, tilt};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn depth_sample() -> Frame {
+        Frame {
+            color_uv: Vec::new(),
+            width: WIDTH,
+            height: HEIGHT,
+            depth: vec![1543; PIXELS],
+            rgb: Vec::new(),
+            fx: 582.,
+            fy: 583.,
+            cx: 321.,
+            cy: 240.,
+        }
+    }
+
+    #[test]
+    fn hd_interim_frame_is_depth_only_and_does_not_disturb_the_next_photo() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, depth_sample(), Vec::new(), true).unwrap();
+        assert_eq!(wire.len(), HEADER + PIXELS * 2);
+        assert_eq!(wire[16..HEADER], [0; 4]);
+        let mut full = depth_sample();
+        full.depth[99] = 1710;
+        full.rgb = vec![[4, 128, 212]; PIXELS];
+        full.color_uv = vec![[4071, 3200]; PIXELS];
+        let photo = vec![[80, 46, 120]; 1280 * 960];
+        write_frame(&mut wire, full, photo.clone(), true).unwrap();
+
+        let mut input = wire.as_slice();
+        let (interim, no_photo) = read_sample(&mut input, true, true).unwrap();
+        assert_eq!(interim.depth, vec![1543; PIXELS]);
+        assert!(interim.rgb.is_empty() && interim.color_uv.is_empty() && no_photo.is_empty());
+        assert_eq!(
+            [interim.fx, interim.fy, interim.cx, interim.cy],
+            [582., 583., 321., 240.]
+        );
+        let (decoded, received) = read_sample(&mut input, true, true).unwrap();
+        assert_eq!(decoded.depth[99], 1710);
+        assert_eq!(decoded.rgb[99], [4, 128, 212]);
+        assert_eq!(decoded.color_uv[99], [4071, 3200]);
+        assert_eq!(received, photo);
+        assert!(input.is_empty());
+
+        let (decoded, received) = read_sample(&mut wire.as_slice(), true, false).unwrap();
+        assert_eq!(decoded.depth[99], 1710);
+        assert_eq!(received, photo);
+    }
+
+    #[test]
+    fn zero_photo_count_requires_hd_and_absence_of_all_color_data() {
+        let mut wire = Vec::new();
+        assert!(write_frame(&mut wire, depth_sample(), Vec::new(), false).is_err());
+        assert!(write_frame(&mut wire, depth_sample(), vec![[0; 3]; 1280 * 959], true).is_err());
+        let mut sample = depth_sample();
+        sample.rgb = vec![[0; 3]; PIXELS];
+        assert!(write_frame(&mut wire, sample, Vec::new(), true).is_err());
+        let mut sample = depth_sample();
+        sample.color_uv = vec![[0; 2]; PIXELS];
+        assert!(write_frame(&mut wire, sample, Vec::new(), true).is_err());
+        assert!(wire.is_empty());
+
+        write_frame(&mut wire, depth_sample(), Vec::new(), true).unwrap();
+        assert_eq!(
+            read_frame(&mut wire.as_slice(), false)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_frame(&mut &wire[..wire.len() - 1], true)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        wire[16..HEADER].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            read_frame(&mut wire.as_slice(), true).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn camera_watchdog_distinguishes_setup_usb_and_processing_stalls() {
@@ -482,7 +610,8 @@ mod tests {
 
     #[test]
     fn frame_round_trip_in_both_modes() {
-        for hd in [false, true] {
+        for count in [PIXELS, 1280 * 959, 1280 * 960] {
+            let hd = count != PIXELS;
             let mut wire = Vec::new();
             let mut depth = vec![0; PIXELS];
             depth[17] = 1123;
@@ -497,7 +626,7 @@ mod tests {
                 cx: 321.,
                 cy: 240.,
             };
-            let photo = vec![[128, 240, 5]; photo_size(hd)];
+            let photo = vec![[128, 240, 5]; count];
             write_frame(&mut wire, frame, photo.clone(), hd).unwrap();
             let (decoded, received) = read_frame(&mut wire.as_slice(), hd).unwrap();
             assert_eq!(decoded.depth, depth);

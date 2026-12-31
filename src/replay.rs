@@ -237,7 +237,9 @@ pub fn hd_pixels(folder: &Path) -> Result<Vec<[u8; 3]>, String> {
         3,
         [crate::hires::WIDTH, crate::hires::HEIGHT],
     )?;
-    Ok(bytes.as_chunks::<3>().0.to_vec())
+    // The common area is identical for old and new captures. The main photo
+    // reader keeps the final sensor row even when the burst spans both formats.
+    Ok(bytes.as_chunks::<3>().0[..crate::hires::HEIGHT * crate::hires::WIDTH].to_vec())
 }
 
 pub fn photo(folder: &Path, index: usize) -> Result<crate::photos::Photo, String> {
@@ -253,8 +255,24 @@ pub fn photo(folder: &Path, index: usize) -> Result<crate::photos::Photo, String
     )
     .or_else(|_| image(&path, png::ColorType::Rgb, png::BitDepth::Eight, 3))?;
     let pixels = raw.as_chunks::<3>().0.to_vec();
-    if pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT {
-        crate::registration::recover(&mut frame, &pixels);
+    if crate::photos::hd_height(pixels.len()).is_some() {
+        let coordinates = folder.join("uv-01.png");
+        if coordinates.try_exists().map_err(|e| e.to_string())? {
+            let bytes = image(
+                &coordinates,
+                png::ColorType::GrayscaleAlpha,
+                png::BitDepth::Sixteen,
+                4,
+            )?;
+            frame.color_uv = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[a, b, c, d]| [u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])])
+                .collect();
+        } else {
+            crate::registration::recover(&mut frame, &pixels);
+        }
     }
     Ok(crate::photos::Photo {
         pixels: std::sync::Arc::new(pixels),
@@ -431,9 +449,18 @@ fn sized_image(
         .read_info()
         .map_err(|error| format!("Decode {}: {error}", path.display()))?;
     let info = reader.info();
-    let expected_bytes = width * height * bytes_per_pixel;
+    let complete = width == crate::hires::WIDTH
+        && height == crate::hires::HEIGHT
+        && info.height == crate::hires::COMPLETE_HEIGHT as u32;
+    let expected_bytes = width
+        * if complete {
+            crate::hires::COMPLETE_HEIGHT
+        } else {
+            height
+        }
+        * bytes_per_pixel;
     if info.width != width as u32
-        || info.height != height as u32
+        || (info.height != height as u32 && !complete)
         || info.color_type != color
         || info.bit_depth != bits
         || info.animation_control.is_some()
@@ -460,6 +487,44 @@ mod tests {
     use crate::{archive::Archive, photos::Photo};
     use std::sync::Arc;
 
+    #[test]
+    fn native_hd_photo_preserves_last_row_and_exact_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("view-000001");
+        let mut pixels = vec![[5, 20, 55]; 1280 * 960];
+        *pixels.last_mut().unwrap() = [70, 32, 19];
+        let mut coordinates = vec![[0, 0]; WIDTH * HEIGHT];
+        coordinates[111] = [12345, 59911];
+        crate::photos::save_all(
+            &[Photo {
+                pixels: Arc::new(pixels),
+                observation: Arc::new(Frame {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    depth: vec![1500; WIDTH * HEIGHT],
+                    rgb: vec![[5, 20, 55]; WIDTH * HEIGHT],
+                    color_uv: coordinates,
+                    fx: 580.,
+                    fy: 580.,
+                    cx: 320.,
+                    cy: 240.,
+                }),
+                position: [0.; 3],
+                forward: [0., 0., -1.],
+                up: [0., 1., 0.],
+                frame: 1,
+            }],
+            &folder,
+        )
+        .unwrap();
+        let loaded = photo(&folder, 1).unwrap();
+        assert_eq!(loaded.pixels.len(), 1280 * 960);
+        assert_eq!(loaded.pixels.last(), Some(&[70, 32, 19]));
+        assert_eq!(loaded.observation.color_uv[111], [12345, 59911]);
+        assert_eq!(loaded.observation.color_uv[112], [0, 0]);
+        fs::write(folder.join("uv-01.png"), b"truncated").unwrap();
+        assert!(photo(&folder, 1).is_err());
+    }
     #[test]
     fn rebuilds_completed_views_from_an_interrupted_archive() {
         let temp = tempfile::tempdir().unwrap();

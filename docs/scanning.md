@@ -6,14 +6,18 @@ Start on a fixed base with a matte object, diffuse light and a ruler beside the 
 
 | Mode | Color | Depth | Best use |
 | --- | --- | --- | --- |
-| Sharper color | 1280 × 959, about 12 frames/s on the tested model 1473 | 640 × 480 | Slow passes and still details |
+| Sharper color | 1280 × 960, about 12 frames/s on the tested model 1473 | 640 × 480 | Slow passes and still details |
 | Smooth motion | 640 × 480, up to 30 frames/s | 640 × 480 | Walking or panning |
 
-The HD stream on the tested unit supplies 960 Bayer rows. The USB parser leaves the last one incomplete. Kinectic uses the 959 complete rows. Color and depth arrive separately, so moving quickly can shift color across edges. Choose **Smooth motion** if your device cannot open HD.
+The native driver reads the last 48 Bayer samples from the final USB packet. Older recordings and the OpenKinect fallback use 959 complete rows. Color and depth exposures can fall several milliseconds apart, so moving quickly can still shift color across edges.
+
+**Fuse between photos** adds real intermediate depth observations after a color view has established tracking. On the tested 1473, the driver receives about 30 depth frames/s in either color mode. Only paired frames have photos and enter the recording. A replay can therefore differ from the live mesh. Clear this option to fuse paired views alone.
+
+**Sharpen projected color** adjusts contrast locally on the GPU. It leaves the original images and measurements untouched. New HD recordings include a lossless `uv-01.png` map from each depth pixel to the original color image. Its two 16-bit channels store normalized horizontal and vertical coordinates. A zero pair marks missing correspondence. Older recordings still use alignment estimated from their saved color. Choose **Smooth motion** if your device cannot open HD.
 
 Click **Full size** in the camera view or under **Original photos**. Use 1× to inspect native pixels. The 2× and 4× views magnify the photo on screen. Zoom leaves the saved files, depth and measurements unchanged.
 
-**View** shows how often the app redraws. **Camera** counts incoming color and depth pairs. During a scan, **Processing** counts pairs handled by the tracker, **Fused** counts verified contributions and **Whole mesh** counts completed redraws of the accumulated surface.
+**View** shows how often the app redraws. **Color** counts incoming photos. During a scan, **Processing** counts frames handled by the tracker, **Fused** counts verified contributions and **Whole mesh** counts completed redraws of the accumulated surface.
 
 **Show live depth** adds a temporary surface between whole-mesh updates. The GPU checks depth when projecting color. If tracking slips for several frames, **Live depth only** shows the current camera view in isolation. Clear **Show live depth** to inspect the last verified mesh. Return to the last tracked view to resume fusion.
 
@@ -23,7 +27,7 @@ The default preview samples the volume at twice the voxel spacing. **Full detail
 
 Keep **Record color and depth** on in **Sharper color** mode. When you see a detail you want to inspect, slow down and hold it near the center for a second. A small natural shift between sharp photos helps. Fast swings, blank walls and moving subjects can leave too few matches.
 
-In **Browse recording**, choose **Original color** and **Combine HD frames**. The app checks up to five photos on either side of the selected view. It estimates motion in small patches and uses the measured red, green and blue samples from the camera’s Bayer pattern. Areas without two supporting neighbors use the center photo. Kinectic declines the combination if less than 7.5% of the image has support. The percentage describes contributing samples, not accuracy.
+In **Browse recording**, choose **Original color** and **Combine HD frames**. The app checks up to seven photos on either side of the selected view. It estimates motion in small patches and uses the measured red, green and blue samples from the camera’s Bayer pattern. Areas without two supporting neighbors use the center photo. Kinectic requires support on at least 7.5% of the image or 3.5% of the central region. The percentage describes contributing samples. Check original photos for blur or motion before relying on a marking.
 
 Toggle **Combined detail** to compare with the original. **Save combined PNG…** writes a 2560 × 1918 reconstruction. **Project on mesh** can display the result when the selected photo has a matching pose and HD registration. These operations leave original photos, depth and measured dimensions unchanged. This approach draws on [Handheld Multi-Frame Super-Resolution](https://research.google/pubs/handheld-multi-frame-super-resolution/).
 
@@ -65,7 +69,7 @@ Ask for consent and explain where you will keep the photos. Place the level Kine
 
 Choose **Top view** to look down through the ceiling. **Cut away above height** hides everything above the slider, measured from the lowest vertex. Use **Show whole model** to restore the full view. A cutaway changes which surfaces you can click. Saved meshes retain all vertices.
 
-**Export 4K view…** saves a 3840 × 2160 PNG of the viewport, including the cutaway and projected photo. The export resolution controls the number of rendered pixels. The camera still supplies at most 1280 × 959 color samples per exposure.
+**Export 4K view…** saves a 3840 × 2160 PNG of the viewport, including the cutaway and projected photo. The export resolution controls the number of rendered pixels. The camera still supplies at most 1280 × 960 color samples per exposure.
 
 Drag to orbit, right-drag to pan and scroll to zoom. Select several files with **Open PLY…** to compare them using **Previous** and **Next**. Save a scaled copy before switching.
 

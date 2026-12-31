@@ -25,6 +25,11 @@ if [[ "$KINECTIC_WINDOWS_EXE" != /* || "${KINECTIC_WINDOWS_EXE,,}" != *.exe || !
 fi
 export KINECTIC_WINDOWS_EXE
 
+# The process that owns the physical USB device can read its descriptors.
+case "${1:-}" in
+    --device-info|--firmware-info) exec "$KINECTIC_WINDOWS_EXE" "$@" ;;
+esac
+
 # With a hybrid-GPU machine, opt in to WSLg X11 and Mesa's NVIDIA adapter.
 if [[ ${KINECTIC_WSL_NVIDIA:-0} == 1 ]]; then
     export WINIT_UNIX_BACKEND=x11

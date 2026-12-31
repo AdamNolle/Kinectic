@@ -1,0 +1,12 @@
+OpenKinect libfreenect
+Copyright (c) 2010–2011 individual OpenKinect contributors.
+
+The Rust camera control and factory calibration code adapts the host protocol
+and algorithms in src/flags.c, src/cameras.c, src/registration.c and
+include/libfreenect_registration.h from OpenKinect libfreenect source revision
+09a1f098040d00e6070c18174904547ec31d2774.
+
+Upstream source is at https://github.com/OpenKinect/libfreenect.
+This adaptation uses the Apache License, Version 2.0. See APACHE20 and CONTRIB.
+Changes include Rust memory-safe parsing, bounded command polling, invalid-depth
+handling and retention of fractional factory color coordinates.

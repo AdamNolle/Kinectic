@@ -70,7 +70,7 @@ pub(crate) fn recover(frame: &mut Frame, pixels: &[[u8; 3]]) -> bool {
         || frame.height != HEIGHT
         || frame.depth.len() != PIXELS
         || frame.rgb.len() != PIXELS
-        || pixels.len() != hires::WIDTH * hires::HEIGHT
+        || crate::photos::hd_height(pixels.len()).is_none()
     {
         return false;
     }
@@ -169,7 +169,10 @@ pub(crate) fn recover(frame: &mut Frame, pixels: &[[u8; 3]]) -> bool {
         // center to the center between the original photo's four RGB samples.
         let u = u.clamp(matched_x as f64 - 0.5, matched_x as f64 + 0.5);
         let v = v.clamp(matched_y as f64 - 0.5, matched_y as f64 + 0.5);
-        *uv = [normalize(u, hires::WIDTH), normalize(v, hires::HEIGHT)];
+        *uv = [
+            normalize(u, hires::WIDTH),
+            normalize(v, pixels.len() / hires::WIDTH),
+        ];
         recovered += 1;
     }
     if recovered < MIN_MATCHES {

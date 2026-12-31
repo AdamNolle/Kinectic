@@ -24,6 +24,9 @@ fn label(text: &str) -> RichText {
         .extra_letter_spacing(1.15)
         .color(MUTED)
 }
+fn detail_toggle(ui: &mut Ui, enabled: &mut bool) {
+    ui.checkbox(enabled,"Sharpen projected color").on_hover_text("Improves local contrast on the mesh. Original photos, geometry and measurements stay unchanged.");
+}
 fn note(ui: &mut Ui, t: &str) {
     ui.label(RichText::new(t).size(13.).color(MUTED));
 }
@@ -281,6 +284,7 @@ struct App {
     camera_large: bool,
     color_window: bool,
     photo_zoom: u8,
+    enhance_detail: bool,
     pattern: Pattern,
     route: Vec<Vec2>,
     forward: Vec2,
@@ -405,6 +409,7 @@ impl App {
             camera_large: false,
             color_window: false,
             photo_zoom: 1,
+            enhance_detail: true,
             pattern: Pattern::new(&cc.egui_ctx),
             route: Vec::new(),
             forward: Vec2::new(0., -1.),
@@ -1199,6 +1204,15 @@ impl App {
                         stat(ui, "Preview estimates", self.filled);
                     }
                 }
+                if self.hd {
+                    detail_toggle(ui, &mut self.enhance_detail);
+                }
+                if self.hd {
+                    let mut extra = cam.extra_depth.load(std::sync::atomic::Ordering::Relaxed);
+                    if ui.checkbox(&mut extra,"Fuse between photos").on_hover_text("Use intermediate depth frames from the native driver for geometry. These frames have no photo. Disable if tracking falls behind.").changed(){
+                        cam.extra_depth.store(extra,std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 let mut full = cam.full_preview.load(std::sync::atomic::Ordering::Relaxed);
                 if ui.checkbox(&mut full,"Full detail preview").on_hover_text("Uses the final mesh resolution. Turn off for faster updates in large rooms.").changed(){
                     cam.full_preview.store(full,std::sync::atomic::Ordering::Relaxed);
@@ -1329,7 +1343,11 @@ impl App {
         note(
             ui,
             if self.hd {
-                "1280 × 959 color · about 12 fps. Keep the camera steady."
+                match self.photo.as_ref().map(|t| t.size()[1]) {
+                    Some(960) => "1280 × 960 color · 12 fps. Move slowly for sharper photos.",
+                    Some(959) => "1280 × 959 color · 12 fps. Move slowly for sharper photos.",
+                    _ => "HD color · about 12 fps. Move slowly for sharper photos.",
+                }
             } else {
                 "640 × 480 color · up to 30 fps. Use for handheld movement."
             },
@@ -1337,6 +1355,9 @@ impl App {
 
         rule(ui);
         ui.label(label("Capture settings"));
+        if self.hd {
+            detail_toggle(ui, &mut self.enhance_detail);
+        }
         let changed = ui
             .collapsing("Depth range and framing", |ui| {
                 let before = self.settings;
@@ -1857,6 +1878,9 @@ impl App {
         }
         rule(ui);
         if let Some(p) = self.recent.clone() {
+            if p.pixels.len() > 640 * 480 {
+                detail_toggle(ui, &mut self.enhance_detail);
+            }
             ui.horizontal(|ui| {
                 ui.label(format!("Photo {} projected", p.frame));
                 if ui.small_button("Clear").clicked() {
@@ -2026,6 +2050,7 @@ impl App {
             let scene = || render::Scene {
                 clip_y,
                 overlay: false,
+                detail: self.enhance_detail,
                 photo: if patch.is_some() {
                     None
                 } else {
@@ -2110,6 +2135,7 @@ impl App {
             photo.up = [0., 1., 0.];
             render::Scene {
                 overlay: base,
+                detail: self.enhance_detail,
                 clip_y: f32::MAX,
                 photo: Some(photo),
                 gaps: None,
@@ -2130,7 +2156,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 if !self.error.is_empty() {
                     "Camera unavailable"
-                } else if self.generation == 0 {
+                } else if self.photo.is_none() {
                     "Connecting to Kinect…"
                 } else {
                     "No surface in range"
@@ -2534,7 +2560,7 @@ impl eframe::App for App {
                         ("OFFLINE", LILAC)
                     } else {
                         match self.mode {
-                            Mode::Live if self.generation == 0 => ("CONNECTING", MUTED),
+                            Mode::Live if self.photo.is_none() => ("CONNECTING", MUTED),
                             Mode::Live => ("LIVE", LILAC),
                             Mode::Burst | Mode::Fuse => ("CAPTURING", LILAC),
                             Mode::Finish => ("MESHING", LILAC),
@@ -2554,7 +2580,7 @@ impl eframe::App for App {
                             note(
                                 ui,
                                 &format!(
-                                    "View {:.0} fps   ·   Camera {:.1} fps",
+                                    "View {:.0} fps   ·   Color {:.1} fps",
                                     self.rates.view, self.rates.sensor
                                 ),
                             )

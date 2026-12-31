@@ -5,6 +5,7 @@ pub const WIDTH: usize = 1280;
 // libfreenect parser drops the short final packet as an early end-of-frame,
 // so return only the 959 complete rows that reach the chunk callback.
 pub const HEIGHT: usize = 959;
+pub const COMPLETE_HEIGHT: usize = 960;
 const PACKET_BYTES: usize = 1908;
 const PIXELS: usize = WIDTH * HEIGHT;
 
@@ -31,11 +32,23 @@ impl Packets {
 }
 
 pub(crate) fn demosaic(bayer: &[u8]) -> Vec<[u8; 3]> {
-    let rows = &bayer.as_chunks::<WIDTH>().0[..HEIGHT];
+    demosaic_frame::<WIDTH, HEIGHT>(bayer)
+}
+
+pub(crate) fn demosaic_complete(bayer: &[u8]) -> Vec<[u8; 3]> {
+    demosaic_frame::<WIDTH, COMPLETE_HEIGHT>(bayer)
+}
+
+pub(crate) fn demosaic_standard(bayer: &[u8]) -> Vec<[u8; 3]> {
+    demosaic_frame::<640, 480>(bayer)
+}
+
+fn demosaic_frame<const W: usize, const H: usize>(bayer: &[u8]) -> Vec<[u8; 3]> {
+    let rows = &bayer.as_chunks::<W>().0[..H];
     let mut green = rows.as_flattened().to_vec();
-    for (y, green_row) in green.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
-        let [up, down] = adjacent(y, HEIGHT);
-        let [up_two, down_two] = two_away(y, HEIGHT);
+    for (y, green_row) in green.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+        let [up, down] = adjacent(y, H);
+        let [up_two, down_two] = two_away(y, H);
         let center = &rows[y];
         let (upper, lower) = (&rows[up], &rows[down]);
         let (far_upper, far_lower) = (&rows[up_two], &rows[down_two]);
@@ -52,36 +65,36 @@ pub(crate) fn demosaic(bayer: &[u8]) -> Vec<[u8; 3]> {
             choose_axis(horizontal, vertical)
         };
         let first = 1 - y % 2;
-        let last = WIDTH - 2 + first;
-        let [left, right] = adjacent(first, WIDTH);
-        let [left_two, right_two] = two_away(first, WIDTH);
+        let last = W - 2 + first;
+        let [left, right] = adjacent(first, W);
+        let [left_two, right_two] = two_away(first, W);
         green_row[first] = interpolate(first, left, right, left_two, right_two);
         for x in (first + 2..last).step_by(2) {
             green_row[x] = interpolate(x, x - 1, x + 1, x - 2, x + 2);
         }
-        let [left, right] = adjacent(last, WIDTH);
-        let [left_two, right_two] = two_away(last, WIDTH);
+        let [left, right] = adjacent(last, W);
+        let [left_two, right_two] = two_away(last, W);
         green_row[last] = interpolate(last, left, right, left_two, right_two);
     }
 
-    let green = green.as_chunks::<WIDTH>().0;
-    let mut rgb = Vec::with_capacity(PIXELS);
-    for y in 0..HEIGHT {
-        let [up, down] = adjacent(y, HEIGHT);
+    let green = green.as_chunks::<W>().0;
+    let mut rgb = Vec::with_capacity(W * H);
+    for y in 0..H {
+        let [up, down] = adjacent(y, H);
         let raw_rows = [&rows[up], &rows[y], &rows[down]];
         let green_rows = [&green[up], &green[y], &green[down]];
         if y % 2 == 0 {
-            chroma_row::<true>(raw_rows, green_rows, &mut rgb);
+            chroma_row::<W, true>(raw_rows, green_rows, &mut rgb);
         } else {
-            chroma_row::<false>(raw_rows, green_rows, &mut rgb);
+            chroma_row::<W, false>(raw_rows, green_rows, &mut rgb);
         }
     }
     rgb
 }
 
-fn chroma_row<const RED_ROW: bool>(
-    [upper, center, lower]: [&[u8; WIDTH]; 3],
-    [green_up, green, green_down]: [&[u8; WIDTH]; 3],
+fn chroma_row<const W: usize, const RED_ROW: bool>(
+    [upper, center, lower]: [&[u8; W]; 3],
+    [green_up, green, green_down]: [&[u8; W]; 3],
     rgb: &mut Vec<[u8; 3]>,
 ) {
     let at_green = |x: usize, left: usize, right: usize| {
@@ -120,18 +133,18 @@ fn chroma_row<const RED_ROW: bool>(
     };
     if RED_ROW {
         rgb.push(at_green(0, 1, 1));
-        for x in (1..WIDTH - 1).step_by(2) {
+        for x in (1..W - 1).step_by(2) {
             rgb.push(at_color(x, x - 1, x + 1));
             rgb.push(at_green(x + 1, x, x + 2));
         }
-        rgb.push(at_color(WIDTH - 1, WIDTH - 2, WIDTH - 2));
+        rgb.push(at_color(W - 1, W - 2, W - 2));
     } else {
         rgb.push(at_color(0, 1, 1));
-        for x in (1..WIDTH - 1).step_by(2) {
+        for x in (1..W - 1).step_by(2) {
             rgb.push(at_green(x, x - 1, x + 1));
             rgb.push(at_color(x + 1, x, x + 2));
         }
-        rgb.push(at_green(WIDTH - 1, WIDTH - 2, WIDTH - 2));
+        rgb.push(at_green(W - 1, W - 2, W - 2));
     }
 }
 
@@ -194,7 +207,7 @@ pub(crate) fn sample_registered(rgb: &[[u8; 3]], medium_x: usize, medium_y: usiz
     // The standard RGB mode covers the same image at half resolution.
     // Reuse the final available row at the cropped bottom edge.
     let x = medium_x * 2;
-    let y = (medium_y * 2).min(HEIGHT - 2);
+    let y = (medium_y * 2).min(rgb.len() / WIDTH - 2);
     let top = y * WIDTH + x;
     let pixels = [
         rgb[top],
@@ -241,6 +254,21 @@ mod tests {
         let color = demosaic(&bayer);
         assert!(color.iter().all(|&pixel| pixel == [200, 100, 50]));
         assert_eq!(sample_registered(&color, 639, 479), [200, 100, 50]);
+    }
+
+    #[test]
+    fn processes_complete_hd_and_standard_frames() {
+        let mut bayer = vec![80; WIDTH * COMPLETE_HEIGHT];
+        bayer[WIDTH * HEIGHT..].fill(200);
+        let color = demosaic_complete(&bayer);
+        assert_eq!(color.len(), WIDTH * COMPLETE_HEIGHT);
+        assert_eq!(color[WIDTH * HEIGHT][2], 200);
+        assert_eq!(color[WIDTH * COMPLETE_HEIGHT - 1][1], 200);
+        assert!(sample_registered(&color, 639, 479)[1] > 80);
+        assert_eq!(demosaic(&bayer).len(), WIDTH * HEIGHT);
+        let standard = demosaic_standard(&vec![123; 640 * 480]);
+        assert_eq!(standard.len(), 640 * 480);
+        assert!(standard.iter().all(|&pixel| pixel == [123; 3]));
     }
 
     #[test]

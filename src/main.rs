@@ -16,13 +16,16 @@ pub struct Frame {
     pub cx: f32,
     pub cy: f32,
 }
-fn probe() -> Result<(), String> {
+fn probe(hd: bool) -> Result<(), String> {
     let stop = AtomicBool::new(false);
     let mut count = 0;
     let mut valid = 0;
     let mut rgb = 0;
     let mut started = std::time::Instant::now();
-    freenect::stream(&stop, |f| {
+    let receive = |f: Frame, photo: Vec<[u8; 3]>| {
+        if count == 0 {
+            println!("{} original color pixels", photo.len());
+        }
         if count == 0 {
             println!(
                 "{} x {}, fx={} fy={} cx={} cy={}",
@@ -36,7 +39,12 @@ fn probe() -> Result<(), String> {
         if count == 30 {
             stop.store(true, Ordering::Relaxed);
         }
-    })?;
+    };
+    if hd {
+        freenect::stream_hd(&stop, receive)?
+    } else {
+        freenect::stream_photos(&stop, receive)?
+    }
     println!("{count} frames in {:.2}s after first frame, {valid} valid depth samples and {rgb} nonblack RGB pixels in last frame",started.elapsed().as_secs_f32());
     if valid == 0 || rgb == 0 || count < 30 {
         Err("Incomplete RGB-D stream".into())
@@ -222,7 +230,7 @@ fn verify_stream(hd: bool, seconds: u64, motor: Option<i32>) -> Result<(), Strin
                 live += 1;
                 if seconds == 0 || live % 20 == 1 {
                     println!(
-                        "Live update {live}: {} photos fused, {} preview triangles",
+                        "Live update {live}: {} geometry frames fused, {} preview triangles",
                         preview.accepted,
                         preview.model.indices.len() / 3
                     );
@@ -230,12 +238,7 @@ fn verify_stream(hd: bool, seconds: u64, motor: Option<i32>) -> Result<(), Strin
             }
         }
         if let Some(photo) = camera.picture.lock().unwrap().take() {
-            if photo.len()
-                == if hd {
-                    hires::WIDTH * hires::HEIGHT
-                } else {
-                    640 * 480
-                }
+            if (hd && photos::hd_height(photo.len()).is_some()) || (!hd && photo.len() == 640 * 480)
             {
                 photos += 1;
             }
@@ -351,7 +354,9 @@ fn main() -> Result<(), String> {
         Some("--rebuild-room") if args.len()==4=>replay::rebuild(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
         Some("--recover-sections") if args.len()==4=>replay::recover(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?).map(|_|()),
         Some("--retrack-room") if args.len()==4=>replay::retrack(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
-        Some("--probe") => probe(),
+        Some("--firmware-info") if args.len()==1=>{println!("{}",freenect::firmware_info()?);Ok(())},
+        Some("--device-info") if args.len()==1=>{println!("{}",motor::device_info()?);Ok(())},
+        Some("--probe"|"--probe-hd") => probe(args[0]=="--probe-hd"),
         Some("--tilt") => {
             let angle = if let Some(arg) = args.get(1) {
                 motor::set(arg.parse().map_err(|_| "Use an integer angle")?)?
@@ -397,7 +402,7 @@ fn main() -> Result<(), String> {
         Some("--benchmark") if args.len() == 2 => ui::launch(),
         None => ui::launch(),
         _ => Err(concat!(
-            "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
+            "Usage: kinectic [--device-info | --firmware-info | --probe | --probe-hd | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
             "--stack-color RECORDING VIEW NEW.png | --recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),

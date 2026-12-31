@@ -44,7 +44,7 @@ cargo build --offline --locked --release
 
 To run the rebuilt Windows app, put the pinned `freenect.dll` and `libusb-1.0.dll` from the extracted Windows package next to `target/release/kinectic.exe`. Keep `vcruntime140.dll` alongside them when the system lacks a compatible x64 runtime.
 
-To rebuild the native camera DLL, extract the libfreenect ZIP into `Kinectic/target/` and the libusb Windows archive into `Kinectic/target/usb/` using 7-Zip or a compatible tool. In x64 Visual Studio Developer PowerShell, run the following from the extracted `Kinectic` directory. Use the same pinned release import library and headers as the original build.
+To rebuild the optional OpenKinect camera DLL, extract the libfreenect ZIP into `Kinectic/target/` and the libusb Windows archive into `Kinectic/target/usb/` using 7-Zip or a compatible tool. In x64 Visual Studio Developer PowerShell, run the following from the extracted `Kinectic` directory. Use the same pinned release import library and headers as the original build.
 
 ```powershell
 $usb = (Resolve-Path ./target/usb).Path
@@ -59,6 +59,6 @@ The Windows archive contains the pinned upstream libusb binary. Its matching sou
 
 ## What the camera still needs
 
-On Windows, RGB and depth capture use the inbox Microsoft WinUSB driver and USB stack with the bundled user-mode OpenKinect libfreenect and libusb libraries. The optional setup helper binds WinUSB to the camera interface. Camera capture works independently of the separate Microsoft Kinect SDK driver package.
+On Windows, RGB and depth capture use the inbox Microsoft WinUSB driver and USB stack with the bundled libusb library and the Rust driver built into Kinectic. OpenKinect is the optional compatibility backend. The optional setup helper binds WinUSB to the camera interface. Camera capture works independently of the separate Microsoft Kinect SDK driver package.
 
 Tilt uses a different USB interface. After power loss, Xbox 360 Kinect model 1473 may need the compatible device firmware and interface setup again. The documented test configuration used the Microsoft Kinect SDK v1.8 to load that firmware. A working camera can still capture RGB and depth while tilt is unavailable. See [motor setup](motor.md).

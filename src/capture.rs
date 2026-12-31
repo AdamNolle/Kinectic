@@ -3,7 +3,9 @@ use crate::{
     fusion::{self, Fusion, Model},
     Frame,
 };
+use glam::{Mat3, Quat, Vec3};
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Sender},
@@ -64,6 +66,92 @@ pub struct Update {
     pub center: Option<u16>,
 }
 type Slot<T> = Arc<Mutex<Option<T>>>;
+
+const INPUT_CAPACITY: usize = 4;
+type Input = (Frame, crate::photos::Pixels);
+
+#[derive(Default)]
+struct InputQueue(VecDeque<Input>);
+impl InputQueue {
+    fn push(&mut self, input: Input, keep_intermediate: bool) {
+        if !keep_intermediate {
+            self.0.clear();
+        } else if self.0.len() == INPUT_CAPACITY {
+            if let Some(oldest_depth) = self.0.iter().position(|(_, raw)| raw.is_empty()) {
+                self.0.remove(oldest_depth);
+            } else if input.1.is_empty() {
+                return;
+            } else {
+                self.0.pop_front();
+            }
+        }
+        self.0.push_back(input);
+    }
+
+    fn pop(&mut self) -> Option<Input> {
+        self.0.pop_front()
+    }
+
+    fn discard_auxiliary(&mut self) {
+        self.0.retain(|(_, raw)| !raw.is_empty());
+    }
+
+    fn keep_latest_photo(&mut self) {
+        let latest = self.0.iter().rposition(|(_, raw)| !raw.is_empty());
+        let latest = latest.and_then(|index| self.0.remove(index));
+        self.0.clear();
+        self.0.extend(latest);
+    }
+}
+
+fn suspend_auxiliary(ready: &AtomicBool, input: &Mutex<InputQueue>) {
+    if ready.swap(false, Ordering::Relaxed) {
+        input.lock().unwrap().discard_auxiliary();
+    }
+}
+
+struct ColorReference {
+    frame: Arc<Frame>,
+    pose: (Vec3, Quat),
+}
+impl ColorReference {
+    fn pose(fusion: &Fusion) -> (Vec3, Quat) {
+        let forward = Vec3::from_array(fusion.orientation());
+        let up = Vec3::from_array(fusion.up());
+        let right = forward.cross(up);
+        (
+            Vec3::from_array(fusion.position()),
+            Quat::from_mat3(&Mat3::from_cols(right, up, -forward)).normalize(),
+        )
+    }
+
+    fn seed(&self, fusion: &Fusion, frame: &Frame) -> Option<[f32; 7]> {
+        let seed = crate::motion::estimate(&self.frame, frame)?;
+        Some(rebase_color_seed(seed, self.pose, Self::pose(fusion)))
+    }
+}
+
+fn rebase_color_seed(
+    seed: [f32; 7],
+    (color_pos, color_rot): (Vec3, Quat),
+    (latest_pos, latest_rot): (Vec3, Quat),
+) -> [f32; 7] {
+    let [x, y, z, qx, qy, qz, qw] = seed;
+    let current_from_color = latest_rot.conjugate() * color_rot;
+    let translation =
+        latest_rot.conjugate() * (color_pos - latest_pos) + current_from_color * Vec3::new(x, y, z);
+    let rotation = current_from_color * Quat::from_xyzw(qx, qy, qz, qw);
+    [
+        translation.x,
+        translation.y,
+        translation.z,
+        rotation.x,
+        rotation.y,
+        rotation.z,
+        rotation.w,
+    ]
+}
+
 pub struct Preview {
     pub edges: Arc<Vec<u32>>,
     pub sequence: u64,
@@ -86,6 +174,7 @@ pub struct Camera {
     pub latest: Arc<Mutex<Option<Update>>>,
     pub error: Arc<Mutex<Option<String>>>,
     pub paused: Arc<AtomicBool>,
+    pub extra_depth: Arc<AtomicBool>,
     pub full_preview: Arc<AtomicBool>,
     pub boundaries: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -220,6 +309,10 @@ impl Camera {
         let stop = Arc::new(AtomicBool::new(false));
         let (halt, out, err) = (stop.clone(), latest.clone(), error.clone());
         let paused = Arc::new(AtomicBool::new(false));
+        let extra_depth = Arc::new(AtomicBool::new(
+            std::env::var_os("KINECTIC_EXTRA_DEPTH").is_none_or(|value| value != "0"),
+        ));
+        let use_extra = extra_depth.clone();
         let full_preview = Arc::new(AtomicBool::new(false));
         let fine = full_preview.clone();
         let boundaries = Arc::new(AtomicBool::new(false));
@@ -236,10 +329,14 @@ impl Camera {
         let section_index = section.clone();
         let worker = thread::spawn(move || {
             let mut room = crate::sections::Room::default();
-            let input = Arc::new(Mutex::new(None));
+            let input = Arc::new(Mutex::new(InputQueue::default()));
             let buffer = input.clone();
             let quit = halt.clone();
             let failed = err.clone();
+            let auxiliary_ready = Arc::new(AtomicBool::new(false));
+            let receive_auxiliary = auxiliary_ready.clone();
+            let sensor_extra = use_extra.clone();
+            let sensor_hold = hold.clone();
             let sensor = thread::spawn(move || {
                 if let Some(views) = playback {
                     let start = Instant::now();
@@ -256,7 +353,7 @@ impl Camera {
                                 );
                                 counter.fetch_add(1, Ordering::Relaxed);
                                 *photo.lock().unwrap() = Some(raw.clone());
-                                *buffer.lock().unwrap() = Some((f, raw));
+                                buffer.lock().unwrap().push((f, raw), false);
                             }
                             Err(error) => {
                                 *failed.lock().unwrap() = Some(error);
@@ -278,7 +375,8 @@ impl Camera {
                         if let Ok((target, reply)) = requests.try_recv() {
                             *retry.lock().unwrap() =
                                 Some("Camera paused while the head settles.".into());
-                            buffer.lock().unwrap().take();
+                            receive_auxiliary.store(false, Ordering::Relaxed);
+                            buffer.lock().unwrap().0.clear();
                             let result = crate::motor::set(target);
                             thread::sleep(Duration::from_millis(750));
                             let _ = reply.send(result);
@@ -288,6 +386,18 @@ impl Camera {
                     }
                     let mut healthy_frames = 0;
                     let receive = |f: Frame, rgb: Vec<[u8; 3]>| {
+                        if rgb.is_empty() {
+                            if healthy_frames > 0 && receive_auxiliary.load(Ordering::Relaxed) {
+                                let mut input = buffer.lock().unwrap();
+                                if receive_auxiliary.load(Ordering::Relaxed)
+                                    && sensor_extra.load(Ordering::Relaxed)
+                                    && !sensor_hold.load(Ordering::Relaxed)
+                                {
+                                    input.push((f, Arc::new(rgb)), true);
+                                }
+                            }
+                            return;
+                        }
                         healthy_frames += 1;
                         counter.fetch_add(1, Ordering::Relaxed);
                         retry.lock().unwrap().take();
@@ -295,18 +405,14 @@ impl Camera {
                         if interactive {
                             *photo.lock().unwrap() = Some(raw.clone());
                         }
-                        *buffer.lock().unwrap() = Some((f, raw));
+                        buffer.lock().unwrap().push(
+                            (f, raw),
+                            interactive && hd && sensor_extra.load(Ordering::Relaxed),
+                        );
                     };
-                    #[cfg(windows)]
                     let result = if interactive {
-                        crate::bridge::stream(&pause_usb, hd, receive)
+                        freenect::stream_interactive(&pause_usb, hd, receive)
                     } else if hd {
-                        freenect::stream_hd(&pause_usb, receive)
-                    } else {
-                        freenect::stream_photos(&pause_usb, receive)
-                    };
-                    #[cfg(not(windows))]
-                    let result = if hd {
                         freenect::stream_hd(&pause_usb, receive)
                     } else {
                         freenect::stream_photos(&pause_usb, receive)
@@ -320,6 +426,8 @@ impl Camera {
                         attempt = 0;
                     }
                     if let Err(error) = &result {
+                        receive_auxiliary.store(false, Ordering::Relaxed);
+                        buffer.lock().unwrap().0.clear();
                         if let Some(writer) = monitor.lock().unwrap().as_ref() {
                             writer.stream_error(error);
                         }
@@ -357,7 +465,7 @@ impl Camera {
             let mut mode = Mode::Live;
             let mut sequence = 0;
             let mut fusion = Fusion::new(s.voxel);
-            let mut previous: Option<Arc<crate::Frame>> = None;
+            let mut previous: Option<ColorReference> = None;
             let mut burst = Vec::new();
             let mut burst_start = Instant::now();
             let (mut good, mut rejected) = (0, 0);
@@ -372,6 +480,8 @@ impl Camera {
                     sequence += 1;
                     s = settings;
                     mode = next;
+                    auxiliary_ready.store(false, Ordering::Relaxed);
+                    input.lock().unwrap().keep_latest_photo();
                     burst_start = Instant::now();
                     burst.clear();
                     if matches!(mode, Mode::Fuse | Mode::Live | Mode::Burst) {
@@ -386,6 +496,9 @@ impl Camera {
                         good = 0;
                         rejected = 0;
                     }
+                }
+                if hold.load(Ordering::Relaxed) || !use_extra.load(Ordering::Relaxed) {
+                    suspend_auxiliary(&auxiliary_ready, &input);
                 }
                 if mode == Mode::Finish {
                     if let Some((_, preview)) = mesher.take() {
@@ -430,7 +543,7 @@ impl Camera {
                     thread::sleep(Duration::from_millis(15));
                     continue;
                 }
-                let next = input.lock().unwrap().take();
+                let next = input.lock().unwrap().pop();
                 let Some((mut f, raw)) = next else {
                     if last_frame.elapsed() > Duration::from_secs(7) && !sensor.is_finished() {
                         let mut notice = watchdog.lock().unwrap();
@@ -441,13 +554,20 @@ impl Camera {
                     thread::sleep(Duration::from_millis(3));
                     continue;
                 };
-                last_frame = Instant::now();
-                count += 1;
-                if start.elapsed().as_secs_f32() > 1.0 {
-                    fps = count as f32 / start.elapsed().as_secs_f32();
-                    count = 0;
-                    start = Instant::now();
+                let auxiliary = raw.is_empty();
+                if auxiliary {
+                    if mode != Mode::Fuse
+                        || previous.is_none()
+                        || !auxiliary_ready.load(Ordering::Relaxed)
+                        || hold.load(Ordering::Relaxed)
+                        || !use_extra.load(Ordering::Relaxed)
+                    {
+                        continue;
+                    }
+                } else {
+                    last_frame = Instant::now();
                 }
+                let initial_good = good;
                 let mut distances = [0u16; 121];
                 let mut n = 0;
                 for y in f.height / 2 - 5..=f.height / 2 + 5 {
@@ -481,6 +601,12 @@ impl Camera {
                     process(&mut f, s)
                 } {
                     Err(e) => {
+                        if mode == Mode::Fuse {
+                            suspend_auxiliary(&auxiliary_ready, &input);
+                            if auxiliary {
+                                continue;
+                            }
+                        }
                         message = e;
                         rejected += 1;
                         if mode == Mode::Burst {
@@ -525,11 +651,23 @@ impl Camera {
                                 None
                             }
                         }
-                        Mode::Fuse if hold.load(Ordering::Relaxed) => None,
+                        Mode::Fuse if hold.load(Ordering::Relaxed) => {
+                            suspend_auxiliary(&auxiliary_ready, &input);
+                            if auxiliary {
+                                continue;
+                            }
+                            None
+                        }
                         Mode::Fuse => {
-                            let mut result =
-                                track(&mut fusion, previous.as_deref(), &f, s.near, s.far);
-                            if result.is_err()
+                            let mut result = if auxiliary {
+                                fusion.integrate(&f, s.near, s.far)
+                            } else {
+                                track_with_seed(&mut fusion, &f, s.near, s.far, |volume| {
+                                    previous.as_ref().and_then(|last| last.seed(volume, &f))
+                                })
+                            };
+                            if !auxiliary
+                                && result.is_err()
                                 && previous.is_some()
                                 && room.resume(&mut fusion, &f, s)
                             {
@@ -545,8 +683,18 @@ impl Camera {
                                 Ok(()) => {
                                     room.tracked();
                                     good += 1;
-                                    observation = Some(Arc::new(f));
-                                    previous.clone_from(&observation);
+                                    if !auxiliary {
+                                        let frame = Arc::new(f);
+                                        previous = Some(ColorReference {
+                                            frame: frame.clone(),
+                                            pose: ColorReference::pose(&fusion),
+                                        });
+                                        observation = Some(frame);
+                                        auxiliary_ready.store(
+                                            interactive && hd && use_extra.load(Ordering::Relaxed),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
                                     if interactive
                                         && last_snapshot.elapsed() >= Duration::from_millis(32)
                                         && mesher
@@ -596,6 +744,10 @@ impl Camera {
                                     }
                                 }
                                 Err(e) => {
+                                    suspend_auxiliary(&auxiliary_ready, &input);
+                                    if auxiliary {
+                                        continue;
+                                    }
                                     let current = crate::photos::Photo {
                                         frame: 0,
                                         pixels: raw.clone(),
@@ -644,6 +796,12 @@ impl Camera {
                         _ => None,
                     },
                 };
+                count += usize::from(mode != Mode::Fuse || good > initial_good);
+                if start.elapsed().as_secs_f32() > 1.0 {
+                    fps = count as f32 / start.elapsed().as_secs_f32();
+                    count = 0;
+                    start = Instant::now();
+                }
                 if let Some(observation) =
                     observation.filter(|_| matches!(mode, Mode::Review | Mode::Fuse))
                 {
@@ -713,6 +871,7 @@ impl Camera {
             error,
             stop,
             paused,
+            extra_depth,
             full_preview,
             boundaries,
             thread: Some(worker),
@@ -726,11 +885,23 @@ pub fn track(
     near: u16,
     far: u16,
 ) -> Result<(), String> {
+    track_with_seed(fusion, frame, near, far, |_| {
+        previous.and_then(|last| crate::motion::estimate(last, frame))
+    })
+}
+
+fn track_with_seed(
+    fusion: &mut Fusion,
+    frame: &Frame,
+    near: u16,
+    far: u16,
+    seed: impl FnOnce(&Fusion) -> Option<[f32; 7]>,
+) -> Result<(), String> {
     fusion.integrate(frame, near, far).or_else(|reason| {
         if reason.contains("volume") {
             return Err(reason);
         }
-        let Some(seed) = previous.and_then(|last| crate::motion::estimate(last, frame)) else {
+        let Some(seed) = seed(fusion) else {
             return Err(reason);
         };
         fusion.integrate_seeded(frame, near, far, seed)
@@ -740,6 +911,94 @@ pub fn track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(id: u16, color: bool) -> Input {
+        let rgb = if color { vec![[1, 2, 3]] } else { vec![] };
+        let frame = Frame {
+            color_uv: Vec::new(),
+            width: 1,
+            height: 1,
+            fx: 1.,
+            fy: 1.,
+            cx: 0.,
+            cy: 0.,
+            depth: vec![id],
+            rgb: rgb.clone(),
+        };
+        (frame, Arc::new(rgb))
+    }
+
+    #[test]
+    fn input_queue_prefers_photos_and_drops_the_oldest_auxiliary_frames() {
+        let mut input = InputQueue::default();
+        for (id, color) in [(1, true), (2, false), (3, false), (4, true), (5, true)] {
+            input.push(sample(id, color), true);
+        }
+        assert_eq!(input.0.len(), INPUT_CAPACITY);
+        assert_eq!(
+            input.0.iter().map(|(f, _)| f.depth[0]).collect::<Vec<_>>(),
+            [1, 3, 4, 5]
+        );
+        input.push(sample(6, true), true);
+        input.push(sample(7, false), true);
+        assert_eq!(
+            input.0.iter().map(|(f, _)| f.depth[0]).collect::<Vec<_>>(),
+            [1, 4, 5, 6]
+        );
+        input.push(sample(8, true), false);
+        assert_eq!(input.pop().unwrap().0.depth[0], 8);
+        assert!(input.pop().is_none());
+    }
+
+    #[test]
+    fn suspending_auxiliary_work_keeps_photos_and_discards_intermediate_depth() {
+        let input = Mutex::new(InputQueue::default());
+        let ready = AtomicBool::new(true);
+        {
+            let mut queue = input.lock().unwrap();
+            for (id, color) in [(1, true), (2, false), (3, true), (4, false)] {
+                queue.push(sample(id, color), true);
+            }
+        }
+        suspend_auxiliary(&ready, &input);
+        assert!(!ready.load(Ordering::Relaxed));
+        let mut queue = input.lock().unwrap();
+        assert_eq!(
+            queue.0.iter().map(|(f, _)| f.depth[0]).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        queue.keep_latest_photo();
+        assert_eq!(queue.pop().unwrap().0.depth[0], 3);
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn color_recovery_seed_uses_the_latest_depth_pose() {
+        let first = (Vec3::new(1., 2., 3.), Quat::from_rotation_y(0.35));
+        let latest = (Vec3::new(0.9, 2.1, 3.15), Quat::from_rotation_z(0.18));
+        let color_rotation = Quat::from_rotation_x(-0.27);
+        let seed_translation = Vec3::new(0.05, 0.02, -0.06);
+        let rotated = rebase_color_seed(
+            [
+                seed_translation.x,
+                seed_translation.y,
+                seed_translation.z,
+                color_rotation.x,
+                color_rotation.y,
+                color_rotation.z,
+                color_rotation.w,
+            ],
+            first,
+            latest,
+        );
+        let test_point = Vec3::new(0.1, 0.2, -1.1);
+        let world_from_color = first.0 + first.1 * (seed_translation + color_rotation * test_point);
+        let [x, y, z, qx, qy, qz, qw] = rotated;
+        let world_from_latest = latest.0
+            + latest.1 * (Vec3::new(x, y, z) + Quat::from_xyzw(qx, qy, qz, qw) * test_point);
+        assert!(world_from_color.distance(world_from_latest) < 1e-6);
+    }
+
     #[test]
     fn rejects_moving_edges() {
         let mut frames = Vec::new();

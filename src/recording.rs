@@ -32,7 +32,12 @@ fn decode(folder: &Path, layer: Layer) -> ImageResult {
     let format = (info.color_type, info.bit_depth);
     let depth = layer == Layer::Depth;
     if !(dims == [640, 480]
-        || (layer == Layer::Color && dims == [crate::hires::WIDTH, crate::hires::HEIGHT]))
+        || (layer == Layer::Color
+            && dims[0] == crate::hires::WIDTH
+            && matches!(
+                dims[1],
+                crate::hires::HEIGHT | crate::hires::COMPLETE_HEIGHT
+            )))
         || info.animation_control.is_some()
         || format
             != if depth {
@@ -172,10 +177,10 @@ impl Browser {
                         self.status=stack.save(&path).map_or_else(|e|e,|_|format!("Saved {}",path.display()));
                     }
                 }
-            }else if ui.button("Combine HD frames").on_hover_text("Align up to ten nearby photos. Areas without two supporting views use the center photo. Geometry is unchanged.").clicked(){
+            }else if ui.button("Combine HD frames").on_hover_text("Align up to fourteen nearby photos. Areas without two supporting views use the center photo. Geometry is unchanged.").clicked(){
                 let index=self.index;
-                let start=index.saturating_sub(5);
-                let views=self.views[start..self.views.len().min(index+6)].to_vec();
+                let start=index.saturating_sub(7);
+                let views=self.views[start..self.views.len().min(index+8)].to_vec();
                 let (tx,rx)=mpsc::channel();
                 self.combining=Some((index,rx));
                 std::thread::spawn(move||{let _=tx.send(crate::burst::combine(&views,index-start));});
@@ -216,7 +221,19 @@ impl Browser {
                         let detail=self.combined.as_ref().filter(|_|self.layer==Layer::Color && self.show_combined).map(|(stack,_)|stack.pixels.clone());
                         std::thread::spawn(move||{
                             let _=tx.send(crate::replay::photo(&folder,frame).map(|mut photo|{
-                                if let Some(pixels)=detail {photo.pixels=pixels;}
+                                if let Some(pixels)=detail {
+                            // Anchor pixel (x,y) maps to (2x,2y) in a stack on the common 959-row crop.
+                            let height=crate::photos::size(&photo.pixels)[1];
+                            let f=std::sync::Arc::make_mut(&mut photo.observation);
+                            for uv in &mut f.color_uv {
+                                if *uv==[0;2]{continue;}
+                                let map=|v:u16,source:usize,target:usize| (v as f64*(2*source) as f64-0.5*65535.)/target as f64;
+                                let y=map(uv[1],height,crate::burst::SIZE[1]);
+                                if y>65535. { *uv=[0;2];continue; }
+                                *uv=[map(uv[0],crate::hires::WIDTH,crate::burst::SIZE[0]).round() as u16,y.round() as u16];
+                            }
+                            photo.pixels=pixels;
+                        }
                                 photo
                             }));
                         });

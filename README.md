@@ -26,13 +26,15 @@ Use a Kinect v1 with its **powered USB adapter**. Close any app already using th
 | Platform | Getting started |
 | --- | --- |
 | **Windows x64** | Open a [successful Windows build](https://github.com/AdamNolle/Kinectic/actions/workflows/native.yml?query=branch%3Amain+is%3Asuccess) and download the `Kinectic-Windows-x64` artifact while available. Extract the inner ZIP too. Follow [Windows setup](docs/distribution.md) before launching `kinectic.exe`. |
-| **macOS** | Install `libfreenect` with Homebrew. Follow the [macOS setup](docs/freenect.md#macos) for custom library paths. |
-| **Linux** | Install `libfreenect-dev` on Debian or Ubuntu. Check [USB permissions](docs/freenect.md#linux) if the device is visible but won't open. |
+| **macOS** | Install `libusb` with Homebrew. Follow the [macOS setup](docs/freenect.md#macos) for custom library paths. |
+| **Linux** | Install `libusb-1.0-0` on Debian or Ubuntu. Check [USB permissions](docs/freenect.md#linux) if the device is visible but won't open. |
 | **WSL2** | Keep the camera on Windows. Use the [local bridge](docs/freenect.md#wsl2) with matching Windows and Linux builds. |
 
 Building from source? Windows needs Visual Studio 2022 C++ Build Tools, CMake, Git and either 7-Zip or an LZMA-capable tar. Run `./tools/windows.ps1` from Developer PowerShell. On macOS and Linux, run `cargo build --locked --release` after installing the camera libraries. Launching without arguments starts the camera. Opening a saved PLY starts in review mode.
 
 **Tilt has a separate setup.** The Windows camera helper binds WinUSB to the camera only. Model 1473 may need Microsoft Kinect SDK v1.8 audio firmware again after power loss. See [motor requirements](docs/motor.md).
+
+**Checking your sensor?** Run `kinectic --device-info` to list USB functions. Close the viewer and run `kinectic --firmware-info` to read the camera firmware version. [Check frame delivery](docs/freenect.md#check-capture) with a short in-memory test.
 
 **Keeping a Kinect working offline?** The [preservation guide](docs/preservation.md) shows how to archive a runnable Windows build, the native USB sources and all locked Rust dependencies. It also identifies what the operating system and the tilt controller still need.
 
@@ -45,7 +47,7 @@ Building from source? Windows needs Visual Studio 2022 C++ Build Tools, CMake, G
 | **Room** | Face a corner with furniture. Choose **Start room scan**, move slowly and select **Finish scan**. | Keep the previous view partly in frame. Check the depth map and revisit gaps from another angle. |
 | **Person** | With consent, set the camera at waist height. Start about 2.5 m back and use the timer. | Leave space above the head and below the feet. A front view misses the back. |
 
-For a moving pass, **Smooth motion** gives tracking more frames. For surface detail, **Sharper color** keeps more color samples. Both modes use 640 × 480 depth. The [scanning guide](docs/scanning.md) covers motorized views, lost tracking, material hints and recovering an interrupted recording.
+**Sharper color** captures 1280 × 960 at about 12 fps on the tested Xbox 360 Kinect. Leave **Fuse between photos** on to use the extra depth frames for geometry. **Smooth motion** captures color at 640 × 480 up to 30 fps. Both modes use 640 × 480 depth. The [scanning guide](docs/scanning.md) covers motorized views, lost tracking, material hints and recovering an interrupted recording.
 
 ## Check dimensions before modeling
 
@@ -64,7 +66,7 @@ Include a ruler on the same plane as the feature you care about. Click two widel
 <details>
 <summary><strong>How reconstruction works</strong></summary>
 
-[OpenKinect](https://github.com/OpenKinect/libfreenect/tree/09a1f098040d00e6070c18174904547ec31d2774) handles USB streaming and factory tables. Rust decodes 11-bit disparity, calibrates depth, aligns color and controls tilt through libusb. Windows runs the live camera reader in a separate process so a stalled reader can restart while the mesh stays in memory.
+Kinectic’s [Rust camera driver](src/native) uses libusb to start the streams, read the factory tables and assemble the USB packets. It matches exposures on the device clock, decodes 11-bit disparity and projects color with subpixel coordinates. [OpenKinect](https://github.com/OpenKinect/libfreenect/tree/09a1f098040d00e6070c18174904547ec31d2774) supplies the protocol reference and optional fallback. Windows runs the live camera reader in a separate process so a stalled reader can restart while the mesh stays in memory.
 
 **Lost tracking during a room scan?** Hold the camera steady. With **Keep sections after fast turns** on, Kinectic saves the previous section and starts another when the new view settles. In Review, choose **Next** to inspect each part or **Top view** to look through the ceiling. If you recorded color and depth, you can also [retry tracking offline](docs/scanning.md#recover-more-of-a-room).
 

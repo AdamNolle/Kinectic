@@ -11,8 +11,8 @@ The setup helper selects USB camera device **045e:02ae**. It leaves the motor an
 
 | File | Purpose |
 | --- | --- |
-| `kinectic.exe` | Desktop app, CLI and MCP server |
-| `freenect.dll` | OpenKinect camera transport and factory calibration |
+| `kinectic.exe` | Desktop app, Rust camera driver, CLI and MCP server |
+| `freenect.dll` | Optional OpenKinect fallback for camera capture |
 | `libusb-1.0.dll` | USB transport for camera and tilt |
 | `vcruntime140.dll` | App-local Microsoft Visual C++ x64 runtime |
 | `Set up camera.cmd` and `winusb.exe` | Optional camera setup with the Windows inbox driver |
@@ -39,4 +39,4 @@ The packaging script writes `dist/Kinectic-Windows-x64.zip` and prints its SHA-2
 
 ## macOS and Linux
 
-The Windows ZIP is for Windows x64. Build a native executable and install native libfreenect and libusb for macOS or Linux. Linux may require OpenKinect's udev rules and reconnecting the sensor. Model 1473 tilt has the same device-side firmware requirement after power loss. [Platform setup](freenect.md)
+The Windows ZIP is for Windows x64. Build a native executable and install libusb and optionally libfreenect for macOS or Linux. Linux may require OpenKinect's udev rules and reconnecting the sensor. Model 1473 tilt has the same device-side firmware requirement after power loss. [Platform setup](freenect.md)

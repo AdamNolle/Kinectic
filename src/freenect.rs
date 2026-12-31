@@ -1,4 +1,8 @@
-//! Runtime bindings for the OpenKinect Kinect v1 camera API.
+//! Kinect v1 sensor pipeline with native USB and optional OpenKinect backends.
+
+#[path = "native/mod.rs"]
+mod native;
+pub(crate) use native::firmware_info;
 
 use crate::Frame;
 use libloading::Library;
@@ -531,9 +535,6 @@ fn check(status: c_int, action: &str) -> Result<(), String> {
     ))
 }
 
-pub fn stream(stop: &AtomicBool, mut emit: impl FnMut(Frame)) -> Result<(), String> {
-    stream_photos(stop, |frame, _| emit(frame))
-}
 pub fn stream_photos(
     stop: &AtomicBool,
     emit: impl FnMut(Frame, Vec<[u8; 3]>),
@@ -542,7 +543,7 @@ pub fn stream_photos(
     if crate::bridge::enabled() {
         return crate::bridge::stream(stop, false, emit);
     }
-    stream_mode(stop, emit, false, |_| {}, |_| {})
+    stream_mode(stop, emit, false, false, |_| {}, |_| {})
 }
 
 /// Capture 640×480 depth with registered color and a native high-resolution photo.
@@ -552,7 +553,27 @@ pub fn stream_hd(stop: &AtomicBool, emit: impl FnMut(Frame, Vec<[u8; 3]>)) -> Re
     if crate::bridge::enabled() {
         return crate::bridge::stream(stop, true, emit);
     }
-    stream_mode(stop, emit, true, |_| {}, |_| {})
+    stream_mode(stop, emit, true, false, |_| {}, |_| {})
+}
+
+/// The live pipeline can also use depth observations without a corresponding RGB exposure.
+pub fn stream_interactive(
+    stop: &AtomicBool,
+    hd: bool,
+    emit: impl FnMut(Frame, Vec<[u8; 3]>),
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::bridge::stream_interactive(stop, hd, emit)
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "linux")]
+        if crate::bridge::enabled() {
+            return crate::bridge::stream_interactive(stop, hd, emit);
+        }
+        stream_mode(stop, emit, hd, hd, |_| {}, |_| {})
+    }
 }
 
 pub(crate) enum UsbPhase {
@@ -568,20 +589,61 @@ pub(crate) fn stream_bridge(
     observe: impl FnMut(UsbPhase),
     report_error: impl FnMut(&str),
 ) -> Result<(), String> {
-    stream_mode(stop, emit, hd, observe, report_error)
+    stream_mode(stop, emit, hd, hd, observe, report_error)
 }
 
 fn stream_mode(
     stop: &AtomicBool,
-    emit: impl FnMut(Frame, Vec<[u8; 3]>),
+    mut emit: impl FnMut(Frame, Vec<[u8; 3]>),
     hd: bool,
+    extra_depth: bool,
     mut observe: impl FnMut(UsbPhase),
     mut report_error: impl FnMut(&str),
 ) -> Result<(), String> {
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let api = Api::discover().inspect_err(|error| report_error(error))?;
+    let backend = std::env::var("KINECTIC_DRIVER").unwrap_or_else(|_| {
+        if std::env::var_os("KINECT_FREENECT_LIB").is_some() {
+            "openkinect".into()
+        } else {
+            "auto".into()
+        }
+    });
+    if !matches!(backend.as_str(), "auto" | "native" | "openkinect") {
+        return Err("KINECTIC_DRIVER must be auto, native or openkinect.".into());
+    }
+    let mut startup_error = None;
+    if backend != "openkinect" {
+        let mut received = false;
+        let result = native::stream(
+            stop,
+            hd,
+            extra_depth,
+            &mut |frame, pixels| {
+                received = true;
+                emit(frame, pixels);
+            },
+            &mut observe,
+        );
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) if backend == "auto" && !received && !stop.load(Ordering::Relaxed) => {
+                eprintln!("Native camera could not start. Trying OpenKinect. {error}");
+                startup_error = Some(error);
+            }
+            Err(e) => {
+                report_error(&e);
+                return Err(e);
+            }
+        }
+    }
+    let api = Api::discover()
+        .map_err(|e| match &startup_error {
+            Some(err) => format!("Native camera: {err} OpenKinect: {e}"),
+            None => e,
+        })
+        .inspect_err(|error| report_error(error))?;
     LAST_LOG.with(|log| *log.borrow_mut() = None);
 
     let mut context = ptr::null_mut();
@@ -600,7 +662,13 @@ fn stream_mode(
         video_started: false,
     };
 
-    let result = stream_session(&mut session, stop, emit, hd, &mut observe);
+    let result =
+        stream_session(&mut session, stop, emit, hd, &mut observe).map_err(
+            |e| match startup_error {
+                Some(err) => format!("Native camera: {err} OpenKinect: {e}"),
+                None => e,
+            },
+        );
     if let Err(error) = &result {
         // Native USB transfer cancellation can block after a failure.
         report_error(error);

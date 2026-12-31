@@ -37,6 +37,7 @@ pub struct Renderer {
     gaps_ibo: glow::Buffer,
     rgbd: [glow::Texture; 4],
     observation: Weak<crate::Frame>,
+    photo_pixels: Weak<Vec<[u8; 3]>>,
     generation: u64,
     gaps_generation: Option<(u64, Weak<Vec<u32>>)>,
 }
@@ -82,6 +83,7 @@ impl Renderer {
                 gl.create_texture()?,
             ],
             observation: Weak::new(),
+            photo_pixels: Weak::new(),
             generation: u64::MAX,
             gaps_generation: None,
         })
@@ -100,6 +102,7 @@ impl Renderer {
 pub struct Scene {
     pub clip_y: f32,
     pub overlay: bool,
+    pub detail: bool,
     pub model: Arc<Model>,
     pub photo: Option<crate::photos::Photo>,
     pub gaps: Option<Arc<Vec<u32>>>,
@@ -179,10 +182,12 @@ impl Scene {
         );
         if let Some(p) = projection {
             let f = &p.observation;
-            let upload = !Weak::ptr_eq(&r.observation, &Arc::downgrade(f));
+            let upload = !Weak::ptr_eq(&r.observation, &Arc::downgrade(f))
+                || !Weak::ptr_eq(&r.photo_pixels, &Arc::downgrade(&p.pixels));
             let combined = p.pixels.len() == crate::burst::SIZE.iter().product::<usize>();
             let hd = f.color_uv.len() == 640 * 480
-                && (combined || p.pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT);
+                && (combined || crate::photos::hd_height(p.pixels.len()).is_some());
+            gl.uniform_1_i32(loc("enhance_detail").as_ref(), i32::from(self.detail));
             gl.uniform_1_i32(loc("native_hd").as_ref(), i32::from(hd));
             gl.uniform_1_i32(loc("camera_uv").as_ref(), 2);
             gl.uniform_1_i32(loc("camera_original").as_ref(), 3);
@@ -223,7 +228,10 @@ impl Scene {
                     let (width, height) = if unit == 3 && combined {
                         (crate::burst::SIZE[0] as i32, crate::burst::SIZE[1] as i32)
                     } else if unit == 3 {
-                        (crate::hires::WIDTH as i32, crate::hires::HEIGHT as i32)
+                        (
+                            crate::hires::WIDTH as i32,
+                            (p.pixels.len() / crate::hires::WIDTH) as i32,
+                        )
                     } else {
                         (640, 480)
                     };
@@ -244,6 +252,7 @@ impl Scene {
                 }
             }
             r.observation = Arc::downgrade(f);
+            r.photo_pixels = Arc::downgrade(&p.pixels);
             gl.uniform_1_i32(loc("camera_color").as_ref(), 0);
             gl.uniform_1_i32(loc("camera_depth").as_ref(), 1);
             let view = Mat4::look_to_rh(p.position.into(), p.forward.into(), p.up.into());

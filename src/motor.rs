@@ -56,6 +56,15 @@ struct Descriptor {
     num_configurations: u8,
 }
 
+// The prefix of libusb_config_descriptor through bNumInterfaces.
+#[repr(C)]
+struct ActiveConfiguration {
+    length: u8,
+    descriptor_type: u8,
+    total_length: u16,
+    interface_count: u8,
+}
+
 macro_rules! usb_api {
     ($($name:ident: $signature:ty),+ $(,)?) => {
         struct Usb {
@@ -84,6 +93,10 @@ usb_api! {
     libusb_get_device_list: unsafe extern "system" fn(Context, *mut *mut Device) -> isize,
     libusb_free_device_list: unsafe extern "system" fn(*mut Device, c_int),
     libusb_get_device_descriptor: unsafe extern "system" fn(Device, *mut Descriptor) -> c_int,
+    libusb_get_active_config_descriptor: unsafe extern "system" fn(Device, *mut *const ActiveConfiguration) -> c_int,
+    libusb_free_config_descriptor: unsafe extern "system" fn(*const ActiveConfiguration),
+    libusb_get_bus_number: unsafe extern "system" fn(Device) -> u8,
+    libusb_get_device_address: unsafe extern "system" fn(Device) -> u8,
     libusb_open: unsafe extern "system" fn(Device, *mut Handle) -> c_int,
     libusb_close: unsafe extern "system" fn(Handle),
     libusb_claim_interface: unsafe extern "system" fn(Handle, c_int) -> c_int,
@@ -133,6 +146,117 @@ impl Usb {
         let name = unsafe { CStr::from_ptr((self.libusb_error_name)(code)) };
         Err(format!("{step}: {} ({code})", name.to_string_lossy()))
     }
+
+    fn devices(&self, context: Context) -> Result<DeviceList<'_>, String> {
+        let mut devices = ptr::null_mut();
+        let count = unsafe { (self.libusb_get_device_list)(context, &mut devices) };
+        if count < 0 {
+            self.check(count as c_int, "Enumerate USB devices")?;
+        }
+        Ok(DeviceList {
+            usb: self,
+            devices,
+            count: count as usize,
+        })
+    }
+
+    fn active_interfaces(&self, device: Device) -> Option<u8> {
+        let mut config = ptr::null();
+        let status = unsafe { (self.libusb_get_active_config_descriptor)(device, &mut config) };
+        if status != 0 || config.is_null() {
+            return None;
+        }
+        let count = unsafe { (*config).interface_count };
+        unsafe { (self.libusb_free_config_descriptor)(config) };
+        Some(count)
+    }
+}
+
+struct DeviceList<'a> {
+    usb: &'a Usb,
+    devices: *mut Device,
+    count: usize,
+}
+
+impl DeviceList<'_> {
+    fn descriptors(&self) -> impl Iterator<Item = (Device, Descriptor)> + '_ {
+        (0..self.count).filter_map(|index| {
+            let device = unsafe { *self.devices.add(index) };
+            let mut descriptor = Descriptor::default();
+            let status =
+                unsafe { (self.usb.libusb_get_device_descriptor)(device, &mut descriptor) };
+            (status == 0).then_some((device, descriptor))
+        })
+    }
+}
+
+impl Drop for DeviceList<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.usb.libusb_free_device_list)(self.devices, 1) }
+    }
+}
+
+fn device_label(descriptor: &Descriptor) -> Option<(&'static str, bool)> {
+    match (descriptor.vendor_id, descriptor.product_id) {
+        (0x045e, 0x02ae) => Some(("Xbox 360 Kinect camera", false)),
+        (0x045e, 0x02bf) => Some(("Kinect for Windows v1 camera", false)),
+        (0x045e, 0x02b0) => Some(("Xbox 360 Kinect motor", false)),
+        (0x045e, 0x02ad) => Some(("Xbox 360 Kinect audio", true)),
+        (0x045e, 0x02bb | 0x02be | 0x02c3) => Some(("Kinect audio array control", true)),
+        _ => None,
+    }
+}
+
+fn audio_state(interfaces: Option<u8>) -> &'static str {
+    // OpenKinect distinguishes the audio bootloader from running firmware
+    // using bNumInterfaces in the active USB configuration.
+    match interfaces {
+        Some(2..) => "Audio firmware is active",
+        Some(1) => "Audio is in bootloader mode",
+        _ => "Audio firmware state is unknown",
+    }
+}
+
+/// Report descriptors without opening or claiming a device.
+pub fn device_info() -> Result<String, String> {
+    let usb = Usb::discover()?;
+    let mut context = ptr::null_mut();
+    usb.check(
+        unsafe { (usb.libusb_init)(&mut context) },
+        "Initialize libusb",
+    )?;
+    let report = usb.devices(context).map(|devices| {
+        let mut lines = Vec::new();
+        for (device, descriptor) in devices.descriptors() {
+            let Some((label, audio)) = device_label(&descriptor) else {
+                continue;
+            };
+            let bus = unsafe { (usb.libusb_get_bus_number)(device) };
+            let address = unsafe { (usb.libusb_get_device_address)(device) };
+            let mut line = format!(
+                "USB {bus:03}:{address:03} {:04x}:{:04x} {label}. USB device revision (bcdDevice) 0x{:04x}.",
+                descriptor.vendor_id, descriptor.product_id, descriptor.device_version
+            );
+            if audio {
+                let interfaces = usb.active_interfaces(device);
+                let state = audio_state(interfaces);
+                match interfaces {
+                    Some(n) => line.push_str(&format!(" {state} ({n} active interfaces).")),
+                    None => line.push_str(&format!(" {state} (active configuration unavailable).")),
+                }
+            }
+            lines.push(line);
+        }
+        lines.sort_unstable();
+        if lines.is_empty() {
+            "No Kinect v1 USB functions found.".into()
+        } else {
+            lines.push("Firmware version is unavailable from USB descriptors.".into());
+            lines.join("\n")
+        }
+    });
+    unsafe { (usb.libusb_exit)(context) };
+    report
 }
 
 #[derive(Clone, Copy)]
@@ -180,20 +304,12 @@ impl Connection {
             next_tag: 0,
         };
         let usb = &connection.usb;
-        let mut devices = ptr::null_mut();
-        let count = unsafe { (usb.libusb_get_device_list)(context, &mut devices) };
-        if count < 0 {
-            usb.check(count as c_int, "Enumerate USB devices")?;
-        }
+        let devices = usb.devices(context)?;
 
         let mut matches = Vec::new();
-        for index in 0..count as usize {
-            let device = unsafe { *devices.add(index) };
-            let mut descriptor = Descriptor::default();
-            if unsafe { (usb.libusb_get_device_descriptor)(device, &mut descriptor) } == 0 {
-                if let Some(protocol) = Protocol::detect(&descriptor) {
-                    matches.push((device, protocol, descriptor.product_id));
-                }
+        for (device, descriptor) in devices.descriptors() {
+            if let Some(protocol) = Protocol::detect(&descriptor) {
+                matches.push((device, protocol, descriptor.product_id));
             }
         }
         // The selected device must be opened while the list owns its device reference.
@@ -209,7 +325,7 @@ impl Connection {
             [] => Err(MISSING.into()),
             _ => Err("Multiple Kinect tilt controllers found. Connect one Kinect.".into()),
         };
-        unsafe { (usb.libusb_free_device_list)(devices, 1) };
+        drop(devices);
         open_result?;
 
         usb.check(
@@ -455,6 +571,38 @@ pub fn set(degrees: i32) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_report_distinguishes_audio_states_and_excludes_kinect_v2() {
+        for (product_id, audio) in [
+            (0x02ad, true),
+            (0x02ae, false),
+            (0x02b0, false),
+            (0x02bb, true),
+            (0x02be, true),
+            (0x02bf, false),
+            (0x02c3, true),
+        ] {
+            let descriptor = Descriptor {
+                vendor_id: 0x045e,
+                product_id,
+                ..Default::default()
+            };
+            assert_eq!(device_label(&descriptor).unwrap().1, audio);
+        }
+        assert!(device_label(&Descriptor {
+            vendor_id: 0x045e,
+            product_id: 0x02d9,
+            ..Default::default()
+        })
+        .is_none());
+        assert!(audio_state(Some(1)).contains("bootloader"));
+        assert!(audio_state(Some(2)).ends_with("active"));
+        assert!(audio_state(Some(3)).ends_with("active"));
+        assert!(audio_state(Some(0)).ends_with("unknown"));
+        assert!(audio_state(None).ends_with("unknown"));
+    }
+
     #[test]
     fn only_known_controllers_match() {
         for (product_id, ok) in [
