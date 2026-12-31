@@ -389,6 +389,7 @@ impl App {
         self.fps = 0.;
         self.center = None;
         self.cam.take();
+        self.motor_msg.clear();
         self.photo = None;
         self.cam = Some(Camera::interactive(self.settings, self.hd));
         self.sequence = 0;
@@ -520,10 +521,17 @@ impl App {
         }
         if let Some(rx) = &self.motor {
             ctx.request_repaint_after(Duration::from_millis(100));
-            if let Ok(reply) = rx.try_recv() {
+            let reply = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Motor check stopped. Retry Read.".into()))
+                }
+            };
+            if let Some(reply) = reply {
                 self.motor_msg = match reply {
                     Ok(d) => {
-                        self.tilt = d.round() as i32;
+                        self.tilt = (d.round() as i32).clamp(-25, 25);
                         format!("Measured {d:.1}°")
                     }
                     Err(e) => e,
@@ -533,9 +541,16 @@ impl App {
         }
         if let Some(rx) = &self.writing {
             ctx.request_repaint_after(Duration::from_millis(80));
-            if let Ok(res) = rx.try_recv() {
-                self.notice = res.unwrap_or_else(|e| e);
-                self.writing = None;
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.notice = res.unwrap_or_else(|e| e);
+                    self.writing = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.notice = "Photo export ended unexpectedly. Please retry.".into();
+                    self.writing = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.request {
@@ -592,6 +607,10 @@ impl App {
         }
         if !self.error.is_empty() {
             ui.colored_label(LILAC, &self.error);
+            if self.mode == Mode::Live {
+                note(ui,"Check the power adapter and close other Kinect apps. On Windows, use Set up camera.cmd from the extracted folder.");
+                self.motor_panel(ui);
+            }
             if self.mode == Mode::Fuse && self.good > 0 && action(ui, "Finish partial scan", true) {
                 self.command(Mode::Finish)
             }
@@ -745,6 +764,8 @@ impl App {
             }
         });
         ui.checkbox(&mut self.delay, "5 second timer");
+        rule(ui);
+        self.motor_panel(ui);
         if !self.tracking.is_empty() {
             ui.colored_label(LILAC, &self.tracking);
         }
@@ -813,34 +834,57 @@ impl App {
             if self.settings!=before{self.command(Mode::Live)}
             note(ui,"Smaller voxels add mesh detail and use more memory. Sensor accuracy varies with distance.");
         });
-        ui.collapsing("Motor tilt", |ui| {
-            ui.spacing_mut().slider_width = 86.;
-            ui.add_enabled_ui(self.motor.is_none(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(Slider::new(&mut self.tilt, -25..=25).suffix("°"));
-                    let read = ui.button("Read").clicked();
-                    let set = ui.button("Move").clicked();
-                    if read || set {
-                        let angle = self.tilt;
-                        let (tx, rx) = mpsc::channel();
-                        self.motor = Some(rx);
-                        self.motor_msg = "Checking angle…".into();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(if read {
-                                crate::motor::read()
-                            } else {
-                                crate::motor::set(angle)
-                            });
-                        });
-                    }
-                });
+    }
+    fn tilt_command(&mut self, target: Option<i32>) {
+        if self.motor.is_some() || self.mode != Mode::Live || self.timer.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.motor = Some(rx);
+        self.motor_msg = match target {
+            Some(d) => format!("Moving to {d}°…"),
+            None => "Checking angle…".into(),
+        };
+        std::thread::spawn(move || {
+            let _ = tx.send(match target {
+                None => crate::motor::read(),
+                Some(d) => crate::motor::set(d),
             });
-            if !self.motor_msg.is_empty() {
-                note(ui, &self.motor_msg)
-            }
         });
     }
-
+    fn motor_panel(&mut self, ui: &mut Ui) {
+        if self.motor_msg.is_empty() && self.motor.is_none() {
+            self.tilt_command(None);
+        }
+        ui.horizontal(|ui| {
+            ui.label(label("Motor tilt"));
+            if self.motor.is_some() {
+                ui.spinner();
+            }
+            if self.motor_msg.len() < 38 {
+                ui.label(RichText::new(&self.motor_msg).color(LILAC).size(13.));
+            }
+        });
+        if self.motor_msg.len() >= 38 {
+            note(ui, &self.motor_msg);
+        }
+        ui.add_enabled_ui(self.motor.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().slider_width = 96.;
+                ui.add(Slider::new(&mut self.tilt, -25..=25).suffix("°"))
+                    .on_hover_text("Target angle. Choose Move when the sensor is clear.");
+                if ui.button("Move").clicked() {
+                    self.tilt_command(Some(self.tilt));
+                }
+                if ui.button("Level").on_hover_text("Move to 0°").clicked() {
+                    self.tilt_command(Some(0));
+                }
+                if ui.button("Read").clicked() {
+                    self.tilt_command(None);
+                }
+            });
+        });
+    }
     fn metrics(&self) -> String {
         let d = (self.bounds[1] - self.bounds[0]) * 1000.;
         let mut t=format!("Kinect v1 observed surface, {} vertices, {} triangles. Axis-aligned visible extents in millimeters X {:.1}, Y {:.1}, Z {:.1}. Missing surfaces, motion and sensor noise can affect dimensions.",self.model.vertices.len(),self.model.indices.len()/3,d.x,d.y,d.z);

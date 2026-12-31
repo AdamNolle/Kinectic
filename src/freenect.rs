@@ -153,7 +153,13 @@ impl Api {
 
         let mut errors = Vec::new();
         for path in LIBRARIES {
-            match unsafe { Self::load(Path::new(path)) } {
+            #[cfg(windows)]
+            let file = std::env::current_exe()
+                .map_err(|e| e.to_string())?
+                .with_file_name(path);
+            #[cfg(not(windows))]
+            let file = Path::new(path);
+            match unsafe { Self::load(file.as_ref()) } {
                 Ok(api) => return Ok(api),
                 Err(error) => errors.push(format!("{path}: {error}")),
             }

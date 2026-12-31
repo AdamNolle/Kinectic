@@ -2,7 +2,7 @@
 
 use libloading::Library;
 use std::ffi::{c_int, c_uint, c_void, CStr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
 use std::sync::Mutex;
 use std::thread;
@@ -106,7 +106,11 @@ impl Usb {
                 );
             }
         }
-        paths.extend(LIBRARIES.iter().map(PathBuf::from));
+        #[cfg(not(windows))]
+        paths.extend(LIBRARIES.iter().map(std::path::PathBuf::from));
+        if paths.is_empty() {
+            return Err("Missing libusb-1.0.dll. Extract the complete Kinectic ZIP.".into());
+        }
         let mut errors = Vec::new();
         for path in paths {
             match Self::load(&path) {
@@ -423,4 +427,42 @@ pub fn set(degrees: i32) -> Result<f32, String> {
     Err(format!(
         "Kinect tilt did not settle at {degrees}°. Last measured angle was {last_angle:.1}°."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_known_controllers_match() {
+        for (product_id, ok) in [
+            (0x02ae, false),
+            (0x02b0, true),
+            (0x02bb, true),
+            (0x02be, true),
+            (0x02c3, true),
+        ] {
+            let d = Descriptor {
+                vendor_id: 0x045e,
+                product_id,
+                ..Default::default()
+            };
+            assert_eq!(Protocol::detect(&d).is_some(), ok);
+            assert!(Protocol::detect(&Descriptor {
+                vendor_id: 0xffff,
+                ..d
+            })
+            .is_none());
+        }
+    }
+    #[test]
+    fn moving_and_off_target_feedback_not_accepted() {
+        let mut state = Feedback {
+            angle: 1.,
+            moving: true,
+        };
+        assert!(!state.matches(0));
+        state.moving = false;
+        assert!(state.matches(0));
+        assert!(!state.matches(3));
+    }
 }
