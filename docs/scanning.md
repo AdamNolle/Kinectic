@@ -13,7 +13,11 @@ The HD stream on the tested unit supplies 960 Bayer rows. The USB parser leaves 
 
 Click **Full size** in the camera view or under **Original photos**. Use 1× to inspect native pixels. The 2× and 4× views magnify the photo on screen. Zoom leaves the saved files, depth and measurements unchanged.
 
-The GPU projects the latest tracked photo onto visible geometry and checks the depth before applying color. A background worker refreshes the mesh up to about seven times per second. Clear **Full detail preview** for a faster preview of a large room. The final extraction still uses the selected scan resolution.
+**View** shows how often the app redraws. **Camera** counts incoming color and depth pairs. During a scan, **Processing** counts pairs handled by the tracker, **Fused** counts verified contributions and **Whole mesh** counts completed redraws of the accumulated surface.
+
+**Show live depth** adds a temporary surface between whole-mesh updates. The GPU checks depth when projecting color. If tracking slips for several frames, **Live depth only** shows the current camera view in isolation. Clear **Show live depth** to inspect the last verified mesh. Return to the last tracked view to resume fusion.
+
+The default preview samples the volume at twice the voxel spacing. **Full detail preview** uses the final spacing and may refresh more slowly. Both settings use the full selected resolution when you finish.
 
 ## Move through a room
 
@@ -86,3 +90,16 @@ kinectic --benchmark room.ply
 The tilt command without an angle reads feedback. The benchmark rotates a saved model for seven seconds and measures redraws after a one-second warmup.
 
 [Back to Kinectic](../README.md)
+
+## Recover more of a room
+
+When a pan leaves too little overlap, keep **Record color and depth** on. Finish the scan and save the current PLY. In Review, choose **Recover room sections**. The app uses the saved depth and aligned color to retry tracking and starts another mesh at a persistent break. Choose **Compare** to see the largest section first. Each PLY has its own origin. Measure within a section until you have verified a common reference.
+
+The same operation is available from the command line. Use a new directory and enter the voxel spacing in millimeters.
+
+```text
+kinectic --recover-sections Recording-123456 Sections 10
+kinectic --benchmark-scan Recording-123456 1
+```
+
+The recovery folder includes a JSON manifest with poses by section and skipped views. The benchmark replays 120 saved depth and aligned-color pairs at a target of 12 per second from a one-based starting view. It exercises the tracker, live surface and viewport without opening the camera. USB transfer, HD decoding and archive writing are outside this test.

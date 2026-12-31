@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Sender},
         Arc, Mutex,
     },
@@ -69,6 +69,7 @@ pub struct Preview {
 }
 type TiltRequest = (i32, Sender<Result<f32, String>>);
 pub struct Camera {
+    pub received: Arc<AtomicUsize>,
     tilt: Sender<TiltRequest>,
     interrupt: Arc<AtomicBool>,
     pub archive: Slot<crate::archive::Archive>,
@@ -182,12 +183,20 @@ impl Camera {
         }
     }
     pub fn start(initial: Settings, hd: bool) -> Self {
-        Self::create(initial, false, hd)
+        Self::create(initial, false, hd, None)
     }
     pub fn interactive(initial: Settings, hd: bool) -> Self {
-        Self::create(initial, true, hd)
+        Self::create(initial, true, hd, None)
     }
-    fn create(initial: Settings, interactive: bool, hd: bool) -> Self {
+    pub fn playback(initial: Settings, views: Vec<std::path::PathBuf>) -> Self {
+        Self::create(initial, true, false, Some(views))
+    }
+    fn create(
+        initial: Settings,
+        interactive: bool,
+        hd: bool,
+        playback: Option<Vec<std::path::PathBuf>>,
+    ) -> Self {
         let archive: Slot<crate::archive::Archive> = Arc::default();
         let recorder = archive.clone();
         let monitor = archive.clone();
@@ -206,7 +215,7 @@ impl Camera {
         let stop = Arc::new(AtomicBool::new(false));
         let (halt, out, err) = (stop.clone(), latest.clone(), error.clone());
         let paused = Arc::new(AtomicBool::new(false));
-        let full_preview = Arc::new(AtomicBool::new(hd && interactive));
+        let full_preview = Arc::new(AtomicBool::new(false));
         let fine = full_preview.clone();
         let boundaries = Arc::new(AtomicBool::new(false));
         let outline = boundaries.clone();
@@ -214,12 +223,39 @@ impl Camera {
         let (tilt, requests) = mpsc::channel::<TiltRequest>();
         let interrupt = Arc::new(AtomicBool::new(false));
         let pause_usb = interrupt.clone();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
         let worker = thread::spawn(move || {
             let input = Arc::new(Mutex::new(None));
             let buffer = input.clone();
             let quit = halt.clone();
             let failed = err.clone();
             let sensor = thread::spawn(move || {
+                if let Some(views) = playback {
+                    let start = Instant::now();
+                    for (index, view) in views.iter().enumerate() {
+                        if quit.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match crate::replay::playback_frame(view) {
+                            Ok(f) => {
+                                let raw = Arc::new(f.rgb.clone());
+                                thread::sleep(
+                                    (start + Duration::from_secs_f64(index as f64 / 12.))
+                                        .saturating_duration_since(Instant::now()),
+                                );
+                                counter.fetch_add(1, Ordering::Relaxed);
+                                *photo.lock().unwrap() = Some(raw.clone());
+                                *buffer.lock().unwrap() = Some((f, raw));
+                            }
+                            Err(error) => {
+                                *failed.lock().unwrap() = Some(error);
+                                return;
+                            }
+                        }
+                    }
+                    return;
+                }
                 let mut attempt = 0;
                 loop {
                     if quit.load(Ordering::SeqCst) {
@@ -243,6 +279,7 @@ impl Camera {
                     let mut healthy_frames = 0;
                     let receive = |f: Frame, rgb: Vec<[u8; 3]>| {
                         healthy_frames += 1;
+                        counter.fetch_add(1, Ordering::Relaxed);
                         retry.lock().unwrap().take();
                         let raw = Arc::new(rgb);
                         if interactive {
@@ -310,6 +347,7 @@ impl Camera {
             let mut mode = Mode::Live;
             let mut sequence = 0;
             let mut fusion = Fusion::new(s.voxel);
+            let mut previous: Option<Arc<crate::Frame>> = None;
             let mut burst = Vec::new();
             let mut burst_start = Instant::now();
             let (mut good, mut rejected) = (0, 0);
@@ -328,6 +366,7 @@ impl Camera {
                     burst.clear();
                     if matches!(mode, Mode::Fuse | Mode::Live | Mode::Burst) {
                         fusion = Fusion::new(s.voxel);
+                        previous = None;
                         good = 0;
                         rejected = 0;
                     }
@@ -470,14 +509,13 @@ impl Camera {
                             }
                             Mode::Fuse if hold.load(Ordering::Relaxed) => None,
                             Mode::Fuse => {
-                                match fusion.integrate(&f, s.near, s.far) {
+                                match track(&mut fusion, previous.as_deref(), &f, s.near, s.far) {
                                     Ok(()) => {
                                         good += 1;
-                                        if interactive || hd {
-                                            observation = Some(Arc::new(f));
-                                        }
+                                        observation = Some(Arc::new(f));
+                                        previous.clone_from(&observation);
                                         if interactive
-                                            && last_snapshot.elapsed() >= Duration::from_millis(140)
+                                            && last_snapshot.elapsed() >= Duration::from_millis(32)
                                             && mesher
                                                 .as_ref()
                                                 .is_none_or(|(_, task)| task.is_finished())
@@ -496,9 +534,11 @@ impl Camera {
                                                         || detail_setting.load(Ordering::Relaxed)
                                                             != detailed
                                                 };
-                                                let Some(model) =
-                                                    volume.preview_model(detailed, obsolete)
-                                                else {
+                                                let Some(model) = volume.display_model(
+                                                    detailed,
+                                                    edges_requested,
+                                                    obsolete,
+                                                ) else {
                                                     return;
                                                 };
                                                 if model.indices.is_empty() || obsolete() {
@@ -523,18 +563,19 @@ impl Camera {
                                         }
                                     }
                                     Err(e) => {
+                                        let current = crate::photos::Photo {
+                                            frame: 0,
+                                            pixels: raw.clone(),
+                                            observation: Arc::new(f),
+                                            position: [0.; 3],
+                                            forward: [0., 0., -1.],
+                                            up: [0., 1., 0.],
+                                        };
                                         if let Some(writer) = recorder.lock().unwrap().as_mut() {
-                                            writer.submit_untracked(
-                                                crate::photos::Photo {
-                                                    frame: 0,
-                                                    pixels: raw.clone(),
-                                                    observation: Arc::new(f),
-                                                    position: [0.; 3],
-                                                    forward: [0.; 3],
-                                                    up: [0.; 3],
-                                                },
-                                                e.clone(),
-                                            );
+                                            writer.submit_untracked(current.clone(), e.clone());
+                                        }
+                                        if interactive {
+                                            live_color = Some(current);
                                         }
                                         rejected += 1;
                                         message = e;
@@ -622,6 +663,7 @@ impl Camera {
             }
         });
         Self {
+            received,
             tilt,
             interrupt,
             archive,
@@ -640,6 +682,24 @@ impl Camera {
         }
     }
 }
+pub fn track(
+    fusion: &mut Fusion,
+    previous: Option<&crate::Frame>,
+    frame: &crate::Frame,
+    near: u16,
+    far: u16,
+) -> Result<(), String> {
+    fusion.integrate(frame, near, far).or_else(|reason| {
+        if reason.contains("volume") {
+            return Err(reason);
+        }
+        let Some(seed) = previous.and_then(|last| crate::motion::estimate(last, frame)) else {
+            return Err(reason);
+        };
+        fusion.integrate_seeded(frame, near, far, seed)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

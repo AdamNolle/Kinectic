@@ -186,18 +186,72 @@ pub fn launch() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 type Reply = Receiver<Result<String, String>>;
+
+struct Rates {
+    since: Instant,
+    draws: usize,
+    meshes: usize,
+    last_good: usize,
+    view: f32,
+    sensor: f32,
+    fused: f32,
+    mesh: f32,
+}
+impl Rates {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            draws: 0,
+            meshes: 0,
+            last_good: 0,
+            view: 0.,
+            sensor: 0.,
+            fused: 0.,
+            mesh: 0.,
+        }
+    }
+    fn update(&mut self, c: &Camera, good: usize) {
+        self.draws += 1;
+        let elapsed = self.since.elapsed().as_secs_f32();
+        if elapsed >= 1. {
+            self.view = self.draws as f32 / elapsed;
+            self.sensor = c.received.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / elapsed;
+            self.fused = good.saturating_sub(self.last_good) as f32 / elapsed;
+            self.mesh = self.meshes as f32 / elapsed;
+            self.last_good = good;
+            self.since = Instant::now();
+            self.draws = 0;
+            self.meshes = 0;
+        }
+    }
+}
+struct Surface {
+    model: Arc<Model>,
+    photo: crate::photos::Photo,
+}
 struct App {
+    rates: Rates,
+    surface: Option<Surface>,
+    surface_id: u64,
+    surface_renderer: Arc<Mutex<Renderer>>,
+    lost: usize,
+    show_live: bool,
+
     map: Option<crate::coverage::Map>,
     show_gaps: bool,
     inspect_gaps: bool,
     edge_job: Option<Receiver<Arc<Vec<u32>>>>,
     gaps: Option<Arc<Vec<u32>>>,
     benchmark: Option<(Instant, usize)>,
+    playback: Option<(Instant, usize, usize)>,
     hd: bool,
     record_views: bool,
     recording: Option<PathBuf>,
     source_views: Option<crate::recording::Browser>,
     finished_folder: Option<PathBuf>,
+    recovery: Option<Receiver<Result<Vec<PathBuf>, String>>>,
+    recovered: Vec<PathBuf>,
+
     recent: Option<crate::photos::Photo>,
     originals: Vec<crate::photos::Photo>,
     selected_photo: usize,
@@ -273,6 +327,7 @@ impl App {
         let renderer = Arc::new(Mutex::new(unsafe { Renderer::new(gl)? }));
         let settings = preset("room")?;
         let command = std::env::args_os().nth(1).unwrap_or_default();
+        let simulation = command == "--benchmark-scan";
         let from_recording = command == "--review-recording";
         let first = if from_recording { 3 } else { 2 };
         let path = std::env::args_os().nth(first).map(PathBuf::from);
@@ -287,17 +342,26 @@ impl App {
             None
         };
         let mut app = Self {
+            rates: Rates::new(),
+            surface: None,
+            surface_id: 0,
+            lost: 0,
+            show_live: true,
+            surface_renderer: Arc::new(Mutex::new(unsafe { Renderer::new(gl)? })),
             map: None,
             show_gaps: false,
             inspect_gaps: false,
             edge_job: None,
             gaps: None,
             benchmark: None,
+            playback: None,
             hd: true,
             record_views: false,
             recording: None,
             source_views,
             finished_folder: None,
+            recovery: None,
+            recovered: Vec::new(),
             recent: None,
             originals: vec![],
             selected_photo: 0,
@@ -368,7 +432,26 @@ impl App {
             confirm: false,
             format: 0,
         };
-        if let Some(p) = path {
+        if simulation {
+            let folder = path.ok_or("Missing recording path")?;
+            let start = std::env::args()
+                .nth(3)
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+                .ok_or("Choose a start view from 1")?;
+            let views: Vec<_> = crate::replay::view_directories(&folder)?
+                .into_iter()
+                .skip(start)
+                .take(120)
+                .collect();
+            if views.len() != 120 {
+                return Err("Benchmark requires 120 views from the starting position.".into());
+            }
+            app.scan_set.clear();
+            app.cam = Some(Camera::playback(settings, views));
+            app.playback = Some((Instant::now(), 0, 0));
+            app.command(Mode::Fuse);
+        } else if let Some(p) = path {
             let m = export::load(&p).map_err(|e| e.to_string())?;
             if m.vertices.is_empty() {
                 return Err("Empty mesh".into());
@@ -413,6 +496,16 @@ impl App {
         }
         if matches!(m, Mode::Live | Mode::Burst | Mode::Fuse) {
             self.shown = 0;
+            self.rates = Rates::new();
+            if let Some(c) = &self.cam {
+                c.received.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.surface = None;
+            self.lost = 0;
+            if m == Mode::Fuse {
+                self.model = Arc::default();
+                self.generation += 1;
+            }
             self.follow = true;
             self.auto_angle = true;
             self.revisits = 0;
@@ -468,6 +561,7 @@ impl App {
         self.scan_set.clear();
         self.finished_folder = None;
         self.source_views = None;
+        self.recovered.clear();
         self.edge_job = None;
         self.confirm = false;
         self.points.clear();
@@ -493,6 +587,7 @@ impl App {
     }
     fn review(&mut self, m: Model) {
         self.finish_recording();
+        self.surface = None;
         self.recent = None;
         self.edge_job = None;
         self.mode = Mode::Review;
@@ -533,7 +628,16 @@ impl App {
         if let Some(c) = &self.cam {
             c.boundaries
                 .store(self.show_gaps, std::sync::atomic::Ordering::Relaxed);
-            ctx.request_repaint_after(Duration::from_millis(16));
+            self.rates.update(c, self.good);
+            if self.paused || !self.error.is_empty() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                ctx.request_repaint();
+            }
+            let mut fresh = None;
+            if !self.show_live {
+                self.surface = None;
+            }
             let raw = c.picture.lock().unwrap().take();
             if let Some(raw) = raw {
                 let image =
@@ -563,7 +667,9 @@ impl App {
                         }
                     }
                     if self.mode == Mode::Fuse {
+                        fresh = Some(p.clone());
                         self.recent = Some(p.clone());
+                        self.lost = 0;
                     }
                     p.retain(&mut self.originals);
                 }
@@ -584,6 +690,7 @@ impl App {
                         );
                     }
                     self.generation += 1;
+                    self.rates.meshes += 1;
                     self.shown = part.accepted;
                     self.gaps = Some(part.edges);
                     self.model = Arc::new(part.model);
@@ -613,6 +720,10 @@ impl App {
                 if u.mode == Mode::Live {
                     self.gaps = u.live_edges;
                     self.recent = u.live_color;
+                } else if u.mode == Mode::Fuse && !self.paused && !u.message.is_empty() {
+                    self.lost += 1;
+                    fresh = u.live_color;
+                    self.surface = None;
                 }
                 if matches!(u.mode, Mode::Live | Mode::Fuse) {
                     self.valid_fraction = u.coverage;
@@ -644,6 +755,18 @@ impl App {
                     }
                 }
             }
+            if let Some(photo) = fresh.filter(|_| self.mode == Mode::Fuse && self.show_live) {
+                self.surface_id += 1;
+                let model = crate::fusion::live_surface(
+                    &photo.observation,
+                    self.settings.near,
+                    self.settings.far,
+                );
+                self.surface = Some(Surface {
+                    model: Arc::new(model),
+                    photo,
+                });
+            }
         }
         if let Some(rx) = &self.motor {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -664,6 +787,29 @@ impl App {
                     Err(e) => e,
                 };
                 self.motor = None;
+            }
+        }
+        if let Some(rx) = &self.recovery {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            match rx.try_recv() {
+                Ok(Ok(paths)) => {
+                    self.notice = format!(
+                        "Saved {} meshes in {}.",
+                        paths.len(),
+                        paths[0].parent().unwrap().display()
+                    );
+                    self.recovered = paths;
+                    self.recovery = None;
+                }
+                Ok(Err(e)) => {
+                    self.notice = e;
+                    self.recovery = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.notice = "Section recovery stopped.".into();
+                    self.recovery = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.writing {
@@ -850,6 +996,9 @@ impl App {
                 note(ui, "Match the last camera angle before resuming.")
             } else if !self.tracking.is_empty() {
                 ui.colored_label(LILAC, &self.tracking);
+                if self.lost >= 2 && self.profile == 1 && self.recording.is_some() {
+                    note(ui,"Keep scanning to record separate views. After finishing, choose Recover room sections in Review.");
+                }
             } else {
                 note(
                     ui,
@@ -861,6 +1010,7 @@ impl App {
                 self.motor_panel(ui);
             });
             if let Some(cam) = &self.cam {
+                ui.checkbox(&mut self.show_live,"Show live depth").on_hover_text("Updates between whole-mesh rebuilds. If tracking is lost, live depth is shown separately and is excluded from the saved mesh.");
                 let mut full = cam.full_preview.load(std::sync::atomic::Ordering::Relaxed);
                 if ui.checkbox(&mut full,"Full detail preview").on_hover_text("Uses the final mesh resolution. Turn off for faster updates in large rooms.").changed(){
                     cam.full_preview.store(full,std::sync::atomic::Ordering::Relaxed);
@@ -873,6 +1023,13 @@ impl App {
             if let Some(map) = &self.map {
                 map.draw(ui);
             }
+            stat(ui, "Processing", format!("{:.1} fps", self.fps));
+            stat(ui, "Fused", format!("{:.1} fps", self.rates.fused));
+            stat(
+                ui,
+                "Whole mesh",
+                format!("{:.1} updates/s", self.rates.mesh),
+            );
             stat(ui, "Frames fused", self.good);
             stat(ui, "Frames skipped", self.rejected);
             stat(ui, "Confirmed returns", self.revisits);
@@ -1232,6 +1389,50 @@ impl App {
         }
         if let Some(browser) = self.source_views.as_mut() {
             browser.panel(ui);
+            if self.recovery.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Recovering room sections…");
+                });
+            } else if self.recovered.is_empty() {
+                if ui.button("Recover room sections").on_hover_text("Rebuild separate meshes from recorded color and depth at 10 mm voxel spacing. Each section has its own coordinates.").clicked(){
+                    let input=browser.folder().to_owned();
+                    let (tx,rx)=mpsc::channel();
+                    self.recovery=Some(rx);
+                    std::thread::spawn(move||{
+                        let result=std::fs::create_dir_all(crate::library::sessions()).map_err(|e|e.to_string()).and_then(|_|{
+                            let output=crate::library::sessions().join(format!("Room sections-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
+                            crate::replay::recover(&input,&output,10.)
+                        });
+                        let _=tx.send(result);
+                    });
+                }
+            } else {
+                if ui
+                    .add_enabled(
+                        self.path.is_some(),
+                        Button::new(format!("Compare {} room sections", self.recovered.len())),
+                    )
+                    .clicked()
+                {
+                    let mut files = self.recovered.clone();
+                    if let Some(path) = self.path.clone().filter(|p| !files.contains(p)) {
+                        files.push(path);
+                    }
+                    self.open_set(files, 0);
+                }
+                if self.path.is_none() {
+                    note(
+                        ui,
+                        "Save your current mesh as PLY before comparing sections.",
+                    );
+                } else {
+                    note(
+                        ui,
+                        "Each section has its own origin. Measure within one section at a time.",
+                    );
+                }
+            }
         } else if ui.small_button("Browse recording folder…").clicked() {
             if let Some(folder) = rfd::FileDialog::new()
                 .set_directory(crate::library::sessions())
@@ -1531,9 +1732,23 @@ impl App {
             }
         }
         let mat = self.orbit.transform(rect);
-        if !self.model.vertices.is_empty() {
+        let patch = self.surface.as_ref().filter(|v| {
+            self.mode == Mode::Fuse
+                && self.show_live
+                && !self.paused
+                && ((v.photo.frame > self.shown && self.lost == 0)
+                    || (v.photo.frame == 0 && self.lost >= 2))
+        });
+        let detached = patch.is_some_and(|v| v.photo.frame == 0);
+        let base = !self.model.vertices.is_empty() && !detached;
+        if base {
             render::Scene {
-                photo: self.recent.clone(),
+                overlay: false,
+                photo: if patch.is_some() {
+                    None
+                } else {
+                    self.recent.clone()
+                },
                 gaps: if (review && self.inspect_gaps) || (!review && self.show_gaps) {
                     self.gaps.clone()
                 } else {
@@ -1590,7 +1805,38 @@ impl App {
                     LILAC,
                 );
             }
-        } else {
+        }
+        if let Some(surface) = patch {
+            let mut photo = surface.photo.clone();
+            let transform = if detached {
+                Orbit::default().transform(rect)
+            } else {
+                mat * glam::Mat4::look_to_rh(
+                    photo.position.into(),
+                    photo.forward.into(),
+                    photo.up.into(),
+                )
+                .inverse()
+            };
+            photo.position = [0.; 3];
+            photo.forward = [0., 0., -1.];
+            photo.up = [0., 1., 0.];
+            render::Scene {
+                overlay: base,
+                photo: Some(photo),
+                gaps: None,
+                model: surface.model.clone(),
+                id: self.surface_id,
+                mode: self.material as i32,
+                mat: transform,
+                range: [
+                    self.settings.near as f32 * 0.001,
+                    self.settings.far as f32 * 0.001,
+                ],
+                rect,
+            }
+            .draw(&painter, self.surface_renderer.clone());
+        } else if !base {
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -1703,6 +1949,8 @@ impl App {
                     "Camera recovering"
                 } else if self.paused {
                     "Paused"
+                } else if detached {
+                    "Live depth only · Return to last view"
                 } else if !self.tracking.is_empty() {
                     if self.valid_fraction < 0.01 {
                         "Waiting for depth"
@@ -1752,7 +2000,12 @@ impl App {
                 MUTED,
             );
         }
-        let ppm = self.orbit.scale * rect.height() * 0.5;
+        let ppm = if detached {
+            Orbit::default().scale
+        } else {
+            self.orbit.scale
+        } * rect.height()
+            * 0.5;
         let mm = [
             1., 2., 5., 10., 20., 50., 100., 200., 500., 1000., 2000., 5000.,
         ]
@@ -1873,7 +2126,24 @@ impl eframe::App for App {
                 }
             }
         }
+        let old_shown = self.shown;
         self.poll(ctx);
+        if let Some((start, draws, meshes)) = &mut self.playback {
+            *draws += 1;
+            *meshes += usize::from(old_shown != self.shown);
+            let elapsed = start.elapsed().as_secs_f32();
+            if (elapsed >= 10. || !self.error.is_empty()) && !self.closing {
+                self.closing = true;
+                println!("Playback {:.1} seconds at 12 RGB-D pairs/s, {:.1} viewport updates/s, {} live surfaces, {} mesh updates, {} fused, {} rejected on {}. {}",elapsed,*draws as f32/elapsed,self.surface_id,meshes,self.good,self.rejected,self.gpu,self.error);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            CentralPanel::default().show(ctx, |ui| {
+                ui.label("Recorded room benchmark   /   12 RGB-D pairs per second");
+                self.viewport(ui);
+            });
+            ctx.request_repaint();
+            return;
+        }
         if let Some((start, frames)) = &mut self.benchmark {
             let t = start.elapsed().as_secs_f32();
             self.orbit.yaw = 0.38 * (t * 1.35).sin();
@@ -1919,7 +2189,7 @@ impl eframe::App for App {
             }
         }
         if ctx.input(|i| i.viewport().close_requested())
-            && (self.writing.is_some() || self.mode == Mode::Finish)
+            && (self.recovery.is_some() || self.writing.is_some() || self.mode == Mode::Finish)
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.notice = "Please wait until processing finishes before closing.".into();
@@ -1987,8 +2257,14 @@ impl eframe::App for App {
                     ui.label(label(status).color(tint));
                     if !review {
                         ui.label(RichText::new("Kinect 360").font(title(14.)));
-                        if self.fps > 0. {
-                            note(ui, &format!("{:.0} fps", self.fps))
+                        if self.rates.view > 0. {
+                            note(
+                                ui,
+                                &format!(
+                                    "View {:.0} fps   ·   Camera {:.1} fps",
+                                    self.rates.view, self.rates.sensor
+                                ),
+                            )
                         }
                     } else if let Some(p) = &self.path {
                         ui.add_sized(
@@ -2004,6 +2280,7 @@ impl eframe::App for App {
                             .add_enabled(
                                 matches!(self.mode, Mode::Live | Mode::Review)
                                     && self.timer.is_none()
+                                    && self.recovery.is_none()
                                     && (!review || self.path.is_some()),
                                 Button::new("Library"),
                             )
@@ -2022,6 +2299,7 @@ impl eframe::App for App {
                         if ui
                             .add_enabled(
                                 matches!(self.mode, Mode::Live | Mode::Review)
+                                    && self.recovery.is_none()
                                     && (!review || self.path.is_some()),
                                 Button::new("Open PLY…"),
                             )
@@ -2039,6 +2317,7 @@ impl eframe::App for App {
                                 .pick_files()
                             {
                                 self.source_views = None;
+                                self.recovered.clear();
                                 self.finished_folder = None;
                                 self.open_set(paths, 0)
                             }
@@ -2167,6 +2446,7 @@ impl eframe::App for App {
         if let Some((path, model)) = self.library.show(ctx) {
             self.scan_set.clear();
             self.source_views = None;
+            self.recovered.clear();
             self.finished_folder = None;
             self.path = Some(path);
             self.originals.clear();
@@ -2215,7 +2495,10 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         if let Some(gl) = gl {
-            unsafe { self.renderer.lock().unwrap().destroy(gl) }
+            unsafe {
+                self.renderer.lock().unwrap().destroy(gl);
+                self.surface_renderer.lock().unwrap().destroy(gl);
+            }
         }
     }
 }

@@ -44,12 +44,14 @@ fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(),
     let mut integrated = 0;
     let mut skipped = 0;
     let mut last_warning = None;
+    let mut previous = None;
     for (index, view) in views.into_iter().enumerate() {
         let result = load_view(&view, retrack).and_then(|(frame, pose)| {
             if let Some(pose) = pose {
                 return fusion.replay(&frame, pose.position, pose.forward, pose.up);
             }
-            fusion.integrate(&frame, 700, 4000)?;
+            crate::capture::track(&mut fusion, previous.as_ref(), &frame, 700, 4000)?;
+            previous = Some(frame);
             println!(
                 "{}",
                 serde_json::json!({
@@ -99,6 +101,97 @@ fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(),
     Ok(())
 }
 
+/// Recover independent local coordinate systems when a recording has gaps.
+pub fn recover(folder: &Path, output: &Path, voxel_mm: f32) -> Result<Vec<PathBuf>, String> {
+    if !voxel_mm.is_finite() || !(2.0..=100.0).contains(&voxel_mm) {
+        return Err("Choose a voxel size between 2 and 100 mm.".into());
+    }
+    let views = view_directories(folder)?;
+    fs::create_dir(output).map_err(|e| format!("Create new section folder: {e}"))?;
+    let mut sections = Vec::new();
+    let mut skipped = Vec::new();
+    let mut files = Vec::new();
+    let mut index = 0;
+    while index < views.len() {
+        let mut fusion = Fusion::new(voxel_mm);
+        let mut poses = Vec::new();
+        let mut previous = None;
+        let mut gap = None;
+        let mut unreadable = Vec::new();
+        while index < views.len() {
+            let view = &views[index];
+            let name = view.file_name().unwrap().to_string_lossy();
+            let frame = match load_view(view, true) {
+                Ok((frame, _)) => frame,
+                Err(e) => {
+                    unreadable.push((index, serde_json::json!({"view":name,"error":e})));
+                    index += 1;
+                    continue;
+                }
+            };
+            match crate::capture::track(&mut fusion, previous.as_ref(), &frame, 700, 4000) {
+                Ok(()) => {
+                    if let Some((_, miss)) = gap.take() {
+                        skipped.push(miss);
+                    }
+                    poses.push(serde_json::json!({"view":name,"camera_position_m":fusion.position(),"forward":fusion.orientation(),"up":fusion.up()}));
+                    previous = Some(frame);
+                }
+                Err(e) => {
+                    let miss = serde_json::json!({"view":name,"error":e});
+                    if previous.is_none() {
+                        skipped.push(miss);
+                    } else if let Some((retry, _)) = gap.take() {
+                        index = retry;
+                        break;
+                    } else if index + 1 == views.len() {
+                        break;
+                    } else {
+                        gap = Some((index, miss));
+                    }
+                }
+            }
+            index += 1;
+        }
+        if let Some((retry, _)) = gap {
+            index = retry;
+        }
+        skipped.extend(
+            unreadable
+                .into_iter()
+                .filter(|(id, _)| *id < index)
+                .map(|(_, e)| e),
+        );
+        if poses.is_empty() {
+            continue;
+        }
+        let model = fusion.model();
+        let filename = format!("Section-{:03}.ply", sections.len() + 1);
+        let triangles = model.indices.len() / 3;
+        let path = output.join(&filename);
+        if triangles > 0 {
+            export::save_new(&path, &model).map_err(|e| format!("Save recovered section: {e}"))?;
+            files.push((triangles, path));
+        }
+        eprintln!(
+            "{}: {} views, {} triangles, processed {}/{}",
+            filename,
+            poses.len(),
+            triangles,
+            index,
+            views.len()
+        );
+        sections.push(serde_json::json!({"file":(triangles>0).then_some(filename),"triangles":triangles,"views":poses}));
+    }
+    let manifest = serde_json::json!({"voxel_mm":voxel_mm,"sections":sections,"skipped":skipped,"total":views.len()});
+    fs::write(output.join("sections.json"), manifest.to_string()).map_err(|e| e.to_string())?;
+    if files.is_empty() {
+        return Err("No room surfaces found between 0.7 and 4 m.".into());
+    }
+    files.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    Ok(files.into_iter().map(|(_, path)| path).collect())
+}
+
 pub(crate) fn view_directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = fs::read_dir(folder).map_err(|error| format!("Open archive: {error}"))?;
     let mut views = Vec::new();
@@ -127,6 +220,10 @@ struct Pose {
     position: [f32; 3],
     forward: [f32; 3],
     up: [f32; 3],
+}
+
+pub fn playback_frame(folder: &Path) -> Result<Frame, String> {
+    load_view(folder, true).map(|(frame, _)| frame)
 }
 
 fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), String> {
@@ -367,6 +464,14 @@ mod tests {
         views[0]["forward"] = serde_json::json!([0., 0., -1.23]);
         fs::write(&path, views.to_string()).unwrap();
         assert!(load_view(&valid, false).is_err());
+        let sections = temp.path().join("Recovered");
+        let meshes = recover(&archive_path, &sections, 16.).unwrap();
+        assert_eq!(meshes.len(), 1);
+        assert!(recover(&archive_path, &sections, 16.).is_err());
+        let report: Value =
+            serde_json::from_slice(&fs::read(sections.join("sections.json")).unwrap()).unwrap();
+        assert_eq!(report["sections"][0]["views"][0]["view"], "view-000001");
+        assert_eq!(report["skipped"].as_array().unwrap().len(), 2);
         let fresh = temp.path().join("retracked.ply");
         retrack(&archive_path, &fresh, 16.).unwrap();
         assert!(export::load(&fresh)

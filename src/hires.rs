@@ -31,45 +31,60 @@ impl Packets {
 }
 
 pub(crate) fn demosaic(bayer: &[u8]) -> Vec<[u8; 3]> {
-    let at = |x, y: usize| u16::from(bayer[y * WIDTH + x]);
-    let average = |a: u16, b: u16| (a + b).div_ceil(2) as u8;
+    let rows = bayer.as_chunks::<WIDTH>().0;
     let mut rgb = Vec::with_capacity(PIXELS);
     for y in 0..HEIGHT {
         let upper = if y == 0 { 1 } else { y - 1 };
         let lower = if y == HEIGHT - 1 { y - 1 } else { y + 1 };
-        for x in 0..WIDTH {
-            let left = if x == 0 { 1 } else { x - 1 };
-            let right = if x == WIDTH - 1 { x - 1 } else { x + 1 };
-            let current = at(x, y) as u8;
-            let horizontal = at(left, y) + at(right, y);
-            let vertical = at(x, upper) + at(x, lower);
-            let pixel = match (y % 2, x % 2) {
-                (0, 0) => [
-                    average(at(left, y), at(right, y)),
-                    current,
-                    average(at(x, upper), at(x, lower)),
-                ],
-                (1, 1) => [
-                    average(at(x, upper), at(x, lower)),
-                    current,
-                    average(at(left, y), at(right, y)),
-                ],
-                (row, _) => {
-                    let diagonal =
-                        at(left, upper) + at(right, upper) + at(left, lower) + at(right, lower);
-                    let diagonal = ((diagonal + 2) / 4) as u8;
-                    let green = ((horizontal + vertical + 2) / 4) as u8;
-                    if row == 0 {
-                        [current, green, diagonal]
-                    } else {
-                        [diagonal, green, current]
-                    }
-                }
-            };
-            rgb.push(pixel);
+        if y % 2 == 0 {
+            interpolate_row::<true>(&rows[y], &rows[upper], &rows[lower], &mut rgb);
+        } else {
+            interpolate_row::<false>(&rows[y], &rows[upper], &rows[lower], &mut rgb);
         }
     }
     rgb
+}
+
+fn interpolate_row<const RED_ROW: bool>(
+    center: &[u8; WIDTH],
+    upper: &[u8; WIDTH],
+    lower: &[u8; WIDTH],
+    rgb: &mut Vec<[u8; 3]>,
+) {
+    let sample = |left, x, right, even| {
+        let horizontal = u16::from(center[left]) + u16::from(center[right]);
+        let vertical = u16::from(upper[x]) + u16::from(lower[x]);
+        let current = center[x];
+        if even == RED_ROW {
+            let across = horizontal.div_ceil(2) as u8;
+            let nearby = vertical.div_ceil(2) as u8;
+            if RED_ROW {
+                [across, current, nearby]
+            } else {
+                [nearby, current, across]
+            }
+        } else {
+            let diagonal = u16::from(upper[left])
+                + u16::from(upper[right])
+                + u16::from(lower[left])
+                + u16::from(lower[right]);
+            let opposite = ((diagonal + 2) / 4) as u8;
+            let green = ((horizontal + vertical + 2) / 4) as u8;
+            if RED_ROW {
+                [current, green, opposite]
+            } else {
+                [opposite, green, current]
+            }
+        }
+    };
+    // Mirror the outer columns and process interior pixels in opposite CFA
+    // phases so the channel choice stays fixed within each interpolation.
+    rgb.push(sample(1, 0, 1, true));
+    for x in (1..WIDTH - 1).step_by(2) {
+        rgb.push(sample(x - 1, x, x + 1, false));
+        rgb.push(sample(x, x + 1, x + 2, true));
+    }
+    rgb.push(sample(WIDTH - 2, WIDTH - 1, WIDTH - 2, false));
 }
 
 pub(crate) fn sample_registered(rgb: &[[u8; 3]], medium_x: usize, medium_y: usize) -> [u8; 3] {
@@ -123,5 +138,23 @@ mod tests {
         let color = demosaic(&bayer);
         assert!(color.iter().all(|&pixel| pixel == [200, 100, 50]));
         assert_eq!(sample_registered(&color, 639, 479), [200, 100, 50]);
+    }
+
+    #[test]
+    fn keeps_reference_demosaic_output_for_nonuniform_native_frame() {
+        let mut seed = 123_u32;
+        let bayer: Vec<_> = (0..PIXELS)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let checksum = demosaic(&bayer)
+            .into_iter()
+            .flatten()
+            .fold(0xcbf29ce484222325_u64, |hash, value| {
+                (hash ^ u64::from(value)).wrapping_mul(0x100000001b3)
+            });
+        assert_eq!(checksum, 0x654f7745f84c56c0);
     }
 }

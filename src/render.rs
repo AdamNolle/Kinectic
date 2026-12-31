@@ -96,6 +96,7 @@ impl Renderer {
     }
 }
 pub struct Scene {
+    pub overlay: bool,
     pub model: Arc<Model>,
     pub photo: Option<crate::photos::Photo>,
     pub gaps: Option<Arc<Vec<u32>>>,
@@ -129,8 +130,10 @@ impl Scene {
                     r.generation = self.id;
                 }
                 gl.depth_mask(true);
-                gl.clear_depth_f32(1.0);
-                gl.clear(glow::DEPTH_BUFFER_BIT);
+                if !self.overlay {
+                    gl.clear_depth_f32(1.0);
+                    gl.clear(glow::DEPTH_BUFFER_BIT);
+                }
                 gl.enable(glow::DEPTH_TEST);
                 gl.depth_func(glow::LESS);
                 gl.disable(glow::CULL_FACE);

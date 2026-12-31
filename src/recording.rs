@@ -96,6 +96,11 @@ impl Browser {
             zoom: false,
         })
     }
+    pub fn folder(&self) -> &Path {
+        self.views[0]
+            .parent()
+            .expect("Recording views have a parent")
+    }
     pub fn panel(&mut self, ui: &mut Ui) {
         if ui
             .button(format!("Browse recording  ·  {} views", self.views.len()))

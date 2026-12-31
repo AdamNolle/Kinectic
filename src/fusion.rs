@@ -1,6 +1,6 @@
 use crate::Frame;
 use bytemuck::{Pod, Zeroable};
-use nalgebra::{Isometry3, SMatrix, SVector, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Quaternion, SMatrix, SVector, Translation3, UnitQuaternion, Vector3};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ pub struct Model {
 type Vec3 = Vector3<f32>;
 type Pose = Isometry3<f32>;
 type Grid = [i32; 3];
+type BlockData = Arc<[Voxel; VOXELS_PER_BLOCK]>;
 type Matrix6 = SMatrix<f64, 6, 6>;
 type Vector6 = SVector<f64, 6>;
 
@@ -267,7 +268,7 @@ struct Correspondences {
     squared_error: f64,
 }
 
-fn correspondences(
+fn correspondences<const SYSTEM: bool>(
     current: &DepthMap,
     previous: &DepthMap,
     pose: &Pose,
@@ -280,6 +281,9 @@ fn correspondences(
         count: 0,
         squared_error: 0.0,
     };
+    let rotation = pose.rotation.to_rotation_matrix();
+    let distance_squared = distance * distance;
+    let huber = f64::from((distance * 0.24).min(0.016));
     for y in (1..current.camera.height - 1).step_by(step) {
         for x in (1..current.camera.width - 1).step_by(step) {
             let i = y * current.camera.width + x;
@@ -287,40 +291,41 @@ fn correspondences(
             if normal == Vec3::zeros() {
                 continue;
             }
-            let point = pose.rotation * current.points[i] + pose.translation.vector;
+            let point = rotation * current.points[i] + pose.translation.vector;
             let Some(j) = previous.camera.project(point) else {
                 continue;
             };
             let target_normal = previous.normals[j];
-            if (pose.rotation * normal).dot(&target_normal) < 0.8 {
+            if (rotation * normal).dot(&target_normal) < 0.8 {
                 continue;
             }
             let difference = point - previous.points[j];
-            if difference.norm_squared() > distance * distance {
+            if difference.norm_squared() > distance_squared {
                 continue;
             }
             let residual = f64::from(difference.dot(&target_normal));
-            let huber = f64::from((distance * 0.24).min(0.016));
-            let weight = if residual.abs() > huber {
-                huber / residual.abs()
-            } else {
-                1.0
-            };
-            let angular = point.cross(&target_normal);
-            let row = [
-                angular.x,
-                angular.y,
-                angular.z,
-                target_normal.x,
-                target_normal.y,
-                target_normal.z,
-            ]
-            .map(f64::from);
-            for a in 0..6 {
-                let weighted = row[a] * weight;
-                result.rhs[a] -= weighted * residual;
-                for b in 0..=a {
-                    result.hessian[(a, b)] += weighted * row[b];
+            if SYSTEM {
+                let weight = if residual.abs() > huber {
+                    huber / residual.abs()
+                } else {
+                    1.0
+                };
+                let angular = point.cross(&target_normal);
+                let row = [
+                    angular.x,
+                    angular.y,
+                    angular.z,
+                    target_normal.x,
+                    target_normal.y,
+                    target_normal.z,
+                ]
+                .map(f64::from);
+                for a in 0..6 {
+                    let weighted = row[a] * weight;
+                    result.rhs[a] -= weighted * residual;
+                    for b in 0..=a {
+                        result.hessian[(a, b)] += weighted * row[b];
+                    }
                 }
             }
             result.count += 1;
@@ -348,7 +353,12 @@ fn track_scaled(
     // Align current camera coordinates to the last accepted camera, coarse to fine.
     let mut pose = normalized_pose(initial);
     for level in (0..current.len().min(previous.len())).rev() {
-        let distance = [0.035, 0.065, 0.12][level] * distance_scale;
+        let distance = [0.035, 0.065, 0.12][level]
+            * if level > 0 && initial.translation.vector.norm() > 0.035 {
+                distance_scale.max(1.2)
+            } else {
+                distance_scale
+            };
         let iterations = [7, 9, 12][level];
         let step = if level == 0 && current[0].depth.len() > 50_000 {
             2
@@ -356,7 +366,14 @@ fn track_scaled(
             1
         };
         for _ in 0..iterations {
-            let data = correspondences(&current[level], &previous[level], &pose, distance, step);
+            let data =
+                correspondences::<true>(&current[level], &previous[level], &pose, distance, step);
+            let available = current[level]
+                .normal_count
+                .min(previous[level].normal_count);
+            if available >= 512 && data.count * 100 * step * step < available * 3 {
+                return Err("Too little matching depth. Return to the last tracked view.".into());
+            }
             if data.count < 12 {
                 break;
             }
@@ -388,26 +405,30 @@ fn track_scaled(
         }
     }
 
-    let data = correspondences(&current[0], &previous[0], &pose, 0.035 * distance_scale, 1);
+    let data = correspondences::<true>(&current[0], &previous[0], &pose, 0.035 * distance_scale, 1);
     let available = current[0].normal_count.max(previous[0].normal_count);
     if data.count < 32
         || data.count * 100 < available * 28
         || (data.squared_error / data.count as f64).sqrt() > 0.013
-        || pose.translation.vector.norm() > 0.55
-        || pose.rotation.angle() > 0.60
+        || pose.translation.vector.norm() > 0.55_f32.max(initial.translation.vector.norm() + 0.20)
+        || pose.rotation.angle() > 0.60_f32.max(initial.rotation.angle() + 0.20)
         || (initial.translation.vector - pose.translation.vector).norm() > 0.30
         || initial.rotation.angle_to(&pose.rotation) > 0.40
     {
         return Err("Too little matching depth. Return to the last tracked view and keep more of the same surfaces visible.".into());
     }
 
-    let eigenvalues = data.hessian.symmetric_eigen().eigenvalues;
     // Damping lets an iteration solve a weak system. The undamped system must
     // still observe all six motion axes before a pose can enter the volume.
-    if eigenvalues.min() < eigenvalues.max() * 8.0e-6 {
+    if !observes_motion(data.hessian) {
         return Err("The visible depth does not constrain camera motion. Include corners or surfaces at different angles.".into());
     }
     Ok(pose)
+}
+
+fn observes_motion(hessian: Matrix6) -> bool {
+    let eigenvalues = hessian.symmetric_eigen().eigenvalues;
+    eigenvalues.max() > 0.0 && eigenvalues.min() >= eigenvalues.max() * 8.0e-6
 }
 
 #[derive(Clone, Copy, Default)]
@@ -456,7 +477,7 @@ fn revisit_levels(maps: &[DepthMap]) -> &[DepthMap] {
 }
 
 fn agrees_on_revisit(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> bool {
-    let data = correspondences(current, reference, pose, 0.042, 1);
+    let data = correspondences::<false>(current, reference, pose, 0.042, 1);
     let available = current.normal_count.max(reference.normal_count);
     data.count >= 48
         && data.count * 100 >= available * 55
@@ -474,7 +495,7 @@ fn keyframe_score(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> f64 
         .max(reference.normal_count)
         .div_ceil(step * step);
     let measure = |source: &DepthMap, target: &DepthMap, pose: &Pose| {
-        let data = correspondences(source, target, pose, 0.035, step);
+        let data = correspondences::<false>(source, target, pose, 0.035, step);
         let missing = available.saturating_sub(data.count) as f64;
         data.squared_error + missing * 0.018_f64.powi(2)
     };
@@ -483,7 +504,7 @@ fn keyframe_score(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> f64 
 
 pub struct Fusion {
     voxel: f32,
-    blocks: HashMap<Grid, Arc<[Voxel; VOXELS_PER_BLOCK]>>,
+    blocks: HashMap<Grid, BlockData>,
     previous: Arc<[DepthMap]>,
     pose: Pose,
     keyframes: VecDeque<Reference>,
@@ -556,18 +577,18 @@ impl Fusion {
             return Ok(Pose::identity());
         }
 
-        let sequential = track(maps, &self.previous, Pose::identity()).or_else(|failure| {
-            if self.tracked_motion.translation.vector.norm() > 0.008
-                || self.tracked_motion.rotation.angle() > 0.015
-            {
-                track(maps, &self.previous, self.tracked_motion).map_err(|_| failure)
-            } else {
-                Err(failure)
-            }
-        });
-        let predicted = sequential
-            .as_ref()
-            .map_or(self.pose, |pose| compose_pose(self.pose, *pose));
+        let moving = self.tracked_motion.translation.vector.norm() > 0.008
+            || self.tracked_motion.rotation.angle() > 0.015;
+        let sequential = if moving {
+            track(maps, &self.previous, self.tracked_motion)
+                .or_else(|_| track(maps, &self.previous, Pose::identity()))
+        } else {
+            track(maps, &self.previous, Pose::identity())
+        };
+        let predicted = sequential.as_ref().map_or_else(
+            |_| compose_pose(self.pose, self.tracked_motion),
+            |pose| compose_pose(self.pose, *pose),
+        );
         let recovering = sequential.is_err();
         if recovering || self.accepted.is_multiple_of(KEYFRAME_INTERVAL) {
             let mut candidates: Vec<_> = self
@@ -775,20 +796,81 @@ impl Fusion {
     }
 
     pub fn integrate(&mut self, frame: &Frame, near_mm: u16, far_mm: u16) -> Result<(), String> {
+        let maps = Self::tracking_maps(frame, near_mm, far_mm)?;
+        let local = self.estimate(&maps);
+        let revisit = self.match_revisit(&maps, local.as_ref().ok().copied());
+        let pose = match revisit {
+            Some(pose) => pose,
+            None => local?,
+        };
+        self.integrate_tracked(frame, maps, pose, revisit.is_some())
+    }
+
+    /// Recover after ordinary tracking fails. The seed maps the current camera
+    /// to the last accepted camera as metres and quaternion [tx, ty, tz, qx, qy, qz, qw].
+    pub fn integrate_seeded(
+        &mut self,
+        frame: &Frame,
+        near_mm: u16,
+        far_mm: u16,
+        seed: [f32; 7],
+    ) -> Result<(), String> {
+        let [tx, ty, tz, qx, qy, qz, qw] = seed;
+        let translation = Vec3::new(tx, ty, tz);
+        let rotation = Quaternion::new(qw, qx, qy, qz);
+        if !seed.iter().all(|v| v.is_finite())
+            || translation.norm() > 1.5
+            || !(0.8..=1.2).contains(&rotation.norm())
+        {
+            return Err("Invalid camera recovery seed.".into());
+        }
+        let rotation = UnitQuaternion::new_normalize(rotation);
+        if rotation.angle() > std::f32::consts::FRAC_PI_2 {
+            return Err("Invalid camera recovery seed.".into());
+        }
+        let previous = self
+            .previous
+            .first()
+            .ok_or("Camera recovery needs a previously tracked frame.")?;
+        let initial = Pose::from_parts(Translation3::from(translation), rotation);
+        let maps = Self::tracking_maps(frame, near_mm, far_mm)?;
+        let relative = track_scaled(&maps, &self.previous, initial, 1.0)?;
+        let refinement = compose_pose(initial.inverse(), relative);
+        let reverse = correspondences::<true>(previous, &maps[0], &relative.inverse(), 0.035, 1);
+        let available = previous.normal_count.max(maps[0].normal_count);
+        if refinement.translation.vector.norm() > 0.18
+            || refinement.rotation.angle() > 0.25
+            || reverse.count < 32
+            || reverse.count * 100 < available * 35
+            || reverse.squared_error > reverse.count as f64 * 0.010_f64.powi(2)
+            || !observes_motion(reverse.hessian)
+        {
+            return Err("Camera recovery could not verify enough matching geometry.".into());
+        }
+        self.integrate_tracked(frame, maps, compose_pose(self.pose, relative), false)?;
+        self.tracked_motion = Pose::identity();
+        Ok(())
+    }
+
+    fn tracking_maps(frame: &Frame, near_mm: u16, far_mm: u16) -> Result<Arc<[DepthMap]>, String> {
         let depth = DepthMap::from_frame(frame, near_mm, far_mm)
             .ok_or("Invalid depth frame, calibration, or depth range.")?;
         if depth.normal_count < 32 {
             return Err("Too little valid depth in range.".into());
         }
-        let maps: Arc<[DepthMap]> = pyramid(depth).into();
-        let local = self.estimate(&maps);
-        let revisit = self.match_revisit(&maps, local.as_ref().ok().copied());
-        let pose = normalized_pose(match revisit {
-            Some(pose) => pose,
-            None => local?,
-        });
+        Ok(pyramid(depth).into())
+    }
+
+    fn integrate_tracked(
+        &mut self,
+        frame: &Frame,
+        maps: Arc<[DepthMap]>,
+        pose: Pose,
+        revisited: bool,
+    ) -> Result<(), String> {
+        let pose = normalized_pose(pose);
         self.integrate_at(frame, &maps[0], pose)?;
-        self.record_revisit_state(&maps, pose, revisit.is_some());
+        self.record_revisit_state(&maps, pose, revisited);
         let add_keyframe = self.keyframes.back().is_none_or(|reference| {
             let motion = compose_pose(reference.pose.inverse(), pose);
             motion.translation.vector.norm() >= 0.17 || motion.rotation.angle() >= 0.20
@@ -802,7 +884,7 @@ impl Fusion {
                 pose,
             });
         }
-        self.tracked_motion = if revisit.is_some() {
+        self.tracked_motion = if revisited {
             Pose::identity()
         } else {
             compose_pose(self.pose.inverse(), pose)
@@ -925,54 +1007,83 @@ impl Fusion {
             inverse.rotation * Vec3::new(0.0, self.voxel, 0.0),
             inverse.rotation * Vec3::new(0.0, 0.0, self.voxel),
         ];
-        for block in active {
-            let origin = world_position(block.map(|v| v * BLOCK), self.voxel);
-            let camera_origin = inverse.rotation * origin + inverse.translation.vector;
-            let mut voxels = self.blocks.remove(&block);
-            let mut writable = None;
-            let mut pending = Some(&mut voxels);
-            let mut z_point = camera_origin;
-            for z in 0..BLOCK {
-                let mut y_point = z_point;
-                for y in 0..BLOCK {
-                    let mut point = y_point;
-                    for x in 0..BLOCK {
-                        if let Some(i) = map.camera.project(point) {
-                            let d = map.depth[i];
-                            // Free space is positive and the interior is negative.
-                            let distance = d + point.z;
-                            if d > 0.0 && transient[i] == 0 && distance.abs() <= truncation {
-                                let normal = map.normals[i];
-                                let incidence = if normal == Vec3::zeros() {
-                                    0.25
-                                } else {
-                                    (-normal.dot(&point) / point.norm()).clamp(0.15, 1.0)
-                                };
-                                let weight = incidence / (1.0 + 0.25 * d * d);
-                                let color = rgb
-                                    .filter(|_| distance.abs() <= 1.7 * self.voxel)
-                                    .map(|colors| colors[i])
-                                    .filter(|color| *color != [0; 3]);
-                                let voxels = writable.get_or_insert_with(|| {
-                                    Arc::make_mut(pending.take().unwrap().get_or_insert_with(
-                                        || Arc::new([Voxel::default(); VOXELS_PER_BLOCK]),
-                                    ))
-                                });
-                                voxels[block_index([x, y, z])].update(
-                                    distance / truncation,
-                                    weight,
-                                    color,
-                                );
+        // Disjoint blocks have independent writes. Keep map mutation on this
+        // thread and preserve each voxel's original observation order.
+        let mut work: Vec<_> = active
+            .into_iter()
+            .map(|key| (key, self.blocks.remove(&key)))
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(12)
+            .min(work.len().div_ceil(256))
+            .max(1);
+        let chunk_size = work.len().div_ceil(workers).max(1);
+        let voxel = self.voxel;
+        std::thread::scope(|scope| {
+            let mut chunks = work.chunks_mut(chunk_size);
+            let Some(first) = chunks.next() else {
+                return;
+            };
+            let integrate = |chunk: &mut [(Grid, Option<BlockData>)]| {
+                for (block, voxels) in chunk {
+                    let origin = world_position(block.map(|v| v * BLOCK), voxel);
+                    let camera_origin = inverse.rotation * origin + inverse.translation.vector;
+                    let mut writable = None;
+                    let mut pending = Some(voxels);
+                    let mut z_point = camera_origin;
+                    for z in 0..BLOCK {
+                        let mut y_point = z_point;
+                        for y in 0..BLOCK {
+                            let mut point = y_point;
+                            for x in 0..BLOCK {
+                                if let Some(i) = map.camera.project(point) {
+                                    let d = map.depth[i];
+                                    // Free space is positive and the interior is negative.
+                                    let distance = d + point.z;
+                                    if d > 0.0 && transient[i] == 0 && distance.abs() <= truncation
+                                    {
+                                        let normal = map.normals[i];
+                                        let incidence = if normal == Vec3::zeros() {
+                                            0.25
+                                        } else {
+                                            (-normal.dot(&point) / point.norm()).clamp(0.15, 1.0)
+                                        };
+                                        let weight = incidence / (1.0 + 0.25 * d * d);
+                                        let color = rgb
+                                            .filter(|_| distance.abs() <= 1.7 * voxel)
+                                            .map(|colors| colors[i])
+                                            .filter(|color| *color != [0; 3]);
+                                        let voxels = writable.get_or_insert_with(|| {
+                                            Arc::make_mut(
+                                                pending.take().unwrap().get_or_insert_with(|| {
+                                                    Arc::new([Voxel::default(); VOXELS_PER_BLOCK])
+                                                }),
+                                            )
+                                        });
+                                        voxels[block_index([x, y, z])].update(
+                                            distance / truncation,
+                                            weight,
+                                            color,
+                                        );
+                                    }
+                                }
+                                point += step[0];
                             }
+                            y_point += step[1];
                         }
-                        point += step[0];
+                        z_point += step[2];
                     }
-                    y_point += step[1];
                 }
-                z_point += step[2];
+            };
+            for chunk in chunks {
+                scope.spawn(move || integrate(chunk));
             }
-            if let Some(voxels) = voxels {
-                self.blocks.insert(block, voxels);
+            integrate(first);
+        });
+        for (key, block) in work {
+            if let Some(data) = block {
+                self.blocks.insert(key, data);
             }
         }
         self.pending = transient;
@@ -997,17 +1108,68 @@ impl Fusion {
         if cancelled() {
             return None;
         }
+        let mut blocks: Vec<_> = self.blocks.iter().collect();
+        blocks.sort_unstable_by_key(|(&grid, _)| grid);
+        self.extract(&blocks, full_detail, cancelled)
+    }
+
+    /// The GPU only needs triangles. Shared vertices on chunk boundaries
+    /// remain separate here, so edge inspection and export use preview_model.
+    pub fn display_model(
+        &self,
+        full_detail: bool,
+        outline: bool,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Option<Model> {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(6)
+            .min(self.blocks.len().div_ceil(384));
+        if outline || workers < 2 {
+            return self.preview_model(full_detail, cancelled);
+        }
+        let mut blocks: Vec<_> = self.blocks.iter().collect();
+        blocks.sort_unstable_by_key(|(&grid, _)| grid);
+        let parts = std::thread::scope(|scope| {
+            let jobs: Vec<_> = blocks
+                .chunks(blocks.len().div_ceil(workers))
+                .map(|chunk| scope.spawn(|| self.extract(chunk, full_detail, &cancelled)))
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().ok().flatten())
+                .collect::<Option<Vec<_>>>()
+        })?;
+        let mut result = Model {
+            vertices: Vec::with_capacity(parts.iter().map(|p| p.vertices.len()).sum()),
+            indices: Vec::with_capacity(parts.iter().map(|p| p.indices.len()).sum()),
+        };
+        for part in parts {
+            if cancelled() {
+                return None;
+            }
+            let offset = result.vertices.len() as u32;
+            result
+                .indices
+                .extend(part.indices.into_iter().map(|i| i + offset));
+            result.vertices.extend(part.vertices);
+        }
+        Some(result)
+    }
+    fn extract(
+        &self,
+        blocks: &[(&Grid, &BlockData)],
+        full_detail: bool,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Model> {
         let stride = if full_detail { 1 } else { 2 };
         let mut mesh = MeshBuilder {
             model: Model::default(),
             edges: HashMap::new(),
             voxel: self.voxel,
         };
-        let mut blocks: Vec<_> = self.blocks.iter().collect();
-        blocks.sort_unstable_by_key(|(&grid, _)| grid);
         let corners = CORNERS.map(|corner| corner.map(|axis| axis * stride));
         let last = BLOCK - stride;
-        for (&block, voxels) in blocks {
+        for &(&block, voxels) in blocks {
             if cancelled() {
                 return None;
             }
@@ -1114,6 +1276,12 @@ struct MeshBuilder {
 
 impl MeshBuilder {
     fn crossing(&mut self, a: usize, b: usize, corners: &[Grid; 8], samples: &[Voxel; 8]) -> u32 {
+        // Neighboring chunks must interpolate a shared edge in the same direction.
+        let (a, b) = if corners[a] <= corners[b] {
+            (a, b)
+        } else {
+            (b, a)
+        };
         let first = samples[a];
         let second = samples[b];
         let t = (first.distance / (first.distance - second.distance)).clamp(0.0, 1.0);
@@ -1122,7 +1290,7 @@ impl MeshBuilder {
         } else if t >= 1.0 - 1.0e-6 {
             (corners[b], corners[b])
         } else {
-            (corners[a].min(corners[b]), corners[a].max(corners[b]))
+            (corners[a], corners[b])
         };
         *self.edges.entry(key).or_insert_with(|| {
             let position = world_position(corners[a], self.voxel)
@@ -1211,7 +1379,21 @@ pub fn preview_edges(
     frame: &Frame,
     near_mm: u16,
     far_mm: u16,
+    edges: Option<&mut Vec<u32>>,
+) -> Model {
+    preview_grid(frame, near_mm, far_mm, edges, 1)
+}
+
+pub fn live_surface(frame: &Frame, near_mm: u16, far_mm: u16) -> Model {
+    preview_grid(frame, near_mm, far_mm, None, 2)
+}
+
+fn preview_grid(
+    frame: &Frame,
+    near_mm: u16,
+    far_mm: u16,
     mut edges: Option<&mut Vec<u32>>,
+    step: usize,
 ) -> Model {
     if let Some(out) = edges.as_mut() {
         out.clear();
@@ -1238,7 +1420,6 @@ pub fn preview_edges(
         return model;
     }
 
-    let step = 1;
     let width = camera.width.div_ceil(step);
     let height = camera.height.div_ceil(step);
     let mut lookup = vec![u32::MAX; width * height];
@@ -1402,6 +1583,39 @@ mod tests {
         }
         record(&mut volume, &f);
         assert_eq!(volume.skipped_foreground, 0);
+    }
+
+    #[test]
+    fn seeded_tracking_recovers_a_large_step_and_rejects_unrelated_depth() {
+        let mut fusion = Fusion::new(32.0);
+        let identity_seed = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let start = scene(Pose::identity(), true);
+        assert!(fusion
+            .integrate_seeded(&start, 500, 4000, identity_seed)
+            .is_err());
+        fusion.integrate(&start, 500, 4000).unwrap();
+        let expected = Pose::from_parts(
+            Translation3::new(-0.05, 0.02, 0.64),
+            UnitQuaternion::from_euler_angles(0.02, 0.06, -0.015),
+        );
+        let moved = scene(expected, true);
+        assert!(fusion.integrate(&moved, 500, 4000).is_err());
+        let q = expected.rotation.quaternion();
+        let seed = [-0.03, 0.025, 0.61, q.i, q.j, q.k, q.w];
+        fusion.integrate_seeded(&moved, 500, 4000, seed).unwrap();
+        assert!((Vec3::from(fusion.position()) - expected.translation.vector).norm() < 0.015);
+        assert!(fusion.pose.rotation.angle_to(&expected.rotation) < 0.01);
+        assert_eq!(fusion.accepted, 2);
+        let pose = fusion.pose;
+        let plane = scene(expected, false);
+        assert!(fusion
+            .integrate_seeded(&plane, 500, 4000, identity_seed)
+            .is_err());
+        assert!(fusion
+            .integrate_seeded(&moved, 500, 4000, [f32::NAN; 7])
+            .is_err());
+        assert_eq!(fusion.pose, pose);
+        assert_eq!(fusion.accepted, 2);
     }
 
     #[test]
@@ -1668,6 +1882,31 @@ mod tests {
             .iter()
             .filter(|v| v.color != rgba(NO_COLOR))
             .all(|v| v.color == original_rgb));
+    }
+
+    #[test]
+    fn display_mesh_preserves_triangle_positions_and_colors() {
+        let mut fusion = Fusion::new(12.);
+        fusion
+            .integrate(&scene(Pose::identity(), true), 500, 4000)
+            .unwrap();
+        for full in [true, false] {
+            let reference = fusion.preview_model(full, || false).unwrap();
+            let fast = fusion.display_model(full, false, || false).unwrap();
+            assert!(!fast.indices.is_empty());
+            assert_eq!(reference.indices.len(), fast.indices.len());
+            for (&a, &b) in reference.indices.iter().zip(&fast.indices) {
+                assert_eq!(
+                    bytemuck::bytes_of(&reference.vertices[a as usize]),
+                    bytemuck::bytes_of(&fast.vertices[b as usize])
+                );
+            }
+            assert!(fusion.display_model(full, false, || true).is_none());
+            assert_eq!(
+                fusion.display_model(full, true, || false).unwrap().indices,
+                reference.indices
+            );
+        }
     }
 
     #[test]
