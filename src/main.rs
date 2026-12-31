@@ -44,6 +44,7 @@ fn probe() -> Result<(), String> {
     }
 }
 
+mod archive;
 mod body;
 mod cad;
 mod capture;

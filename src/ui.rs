@@ -194,6 +194,9 @@ struct App {
     gaps: Option<Arc<Vec<u32>>>,
     benchmark: Option<(Instant, usize)>,
     hd: bool,
+    record_views: bool,
+    recording: Option<PathBuf>,
+    recent: Option<crate::photos::Photo>,
     originals: Vec<crate::photos::Photo>,
     selected_photo: usize,
     review_photo: Option<TextureHandle>,
@@ -271,7 +274,10 @@ impl App {
             edge_job: None,
             gaps: None,
             benchmark: None,
-            hd: false,
+            hd: true,
+            record_views: false,
+            recording: None,
+            recent: None,
             originals: vec![],
             selected_photo: 0,
             review_photo: None,
@@ -293,7 +299,7 @@ impl App {
             renderer,
             gpu,
             cam: if path.is_none() {
-                Some(Camera::interactive(settings, false))
+                Some(Camera::interactive(settings, true))
             } else {
                 None
             },
@@ -351,8 +357,34 @@ impl App {
     }
     fn command(&mut self, m: Mode) {
         self.timer = None;
+        if m == Mode::Fuse && self.record_views {
+            let root = crate::library::sessions();
+            let path = root.join(format!(
+                "Recording-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            ));
+            let result = std::fs::create_dir_all(&root)
+                .map_err(|e| e.to_string())
+                .and_then(|_| crate::archive::Archive::start(&path));
+            match result {
+                Ok(writer) => {
+                    if let Some(cam) = &self.cam {
+                        *cam.archive.lock().unwrap() = Some(writer);
+                        self.recording = Some(path);
+                    }
+                }
+                Err(e) => {
+                    self.notice = format!("Could not start local recording. {e}");
+                    return;
+                }
+            }
+        }
         if matches!(m, Mode::Live | Mode::Burst | Mode::Fuse) {
             self.shown = 0;
+            self.recent = None;
             self.gaps = None;
             self.map = None;
             self.originals.clear();
@@ -379,7 +411,27 @@ impl App {
             let _ = c.tx.send((m, self.settings));
         }
     }
+    fn finish_recording(&mut self) {
+        if let Some(folder) = self.recording.take() {
+            if let Some(writer) = self
+                .cam
+                .as_ref()
+                .and_then(|cam| cam.archive.lock().unwrap().take())
+            {
+                let (tx, rx) = mpsc::channel();
+                self.writing = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(
+                        writer
+                            .finish()
+                            .map(|result| format!("{result} {}", folder.display())),
+                    );
+                });
+            }
+        }
+    }
     fn reset(&mut self) {
+        self.finish_recording();
         self.scan_set.clear();
         self.edge_job = None;
         self.confirm = false;
@@ -405,6 +457,8 @@ impl App {
         self.command(Mode::Live);
     }
     fn review(&mut self, m: Model) {
+        self.finish_recording();
+        self.recent = None;
         self.edge_job = None;
         self.mode = Mode::Review;
         self.motor_msg.clear();
@@ -429,6 +483,9 @@ impl App {
         }
     }
     fn poll(&mut self, ctx: &Context) {
+        if self.mode == Mode::Live && self.recording.is_some() {
+            self.finish_recording();
+        }
         if let Some((end, m)) = self.timer {
             if Instant::now() >= end {
                 if self.settings.body {
@@ -466,6 +523,9 @@ impl App {
                             self.anchor =
                                 Some(ctx.load_texture("tracked", img, TextureOptions::LINEAR));
                         }
+                    }
+                    if self.mode == Mode::Fuse {
+                        self.recent = Some(p.clone());
                     }
                     p.retain(&mut self.originals);
                 }
@@ -590,6 +650,14 @@ impl App {
         }
     }
     fn capture(&mut self, ui: &mut Ui) {
+        if let Some(cam) = &self.cam {
+            if let Some(reason) = cam.recovering.lock().unwrap().as_ref() {
+                ui.colored_label(LILAC, reason);
+                if self.mode == Mode::Fuse && self.good > 0 {
+                    note(ui, "Finish scan keeps the geometry already tracked.");
+                }
+            }
+        }
         let ready = self.mode == Mode::Live && self.timer.is_none();
         if ready {
             ui.label(label("Subject"));
@@ -623,6 +691,13 @@ impl App {
             }
             if self.mode == Mode::Finish {
                 ui.spinner();
+                return;
+            }
+            if self.mode == Mode::Fuse && self.good > 0 {
+                note(
+                    ui,
+                    "Finish the partial scan before reconnecting to preserve the mesh.",
+                );
                 return;
             }
             if self.hd && action(ui, "Switch to standard color", false) {
@@ -681,6 +756,15 @@ impl App {
                 },
                 format!("{:02}:{:02}", elapsed / 60, elapsed % 60),
             );
+            if let Some(cam) = &self.cam {
+                if let Some(writer) = cam.archive.lock().unwrap().as_ref() {
+                    let (saved, dropped) = writer.counts();
+                    stat(ui, "Saved RGB-D views", saved);
+                    if dropped > 0 {
+                        ui.colored_label(LILAC, format!("{dropped} views skipped by the recorder"));
+                    }
+                }
+            }
             if action(ui, "Finish scan", true) {
                 self.command(Mode::Finish);
                 return;
@@ -714,6 +798,12 @@ impl App {
                 note(ui,"Keep the base fixed. Use small adjustments and check tracking before moving again.");
                 self.motor_panel(ui);
             });
+            if let Some(cam) = &self.cam {
+                let mut full = cam.full_preview.load(std::sync::atomic::Ordering::Relaxed);
+                if ui.checkbox(&mut full,"Full detail preview").on_hover_text("Uses the final mesh resolution. Turn off for faster updates in large rooms.").changed(){
+                    cam.full_preview.store(full,std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             ui.checkbox(&mut self.show_gaps, "Show missing areas");
             if self.show_gaps {
                 self.gap_hint(ui);
@@ -749,8 +839,13 @@ impl App {
         if self.show_gaps {
             self.gap_hint(ui);
         }
+        ui.checkbox(&mut self.record_views, "Record tracked views locally");
+        if self.record_views {
+            note(ui,"Multi-view only. Saves full photos including the background, depth and poses in Kinectic Sessions. Up to 4 GB per scan.");
+        }
         let room = self.profile == 1;
         let enabled = self.motor.is_none()
+            && self.writing.is_none()
             && !self.model.indices.is_empty()
             && (!self.settings.detail || self.tracking.is_empty());
         ui.add_enabled_ui(enabled, |ui| {
@@ -1277,6 +1372,7 @@ impl App {
         let mat = self.orbit.transform(rect);
         if !self.model.vertices.is_empty() {
             render::Scene {
+                photo: self.recent.clone(),
                 gaps: if (review && self.inspect_gaps) || (!review && self.show_gaps) {
                     self.gaps.clone()
                 } else {
@@ -1372,9 +1468,11 @@ impl App {
         if !review {
             if let Some(photo) = &self.photo {
                 let w = if self.camera_large {
-                    (rect.width() * 0.72).min(rect.height() * 1.05)
+                    (rect.width() - 36.)
+                        .min((rect.height() - 68.) * photo.aspect_ratio())
+                        .max(1.)
                 } else {
-                    (rect.width() * 0.23).clamp(148., 250.)
+                    (rect.width() * 0.30).clamp(158., 390.)
                 };
                 let size = vec2(w, w / photo.aspect_ratio());
                 let frame = if self.camera_large {
@@ -1613,6 +1711,7 @@ impl eframe::App for App {
             if ctx.input(|i| i.key_pressed(Key::Space))
                 && self.mode != Mode::Review
                 && self.timer.is_none()
+                && self.writing.is_none()
                 && self.motor.is_none()
             {
                 if self.mode == Mode::Fuse {

@@ -65,6 +65,8 @@ pub struct Preview {
     pub model: Model,
 }
 pub struct Camera {
+    pub archive: Slot<crate::archive::Archive>,
+    pub recovering: Slot<String>,
     pub picture: Slot<crate::photos::Pixels>,
     pub matched: Slot<(u64, crate::photos::Photo)>,
     pub preview: Slot<Preview>,
@@ -72,6 +74,7 @@ pub struct Camera {
     pub latest: Arc<Mutex<Option<Update>>>,
     pub error: Arc<Mutex<Option<String>>>,
     pub paused: Arc<AtomicBool>,
+    pub full_preview: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -168,6 +171,11 @@ impl Camera {
         Self::create(initial, true, hd)
     }
     fn create(initial: Settings, interactive: bool, hd: bool) -> Self {
+        let archive: Slot<crate::archive::Archive> = Arc::default();
+        let recorder = archive.clone();
+        let recovering: Slot<String> = Arc::default();
+        let retry = recovering.clone();
+        let watchdog = recovering.clone();
         let picture = Arc::new(Mutex::new(None));
         let photo = picture.clone();
         let matched = Arc::new(Mutex::new(None));
@@ -180,6 +188,8 @@ impl Camera {
         let stop = Arc::new(AtomicBool::new(false));
         let (halt, out, err) = (stop.clone(), latest.clone(), error.clone());
         let paused = Arc::new(AtomicBool::new(false));
+        let full_preview = Arc::new(AtomicBool::new(hd && interactive));
+        let fine = full_preview.clone();
         let hold = paused.clone();
         let worker = thread::spawn(move || {
             let input = Arc::new(Mutex::new(None));
@@ -187,20 +197,43 @@ impl Camera {
             let quit = halt.clone();
             let failed = err.clone();
             let sensor = thread::spawn(move || {
-                let receive = |f: Frame, rgb: Vec<[u8; 3]>| {
-                    let raw = Arc::new(rgb);
-                    if interactive {
-                        *photo.lock().unwrap() = Some(raw.clone());
+                for attempt in 0..=2 {
+                    if quit.load(Ordering::Relaxed) {
+                        break;
                     }
-                    *buffer.lock().unwrap() = Some((f, raw));
-                };
-                let result = if hd {
-                    freenect::stream_hd(&quit, receive)
-                } else {
-                    freenect::stream_photos(&quit, receive)
-                };
-                if let Err(e) = result {
-                    *failed.lock().unwrap() = Some(e);
+                    let receive = |f: Frame, rgb: Vec<[u8; 3]>| {
+                        retry.lock().unwrap().take();
+                        let raw = Arc::new(rgb);
+                        if interactive {
+                            *photo.lock().unwrap() = Some(raw.clone());
+                        }
+                        *buffer.lock().unwrap() = Some((f, raw));
+                    };
+                    let result = if hd {
+                        freenect::stream_hd(&quit, receive)
+                    } else {
+                        freenect::stream_photos(&quit, receive)
+                    };
+                    match result {
+                        Ok(()) => break,
+                        Err(e) if attempt == 2 || !interactive => {
+                            retry.lock().unwrap().take();
+                            *failed.lock().unwrap() = Some(e);
+                            break;
+                        }
+                        Err(e) => {
+                            *retry.lock().unwrap() = Some(format!(
+                                "Reopening camera ({} of 2). Hold still. {e}",
+                                attempt + 1
+                            ));
+                            for _ in 0..10 {
+                                if quit.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(80));
+                            }
+                        }
+                    }
                 }
             });
             let mut last_frame = Instant::now();
@@ -261,12 +294,11 @@ impl Camera {
                 }
                 let next = input.lock().unwrap().take();
                 let Some((mut f, raw)) = next else {
-                    if last_frame.elapsed() > Duration::from_secs(7) {
-                        let mut problem = err.lock().unwrap();
-                        if problem.is_none() {
-                            *problem=Some("The Kinect stream stopped. Finish a partial scan, then reconnect the powered USB adapter.".into());
-                        }
-                        last_frame = Instant::now();
+                    if last_frame.elapsed() > Duration::from_secs(7) && !sensor.is_finished() {
+                        let mut notice = watchdog.lock().unwrap();
+                        notice.get_or_insert_with(|| {
+                            "Waiting for USB frames. Hold still or finish a partial scan.".into()
+                        });
                     }
                     thread::sleep(Duration::from_millis(3));
                     continue;
@@ -366,14 +398,19 @@ impl Camera {
                                             observation = Some(Arc::new(f));
                                         }
                                         if interactive
-                                            && last_snapshot.elapsed() >= Duration::from_millis(250)
+                                            && last_snapshot.elapsed() >= Duration::from_millis(140)
                                             && mesher.as_ref().is_none_or(|task| task.is_finished())
                                         {
                                             let volume = fusion.snapshot();
+                                            let detailed = fine.load(Ordering::Relaxed);
                                             let stage = staged.clone();
                                             last_snapshot = Instant::now();
                                             mesher = Some(thread::spawn(move || {
-                                                let model = volume.live_model();
+                                                let model = if detailed {
+                                                    volume.model()
+                                                } else {
+                                                    volume.live_model()
+                                                };
                                                 if !model.indices.is_empty() {
                                                     *stage.lock().unwrap() = Some(Preview {
                                                         edges: Arc::new(crate::render::open_edges(
@@ -415,17 +452,20 @@ impl Camera {
                 if let Some(observation) =
                     observation.filter(|_| matches!(mode, Mode::Review | Mode::Fuse))
                 {
-                    *accepted_photo.lock().unwrap() = Some((
-                        sequence,
-                        crate::photos::Photo {
-                            frame: good,
-                            up: fusion.up(),
-                            observation,
-                            position: fusion.position(),
-                            forward: fusion.orientation(),
-                            pixels: raw,
-                        },
-                    ));
+                    let photo = crate::photos::Photo {
+                        frame: good,
+                        up: fusion.up(),
+                        observation,
+                        position: fusion.position(),
+                        forward: fusion.orientation(),
+                        pixels: raw,
+                    };
+                    if mode == Mode::Fuse {
+                        if let Some(writer) = recorder.lock().unwrap().as_mut() {
+                            writer.submit(photo.clone());
+                        }
+                    }
+                    *accepted_photo.lock().unwrap() = Some((sequence, photo));
                 }
                 *out.lock().unwrap() = Some(Update {
                     live_edges,
@@ -454,6 +494,8 @@ impl Camera {
             }
         });
         Self {
+            archive,
+            recovering,
             picture,
             matched,
             preview,
@@ -462,6 +504,7 @@ impl Camera {
             error,
             stop,
             paused,
+            full_preview,
             thread: Some(worker),
         }
     }

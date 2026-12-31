@@ -140,6 +140,11 @@ int freenect_process_events_timeout(freenect_context *ctx, struct timeval *timeo
     struct timespec interval = {.tv_nsec = 33000000};
     nanosleep(&interval, NULL);
     uint32_t timestamp = ++device->frames * 33;
+    // Fail in the middle of an ongoing scan, then allow a fresh USB session.
+    if (device->frames == 18 && getenv("KINECT_TEST_DISCONNECT")) {
+        unsetenv("KINECT_TEST_DISCONNECT");
+        return -4;
+    }
     if (device->depth_running && device->depth_cb)
         device->depth_cb(device, device->depth, timestamp);
     if (device->video_running && device->high && device->chunk_cb) {

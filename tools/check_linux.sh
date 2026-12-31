@@ -17,7 +17,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 export KINECT_FREENECT_LIB="$scratch/libfreenect-fixture.so"
 timeout 20 "$binary" --probe
 timeout 50 "$binary" --verify
-timeout 50 "$binary" --verify-hd
+KINECT_TEST_DISCONNECT=1 timeout 50 "$binary" --verify-hd
 timeout 45 "$binary" --sweep-hd room 2 "$scratch/test.ply"
 test -s "$scratch/test.ply"
 for name in view-01.png depth-01.png aligned-01.png views.json; do
