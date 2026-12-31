@@ -1,6 +1,10 @@
 # Scanning with Kinectic
 
-Start on a fixed base with a matte object, diffuse light and a ruler beside the object. Keep all three in the same position while you check the preview. Set **Near** and **Far** to include the surface. Getting too close can leave a sharp color photo with no usable depth.
+Choose **Room**, **Person**, **Object** or **Close-up**. Press **Space** or the purple start button for continuous capture. Move around a stationary subject, pause if necessary and press **Space** again to finish. To take a single view, expand **Scanning alone · still capture**. Only stills use a timer.
+
+**Quality** groups color mode, depth limits and mesh detail. **Motor tilt** shows the measured angle and movement controls. **Recording** lets you save the full color and depth sequence. Recording is optional.
+
+Watch the distance bar as you approach or pull back. Its label follows the central surface or the isolated torso. A sudden jump to another surface resets the trend. Millimeters per depth pixel estimate horizontal sample spacing on a flat surface facing the camera. The number says nothing about error along the depth axis. If depth disappears, back up. Approach fine details gradually so the tracker can match the next view.
 
 ## Color and detail
 
@@ -11,7 +15,7 @@ Start on a fixed base with a matte object, diffuse light and a ruler beside the 
 
 The native driver reads the last 48 Bayer samples from the final USB packet. Older recordings and the OpenKinect fallback use 959 complete rows. Color and depth exposures can fall several milliseconds apart, so moving quickly can still shift color across edges.
 
-**Fuse between photos** adds real intermediate depth observations after a color view has established tracking. On the tested 1473, the driver receives about 30 depth frames/s in either color mode. Clear this option to fuse paired views alone.
+During capture, open **Preview and coverage**. **Fuse between photos** adds real intermediate depth observations after a color view has established tracking. On the tested 1473, the driver receives about 30 depth frames/s in either color mode. Clear this option to fuse paired views alone.
 
 Choose **Record color and depth** and keep **Save depth between photos** checked to retain additional tracked geometry. Each `depth-NNNNNN` folder contains a 16-bit depth map, camera pose, intrinsics, section and accepted frame number. Rebuilding with saved poses merges the two streams in accepted order. The photo browser and tracking from scratch still use RGB-D pairs. Photo writes have priority. The archive summary counts saved and skipped extra frames separately, and all observations share the 4 GB recording limit.
 
@@ -27,7 +31,7 @@ The default preview samples the volume at twice the voxel spacing. **Full detail
 
 ### Keep the original sensor samples
 
-For a fast room pass choose **Room → Sharper color → Sensor originals**. Choose a duration and click **Record sensor originals**. This captures the entire field of view, including the background. Kinectic pauses the live preview to prioritize USB and disk. The progress screen shows the file size. Move slowly, pause at corners and click **Stop and build** to finish early.
+For a fast room pass choose **Room → Quality → Sharper color**, then **Recording → Sensor originals**. Choose a duration and click **Record sensor originals**. This captures the entire field of view, including the background. Kinectic pauses the live preview to prioritize USB and disk. The progress screen shows the file size. Move slowly, pause at corners and click **Stop and build** to finish early.
 
 The app saves `original.kraw` and a `Room` folder under **Kinectic Sessions**. It builds the room at 0.7–4 m using the selected voxel size. Large tracking gaps can produce separate sections. The raw file keeps the full, uncropped measurements, including observations the room tracker could not use. Budget about 27.5 MB/s of local storage plus mesh space. Keep recordings private.
 
@@ -66,9 +70,9 @@ kinectic --stack-color "Recording-123456" 12 detail.png
 ## Move through a room
 
 1. Start from a corner with several objects in view. The Room preset uses 0.7–4 m. Check the live depth map. Enable **Outline missing areas on mesh** to see the boundaries. The depth map shows weak or absent readings. Purple edges mark open boundaries, including real openings and the outer rim of the scan.
-2. Enable **Record color and depth** if you want to rebuild the scan. Click **Start room scan**. For other subjects use **Start multi-view scan**.
+2. Enable **Record color and depth** if you want to rebuild the scan. Click **Start room scan**. Space starts the selected subject and ends the pass.
 3. Move slowly, keeping a corner or curved surface in view. **Keep whole scan in view** follows the growing mesh. Manual pan or zoom disables it. Press **F** to fit the scan again.
-4. Watch the accepted and skipped counts. If tracking slips, retrace your last movement. If the camera reader stops, hold the same view during up to five restart attempts. Use **Finish partial scan** if it cannot resume. Save the partial mesh before reconnecting the powered adapter.
+4. Open **Tracking and recording** for accepted and skipped counts. If tracking slips, retrace your last movement. If the camera reader stops, hold the same view during up to five restart attempts. Use **Finish partial scan** if it cannot resume. Save the partial mesh before reconnecting the powered adapter.
 5. Revisit gaps from a slightly different angle. Select **Finish scan**, then **Save mesh…**. Use a new PLY filename. Save the original photos separately before starting over.
 
 If a closer surface suddenly appears, Kinectic waits for four more consistent depth readings before integrating it. A fan or a pet can still appear in the mesh if it stays in view. Revisit the area when clear. Glass, water and glossy finishes may return invalid or misleading depth. Leave uncertain gaps visible for review.
@@ -91,7 +95,23 @@ Keep the base fixed, head clear and cable loose. Use **Down 5°**, **Up 5°** or
 
 Ask for consent and explain where you will keep the photos. Place the level Kinect at waist height with a clear view of the floor. Start around 2.5 m away. Center the torso, keep feet apart and hold arms slightly away from the sides. Fitted matte clothing helps preserve the silhouette.
 
-**Person** starts with a 15-second timer. Start a still, step into view and hold the pose. On Windows a tone marks the start and two tones mark the end. The app looks for a centered torso, suppresses the floor and checks for clipping. Inspect the head, feet, hands and gaps around the limbs before using measurements. For more angles, have another person move the camera slowly while the subject stays still.
+Choose **Person → Start body scan**. Hold the Kinect by the base, keep the cable slack and move slowly around the person. They should stay in the same pose. Keep some stationary furniture in view. The tracker uses the surrounding scene to estimate the camera path, then integrates depth from the isolated person. The mask uses shape and depth, so nearby objects can still confuse it.
+
+Follow the angle ring. Revisit the sides and underarms from a different height. Move back if the head or feet leave the picture. Use **Pause scan** to take a break, return to the last tracked view and choose **Resume here**. Set the base down before any tilt adjustment. Choose **Finish scan** and check the head, feet, hands and gaps between limbs. A closed outline can still include clothing or an arm.
+
+For a self portrait, expand **Scanning alone · still capture**, keep the **15-second timer** checked and select **Capture still**. On Windows a tone marks the start and two tones mark the end. Only the visible side can be measured.
+
+## Inspect print and surface shading
+
+Use **Sharper color** and approach a book gradually. Keep the cover facing the sensor in diffuse light. Pause briefly when the lettering is centered. A closer, front-facing view can improve the stored mesh color while more distant depth still helps tracking. Close-up works best with a separate object and a visible border. If a flat cover fills the frame and the mask drops it, back away or use Object.
+
+After finishing, click print or a high-contrast edge on the mesh. **HD detail** checks the point against depth and registration in up to 24 retained photos, then shows the sharpest matching crop. **Full size** opens the original. If no registered view matches, try a nearby edge. A PLY on its own contains no source photos.
+
+**Compare 2× print enhancement** shows a second crop below the original. A small local model trained on synthetic lettering estimates extra pixels. It can change the appearance of characters. Read numbers from the original. The estimate never changes the photos, mesh, measurements or exported texture. To check the [training procedure](../tools/train_print.py), use NumPy, Pillow and the listed Windows fonts. The filter is separate from multi-photo reconstruction.
+
+**Studio** uses registered color, smooth normals, a directional shadow map and soft fill light. **Color** removes that lighting. **Clay** shows form without the projected photograph. Shading leaves the vertex positions unchanged. Windows requests 4× multisampling. Set `KINECTIC_NO_MSAA=1` to disable it on a graphics driver that cannot supply that mode.
+
+**Export 4K view** renders the current viewpoint. Native 4K is the default. Windows installations with the [optional NVIDIA DLSS bridge](dlss.md) can also reconstruct a 4K still from eight subpixel views. Neither method changes the sensor resolution.
 
 ## Inspect and measure
 

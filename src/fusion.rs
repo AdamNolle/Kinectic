@@ -437,6 +437,7 @@ struct Voxel {
     weight: f32,
     color: [u16; 3],
     color_weight: u8,
+    best_color: u8,
 }
 
 impl Voxel {
@@ -444,6 +445,18 @@ impl Voxel {
         self.distance += (distance - self.distance) * (weight / (self.weight + weight));
         self.weight = (self.weight + weight).min(32.0);
         if let Some(color) = color {
+            // A distant or grazing view can wash out print seen up close.
+            // Keep fusing its depth, but average color among comparable views.
+            let quality = (weight * 255.).round().clamp(1., 255.) as u8;
+            if u16::from(quality) * 4 < u16::from(self.best_color) * 3 {
+                return;
+            }
+            if u16::from(quality) * 3 > u16::from(self.best_color) * 4 {
+                self.color_weight = 0;
+            } else if quality > self.best_color {
+                self.color_weight = self.color_weight.min(4);
+            }
+            self.best_color = self.best_color.max(quality);
             let divisor = f32::from(self.color_weight) + 1.0;
             for (channel, sample) in self.color.iter_mut().zip(color) {
                 let mean = f32::from(*channel);
@@ -504,6 +517,7 @@ fn keyframe_score(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> f64 
 
 pub struct Fusion {
     voxel: f32,
+    tracking_only: bool,
     blocks: HashMap<Grid, BlockData>,
     previous: Arc<[DepthMap]>,
     pose: Pose,
@@ -528,6 +542,7 @@ impl Fusion {
         };
         Self {
             voxel: voxel_mm * 0.001,
+            tracking_only: false,
             blocks: HashMap::new(),
             previous: Arc::from([]),
             pose: Pose::identity(),
@@ -547,6 +562,35 @@ impl Fusion {
         self.pose.translation.vector.into()
     }
 
+    /// A camera path can use scene features which must never enter the subject mesh.
+    pub(crate) fn scene_tracker() -> Self {
+        Self {
+            tracking_only: true,
+            ..Self::new(12.)
+        }
+    }
+
+    pub(crate) fn integrate_subject(
+        &mut self,
+        scene: &Self,
+        frame: &Frame,
+        near: u16,
+        far: u16,
+    ) -> Result<(), String> {
+        debug_assert!(scene.tracking_only && scene.accepted > 0);
+        let map = DepthMap::from_frame(frame, near, far).ok_or("Invalid subject depth map.")?;
+        if map.normal_count < 32 {
+            return Err("Center the subject for more depth.".into());
+        }
+        self.integrate_at(frame, &map, scene.pose)?;
+        self.previous = Arc::from([map]);
+        self.pose = scene.pose;
+        self.revisits = scene.revisits;
+        self.refinements = scene.refinements;
+        self.accepted += 1;
+        Ok(())
+    }
+
     pub fn up(&self) -> [f32; 3] {
         (self.pose.rotation * Vec3::y()).into()
     }
@@ -560,6 +604,7 @@ impl Fusion {
     pub fn snapshot(&self) -> Self {
         Self {
             voxel: self.voxel,
+            tracking_only: self.tracking_only,
             blocks: self.blocks.clone(),
             pose: self.pose,
             previous: Arc::from([]),
@@ -953,7 +998,9 @@ impl Fusion {
         revisited: bool,
     ) -> Result<(), String> {
         let pose = normalized_pose(pose);
-        self.integrate_at(frame, &maps[0], pose)?;
+        if !self.tracking_only {
+            self.integrate_at(frame, &maps[0], pose)?;
+        }
         self.record_revisit_state(&maps, pose, revisited);
         let add_keyframe = self.keyframes.back().is_none_or(|reference| {
             let motion = compose_pose(reference.pose.inverse(), pose);
@@ -1768,6 +1815,7 @@ mod tests {
         assert!(max_angle_error < 0.025);
         assert!(fusion.pose.translation.vector.norm() < 0.025);
         assert!(fusion.revisits >= 1);
+        crate::sim_subjects::save_fixture("Room.ply", &fusion.model());
     }
 
     #[test]
@@ -1941,6 +1989,24 @@ mod tests {
             .indices
             .iter()
             .all(|&i| (i as usize) < model.vertices.len()));
+    }
+
+    #[test]
+    fn closer_color_replaces_distant_blur_and_survives_pulling_back() {
+        let mut v = Voxel::default();
+        assert_eq!(std::mem::size_of::<Voxel>(), 16);
+        for _ in 0..30 {
+            v.update(0.1, 0.31, Some([120; 3]));
+        }
+        v.update(0., 0.80, Some([12; 3]));
+        v.update(0., 0.79, Some([14; 3]));
+        assert_eq!(v.rgb(), [13; 3]);
+        let weight = v.weight;
+        for _ in 0..30 {
+            v.update(0.1, 0.31, Some([120; 3]));
+        }
+        assert!(v.weight > weight);
+        assert_eq!(v.rgb(), [13; 3]);
     }
 
     #[test]

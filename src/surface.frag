@@ -2,6 +2,12 @@
 in vec4 rgb;
 in vec3 viewpos;
 in vec3 world_pos;
+in vec3 view_normal;
+uniform bool smooth_normals;
+uniform mat4 light_view;
+uniform bool shadows;
+uniform sampler2DShadow shadow_depth;
+uniform vec2 normal_blend;
 uniform bool project_view;
 uniform mat4 camera_view;
 uniform vec4 intrinsics;
@@ -21,14 +27,62 @@ out vec4 result;
 
 const vec3 purple = vec3(.46,.15,.96);
 const vec3 paper = vec3(.98,.965,1.);
-vec3 studio_surface() {
+vec3 surface_normal() {
     // Derive the face normal from the scanned geometry in scaled view space.
     vec3 scaled = viewpos * aspect;
     vec3 area = cross(dFdx(scaled), dFdy(scaled));
     float area_sq = dot(area, area);
     vec3 normal = vec3(0., 0., 1.);
-    if (area_sq > 1e-20) normal = area * inversesqrt(area_sq);
+    if (area_sq > 1e-20 && area_sq < 1e20) normal = area * inversesqrt(area_sq);
+    if (smooth_normals) {
+        float smooth_sq = dot(view_normal, view_normal);
+        if (smooth_sq > 1e-12 && smooth_sq < 1e20) {
+            vec3 smooth_normal = view_normal * inversesqrt(smooth_sq);
+            float alignment = dot(normal, smooth_normal);
+            if (alignment < 0.) smooth_normal = -smooth_normal;
+            float weight = smoothstep(normal_blend.x, normal_blend.y, abs(alignment));
+            normal = normalize(mix(normal, smooth_normal, weight));
+        }
+    }
 
+    return normal;
+}
+
+float visibility(float cosine) {
+    if (!shadows) return 1.;
+    vec3 uv = (light_view * vec4(world_pos,1.)).xyz * .5 + .5;
+    vec3 edge = abs(uv - .5);
+    float fade = smoothstep(.44, .49, max(edge.x, max(edge.y, edge.z)));
+    if (fade >= 1.) return 1.;
+    float step_size = 1. / float(textureSize(shadow_depth,0).x);
+    uv.z -= (.8 + 3.5 * (1. - cosine)) * step_size;
+    float sum = 0.;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+            sum += texture(shadow_depth, uv + vec3(vec2(x,y) * step_size * 1.35,0.));
+    return mix(sum / 9., 1., fade);
+}
+
+// A broad warm key, cool skylight, and a restrained dielectric reflection.
+vec3 lit_scan(vec3 color) {
+    vec3 n = surface_normal();
+    vec3 key = normalize(vec3(-.48,.74,.82));
+    vec3 eye = vec3(0.,0.,1.);
+    float incidence = max(dot(n,key),0.);
+    float sun = incidence * visibility(incidence);
+    vec3 ambient = mix(vec3(.30,.265,.235), vec3(.54,.60,.74), .5 + .5*n.y);
+    float n_dot_h = max(dot(n,normalize(key+eye)),0.);
+    float gloss = .025 * pow(n_dot_h,36.) * sun;
+    vec3 radiance = pow(max(color,vec3(0.)),vec3(2.2))
+        * (ambient + vec3(.86,.80,.71)*sun) + gloss;
+    // Roll highlights gently into white while preserving shadow contrast.
+    vec3 excess = max(radiance - .8, vec3(0.));
+    radiance = min(radiance,vec3(.8)) + excess / (1. + 5. * excess);
+    return pow(radiance,vec3(1./2.2));
+}
+
+vec3 studio_surface() {
+    vec3 normal = surface_normal();
     const vec3 eye = vec3(0., 0., 1.);
     vec3 key = normalize(vec3(-.38, .65, .8));
     vec3 fill = normalize(vec3(.72, .15, .66));
@@ -82,6 +136,7 @@ vec3 reproject(vec3 base) {
 }
 void main(){
     if(world_pos.y>clip_y) discard;
+    if(mode==6) { result=vec4(0.); return; }
 if(gap_overlay){
 result=vec4(.78,.29,1.,1.);
 return;
@@ -92,7 +147,8 @@ return;
     float lum=dot(rgb.rgb,vec3(.2126,.7152,.0722));
 
     vec3 col=rgb.rgb;
- if(mode==0 && project_view) col=reproject(col);
+ if((mode==0 || mode==5) && project_view) col=reproject(col);
+    if(mode==5) col=lit_scan(col);
     if(mode==1) col=studio_surface();
     if(mode==2) col=ramp;
     if(mode==3) col=rgb.rgb;

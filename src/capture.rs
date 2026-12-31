@@ -64,6 +64,7 @@ pub struct Update {
     pub message: String,
     pub fps: f32,
     pub center: Option<u16>,
+    pub depth_fx: f32,
 }
 type Slot<T> = Arc<Mutex<Option<T>>>;
 
@@ -264,7 +265,7 @@ pub fn still(frames: &[Frame], s: Settings) -> Result<Model, String> {
     }
     Ok(m)
 }
-pub fn process(f: &mut Frame, s: Settings) -> Result<(), String> {
+fn crop(f: &mut Frame, s: Settings) {
     if s.crop < 100 {
         let pad_x = f.width * (100 - s.crop as usize) / 200;
         let pad_y = f.height * (100 - s.crop as usize) / 200;
@@ -277,6 +278,10 @@ pub fn process(f: &mut Frame, s: Settings) -> Result<(), String> {
             }
         }
     }
+}
+
+pub fn process(f: &mut Frame, s: Settings) -> Result<(), String> {
+    crop(f, s);
     if s.detail {
         crate::detail::isolate(f, s.near, s.far)?;
     }
@@ -285,6 +290,79 @@ pub fn process(f: &mut Frame, s: Settings) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The operator walks around a stationary person. Keep room features in the
+/// camera reference, and only ever send the isolated depth to the body volume.
+pub(crate) struct SubjectTracker {
+    scene: Fusion,
+    reference: Option<ColorReference>,
+}
+
+impl SubjectTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            scene: Fusion::scene_tracker(),
+            reference: None,
+        }
+    }
+
+    pub(crate) fn integrate(
+        &mut self,
+        volume: &mut Fusion,
+        frame: &mut Frame,
+        s: Settings,
+        auxiliary: bool,
+    ) -> Result<(), String> {
+        let scene_settings = Settings {
+            near: s.near.min(700),
+            far: s.far.max(4000),
+            ..s
+        };
+        let tracked = if auxiliary {
+            self.scene
+                .integrate(frame, scene_settings.near, scene_settings.far)
+        } else {
+            let result = ColorReference::track(
+                self.reference.as_ref(),
+                &mut self.scene,
+                frame,
+                scene_settings,
+            );
+            if result.is_ok() {
+                self.reference = Some(ColorReference::new(Arc::new(frame.clone()), &self.scene));
+            }
+            result
+        };
+        crop(frame, s);
+        let mask = if s.body {
+            body::isolate_handheld(frame, s.near, s.far)
+        } else {
+            crate::detail::isolate(frame, s.near, s.far)
+        };
+        if let Err(e) = mask {
+            frame.depth.fill(0);
+            return Err(e);
+        }
+        tracked?;
+        volume.integrate_subject(&self.scene, frame, s.near, s.far)
+    }
+}
+
+fn torso_depth(frame: &Frame) -> Option<u16> {
+    let mut depths: Vec<_> = frame
+        .depth
+        .chunks_exact(frame.width)
+        .skip(frame.height / 3)
+        .take(frame.height / 3)
+        .step_by(4)
+        .flat_map(|row| row[frame.width / 3..frame.width * 2 / 3].iter().step_by(4))
+        .copied()
+        .filter(|d| *d > 0)
+        .collect();
+    let mid = depths.len() / 2;
+    (depths.len() >= 12).then(|| *depths.select_nth_unstable(mid).1)
+}
+
 impl Camera {
     pub fn tilt(&self, target: i32, reply: Sender<Result<f32, String>>) {
         if let Err(e) = self.tilt.send((target, reply)) {
@@ -486,6 +564,7 @@ impl Camera {
             let mut mode = Mode::Live;
             let mut sequence = 0;
             let mut fusion = Fusion::new(s.voxel);
+            let mut subject_tracker = SubjectTracker::new();
             let mut previous: Option<ColorReference> = None;
             let mut burst = Vec::new();
             let mut burst_start = Instant::now();
@@ -507,6 +586,7 @@ impl Camera {
                     burst.clear();
                     if matches!(mode, Mode::Fuse | Mode::Live | Mode::Burst) {
                         fusion = Fusion::new(s.voxel);
+                        subject_tracker = SubjectTracker::new();
                         previous = None;
                         room = crate::sections::Room::start(if mode == Mode::Fuse {
                             folder.lock().unwrap().take()
@@ -557,6 +637,7 @@ impl Camera {
                         },
                         fps,
                         center: None,
+                        depth_fx: 0.,
                     });
                     continue;
                 }
@@ -578,7 +659,7 @@ impl Camera {
                 let auxiliary = raw.is_empty();
                 if auxiliary {
                     if mode != Mode::Fuse
-                        || previous.is_none()
+                        || (!s.body && !s.detail && previous.is_none())
                         || !auxiliary_ready.load(Ordering::Relaxed)
                         || hold.load(Ordering::Relaxed)
                         || !use_extra.load(Ordering::Relaxed)
@@ -601,7 +682,8 @@ impl Camera {
                     }
                 }
                 distances[..n].sort_unstable();
-                let center = (n >= 12).then_some(distances[n / 2]);
+                let depth_fx = f.fx;
+                let mut center = (n >= 12).then_some(distances[n / 2]);
                 let coverage = f
                     .depth
                     .iter()
@@ -616,8 +698,19 @@ impl Camera {
                 let mut observation = None;
                 let mut live_color = None;
                 let mut live_edges = None;
-                let model = match if s.detail && mode == Mode::Burst {
+                let model = match if (s.detail && mode == Mode::Burst)
+                    || ((s.body || s.detail) && mode == Mode::Fuse)
+                {
                     Ok(())
+                } else if s.body && mode == Mode::Live {
+                    crop(&mut f, s);
+                    let mask = body::isolate_handheld(&mut f, s.near, s.far);
+                    if mask.is_ok() {
+                        center = torso_depth(&f);
+                    } else {
+                        f.depth.fill(0);
+                    }
+                    mask
                 } else {
                     process(&mut f, s)
                 } {
@@ -680,12 +773,21 @@ impl Camera {
                             None
                         }
                         Mode::Fuse => {
-                            let mut result = if auxiliary {
+                            let mut result = if s.body || s.detail {
+                                let result =
+                                    subject_tracker.integrate(&mut fusion, &mut f, s, auxiliary);
+                                if s.body {
+                                    center = torso_depth(&f);
+                                }
+                                result
+                            } else if auxiliary {
                                 fusion.integrate(&f, s.near, s.far)
                             } else {
                                 ColorReference::track(previous.as_ref(), &mut fusion, &f, s)
                             };
-                            if !auxiliary
+                            if !s.body
+                                && !s.detail
+                                && !auxiliary
                                 && result.is_err()
                                 && previous.is_some()
                                 && room.resume(&mut fusion, &f, s)
@@ -721,8 +823,10 @@ impl Camera {
                                         }
                                     } else {
                                         let frame = Arc::new(f);
-                                        previous =
-                                            Some(ColorReference::new(frame.clone(), &fusion));
+                                        if !s.body && !s.detail {
+                                            previous =
+                                                Some(ColorReference::new(frame.clone(), &fusion));
+                                        }
                                         observation = Some(frame);
                                         auxiliary_ready.store(
                                             interactive && hd && use_extra.load(Ordering::Relaxed),
@@ -874,6 +978,7 @@ impl Camera {
                     message,
                     fps,
                     center,
+                    depth_fx,
                 });
             }
             // A USB driver can block in teardown after a disconnect. Its thread

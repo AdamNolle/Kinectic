@@ -8,22 +8,31 @@ use glam::{Mat4, Vec3};
 use std::sync::{Arc, Mutex, Weak};
 
 mod capture;
+#[cfg(windows)]
+pub use capture::compare;
+mod normals;
+mod shadow;
 
 const VERT: &str = r#"#version 330 core
 layout(location=0) in vec3 position;
 layout(location=1) in vec4 color;
+layout(location=2) in vec4 packed_normal;
 uniform mat4 transform;
+uniform mat3 normal_transform;
+uniform bool smooth_normals;
 uniform float spot;
 uniform bool gap_overlay;
 out vec4 rgb;
 out vec3 viewpos;
 out vec3 world_pos;
+out vec3 view_normal;
 out float depth;
 void main(){
  gl_Position=transform*vec4(position,1.0);
  if(gap_overlay) gl_Position.z-=.000015*gl_Position.w;
  viewpos=gl_Position.xyz;
  world_pos=position;
+ view_normal=smooth_normals ? normal_transform*packed_normal.xyz : vec3(0.);
  rgb=color;
  depth=-position.z;
  gl_PointSize=spot;
@@ -33,12 +42,16 @@ pub struct Renderer {
     program: glow::Program,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
+    normals_vbo: glow::Buffer,
+    shadow: Option<shadow::Map>,
+    shadow_unavailable: bool,
     ibo: glow::Buffer,
     gaps_ibo: glow::Buffer,
     rgbd: [glow::Texture; 4],
     observation: Weak<crate::Frame>,
     photo_pixels: Weak<Vec<[u8; 3]>>,
     generation: u64,
+    normals_generation: Option<u64>,
     gaps_generation: Option<(u64, Weak<Vec<u32>>)>,
 }
 impl Renderer {
@@ -60,6 +73,7 @@ impl Renderer {
         }
         let vao = gl.create_vertex_array()?;
         let vbo = gl.create_buffer()?;
+        let normals_vbo = gl.create_buffer()?;
         let ibo = gl.create_buffer()?;
         let gaps_ibo = gl.create_buffer()?;
         gl.bind_vertex_array(Some(vao));
@@ -69,11 +83,16 @@ impl Renderer {
         gl.enable_vertex_attrib_array(1);
         gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 16, 0);
         gl.vertex_attrib_pointer_f32(1, 4, glow::UNSIGNED_BYTE, true, 16, 12);
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(normals_vbo));
+        gl.vertex_attrib_pointer_f32(2, 4, glow::BYTE, true, 4, 0);
         gl.bind_vertex_array(None);
         Ok(Self {
             program,
             vao,
             vbo,
+            normals_vbo,
+            shadow: None,
+            shadow_unavailable: false,
             ibo,
             gaps_ibo,
             rgbd: [
@@ -85,6 +104,7 @@ impl Renderer {
             observation: Weak::new(),
             photo_pixels: Weak::new(),
             generation: u64::MAX,
+            normals_generation: None,
             gaps_generation: None,
         })
     }
@@ -92,6 +112,10 @@ impl Renderer {
         gl.delete_program(self.program);
         gl.delete_vertex_array(self.vao);
         gl.delete_buffer(self.vbo);
+        gl.delete_buffer(self.normals_vbo);
+        if let Some(map) = &self.shadow {
+            map.destroy(gl);
+        }
         gl.delete_buffer(self.ibo);
         gl.delete_buffer(self.gaps_ibo);
         for texture in self.rgbd {
@@ -99,6 +123,7 @@ impl Renderer {
         }
     }
 }
+#[derive(Clone)]
 pub struct Scene {
     pub clip_y: f32,
     pub overlay: bool,
@@ -160,6 +185,7 @@ impl Scene {
                 glow::DYNAMIC_DRAW,
             );
             r.generation = self.id;
+            r.normals_generation = None;
         }
         gl.depth_mask(true);
         gl.enable(glow::DEPTH_TEST);
@@ -172,7 +198,7 @@ impl Scene {
         let overlay = loc("gap_overlay");
         gl.uniform_1_f32(loc("clip_y").as_ref(), self.clip_y);
         let projection = self.photo.as_ref().filter(|p| {
-            self.mode == 0
+            matches!(self.mode, 0 | 5)
                 && p.observation.depth.len() == 640 * 480
                 && p.observation.rgb.len() == 640 * 480
         });
@@ -264,15 +290,64 @@ impl Scene {
             gl.uniform_4_f32(loc("intrinsics").as_ref(), f.fx, f.fy, f.cx, f.cy);
         }
         gl.uniform_1_i32(overlay.as_ref(), 0);
-        gl.uniform_matrix_4_f32_slice(loc("transform").as_ref(), false, &self.mat.to_cols_array());
-        gl.uniform_1_i32(loc("mode").as_ref(), self.mode);
-        gl.uniform_2_f32(loc("range").as_ref(), self.range[0], self.range[1]);
-        gl.uniform_3_f32(
-            loc("aspect").as_ref(),
+        gl.uniform_1_i32(loc("shadow_depth").as_ref(), 4);
+        let aspect = Vec3::new(
             self.rect.aspect_ratio(),
             1.,
             -self.mat.row(1).truncate().length() * 10.,
         );
+        let shadows = self.mode == 5
+            && !self.overlay
+            && !self.model.indices.is_empty()
+            && !r.shadow_unavailable;
+        let mut previous_unit = glow::TEXTURE0;
+        let mut previous_depth = None;
+        if shadows {
+            previous_unit = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+            gl.active_texture(glow::TEXTURE4);
+            previous_depth = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            if r.shadow.is_none() {
+                r.shadow = shadow::Map::new(gl);
+                r.shadow_unavailable = r.shadow.is_none();
+            }
+            if let Some(map) = r.shadow.as_mut() {
+                map.bind(gl, self, shadow::light_view(self.mat, aspect), program);
+            }
+        }
+        gl.uniform_1_i32(
+            loc("shadows").as_ref(),
+            i32::from(shadows && r.shadow.is_some()),
+        );
+        gl.uniform_matrix_4_f32_slice(loc("transform").as_ref(), false, &self.mat.to_cols_array());
+        gl.uniform_1_i32(loc("mode").as_ref(), self.mode);
+        gl.uniform_2_f32(loc("range").as_ref(), self.range[0], self.range[1]);
+        gl.uniform_3_f32(loc("aspect").as_ref(), aspect.x, aspect.y, aspect.z);
+        let smooth = if matches!(self.mode, 1 | 5) && !self.model.indices.is_empty() {
+            normals::display_matrix(self.mat, aspect)
+        } else {
+            None
+        };
+        gl.uniform_1_i32(loc("smooth_normals").as_ref(), i32::from(smooth.is_some()));
+        if let Some(matrix) = smooth {
+            if r.normals_generation != Some(self.id) {
+                let values = normals::packed(&self.model);
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(r.normals_vbo));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    bytemuck::cast_slice(&values),
+                    glow::DYNAMIC_DRAW,
+                );
+                r.normals_generation = Some(self.id);
+            }
+            gl.enable_vertex_attrib_array(2);
+            gl.uniform_matrix_3_f32_slice(
+                loc("normal_transform").as_ref(),
+                false,
+                &matrix.to_cols_array(),
+            );
+            let [low, high] = normals::BLEND;
+            gl.uniform_2_f32(loc("normal_blend").as_ref(), low, high);
+        }
         gl.uniform_1_f32(loc("spot").as_ref(), spot);
         if self.mode == 3 || self.model.indices.is_empty() {
             gl.enable(glow::PROGRAM_POINT_SIZE);
@@ -316,6 +391,13 @@ impl Scene {
                 gl.depth_func(glow::LESS);
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(r.ibo));
             }
+        }
+        if smooth.is_some() {
+            gl.disable_vertex_attrib_array(2);
+        }
+        if shadows {
+            gl.bind_texture(glow::TEXTURE_2D, previous_depth);
+            gl.active_texture(previous_unit);
         }
         projection.is_some()
     }

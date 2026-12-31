@@ -61,6 +61,8 @@ mod capture;
 mod circuit;
 mod coverage;
 mod detail;
+#[cfg(windows)]
+mod dlss;
 mod evidence;
 mod export;
 mod hires;
@@ -340,6 +342,10 @@ fn verify_stream(hd: bool, seconds: u64, motor: Option<i32>) -> Result<(), Strin
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("--dlss-4k-worker") if args.len()==1 => dlss::worker(),
+        #[cfg(windows)]
+        Some("--compare-4k") if args.len()==3 => render::compare(Path::new(&args[1]),Path::new(&args[2])),
         #[cfg(windows)]
         Some("--bridge-stdio") if args.len() == 1 || (args.len() == 2 && args[1] == "hd") => {
             bridge::serve(args.len() == 2)

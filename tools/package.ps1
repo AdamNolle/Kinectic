@@ -95,7 +95,7 @@ try {
     Copy-Item -LiteralPath $assemblyFiles -Destination $package
     Copy-Item -LiteralPath (Join-Path $root 'README.md'), (Join-Path $root 'assets/kinectic.ico'),
         (Join-Path $root 'tools/Set up camera.cmd') -Destination $package
-    foreach ($doc in @('distribution.md', 'freenect.md', 'motor.md', 'cad.md', 'mcp.md', 'scanning.md', 'preservation.md', 'kinectic.png', 'review.png', 'performance.svg')) {
+    foreach ($doc in @('distribution.md', 'freenect.md', 'motor.md', 'cad.md', 'mcp.md', 'scanning.md', 'preservation.md', 'kinectic.png', 'review.png', 'performance.svg', 'dlss.md')) {
         Copy-Item -LiteralPath (Join-Path $root "docs/$doc") -Destination $docs
     }
     foreach ($license in @('archivo-OFL.txt', 'instrumentserif-OFL.txt')) {

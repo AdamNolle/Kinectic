@@ -104,6 +104,13 @@ pub fn instrument(p: &Painter, center: Pos2, id: usize, c: Color32) {
                 line(x, y);
             }
         }
+        5 => {
+            p.circle_stroke(center, 3.6, stroke);
+            for i in 0..8 {
+                let dir = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                line(center + dir * 6., center + dir * 8.);
+            }
+        }
         _ => {
             for x in [-1., 1.] {
                 for y in [-1., 1.] {
@@ -119,26 +126,35 @@ pub fn toolbar(ui: &mut Ui, mode: &mut usize) -> bool {
     let mut fit = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.;
-        let compact = ui.available_width() < 610.;
-        for (i, (name, width)) in [
-            ("Color", 81.),
-            ("Clay", 77.),
-            ("Depth", 86.),
-            ("Points", 86.),
-            ("Wireframe", 114.),
-            ("Fit view", 91.),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let w = if compact { width - 9. } else { width };
-            if i == 5 {
+        let compact = ui.available_width() < 664.;
+        let icons_only = ui.available_width() < 590.;
+        for (i, name, width) in [
+            (5, "Studio", 88.),
+            (0, "Color", 81.),
+            (1, "Clay", 77.),
+            (2, "Depth", 86.),
+            (3, "Points", 86.),
+            (4, "Wireframe", 114.),
+            (6, "Fit view", 91.),
+        ] {
+            let w = if icons_only {
+                37.
+            } else if compact {
+                width - 9.
+            } else {
+                width
+            };
+            if i == 6 {
                 ui.add_space((ui.available_width() - w - 2.).max(0.));
             }
             let (r, res) = ui.allocate_exact_size(vec2(w, 34.), Sense::click());
             let res = res
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if i == 5 { "Fit view (F)" } else { name });
+                .on_hover_text(match i {
+                    6 => "Fit view (F)",
+                    5 => "Studio · textured lighting and shadows",
+                    _ => name,
+                });
             res.widget_info(|| {
                 WidgetInfo::selected(WidgetType::SelectableLabel, true, *mode == i, name)
             });
@@ -165,19 +181,31 @@ pub fn toolbar(ui: &mut Ui, mode: &mut usize) -> bool {
             };
             instrument(
                 p,
-                r.left_center() + vec2(if compact { 13. } else { 17. }, 0.),
+                r.left_center()
+                    + vec2(
+                        if icons_only {
+                            w / 2.
+                        } else if compact {
+                            13.
+                        } else {
+                            17.
+                        },
+                        0.,
+                    ),
                 i,
                 col,
             );
-            p.text(
-                r.left_center() + vec2(if compact { 26. } else { 31. }, 0.),
-                Align2::LEFT_CENTER,
-                name,
-                FontId::proportional(13.),
-                if on { PALE } else { col },
-            );
+            if !icons_only {
+                p.text(
+                    r.left_center() + vec2(if compact { 26. } else { 31. }, 0.),
+                    Align2::LEFT_CENTER,
+                    name,
+                    FontId::proportional(13.),
+                    if on { PALE } else { col },
+                );
+            }
             if res.clicked() {
-                if i == 5 {
+                if i == 6 {
                     fit = true
                 } else {
                     *mode = i

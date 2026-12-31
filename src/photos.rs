@@ -4,6 +4,11 @@ use std::io::ErrorKind;
 use std::{path::Path, sync::Arc};
 pub type Pixels = Arc<Vec<[u8; 3]>>;
 
+mod focus;
+pub use focus::sharpest_projection;
+mod learned;
+pub use learned::upscale_print;
+
 pub fn hd_height(count: usize) -> Option<usize> {
     [crate::hires::HEIGHT, crate::hires::COMPLETE_HEIGHT]
         .into_iter()
@@ -27,26 +32,13 @@ pub fn size(pixels: &[[u8; 3]]) -> [usize; 2] {
     }
 }
 impl Photo {
-    fn quality(&self) -> u64 {
-        let [w, _] = size(&self.pixels);
-        self.pixels
-            .chunks_exact(w)
-            .step_by(9)
-            .map(|line| {
-                line.windows(2)
-                    .step_by(7)
-                    .map(|p| u64::from(p[1][1].abs_diff(p[0][1])))
-                    .sum::<u64>()
-            })
-            .sum()
-    }
     pub fn retain(self, photos: &mut Vec<Photo>) {
         let pos = Vec3::from(self.position);
         let view = Vec3::from(self.forward);
         if let Some(existing) = photos.iter_mut().find(|p| {
             Vec3::from(p.position).distance(pos) < 0.10 && Vec3::from(p.forward).dot(view) > 0.9945
         }) {
-            if self.quality() > existing.quality() {
+            if focus::quality(&self) > focus::quality(existing) {
                 *existing = self;
             }
             return;

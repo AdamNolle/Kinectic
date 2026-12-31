@@ -12,21 +12,12 @@ pub struct Section {
 }
 
 const NO_SUBJECT: &str = "Center your torso on the crosshair and move clear of nearby objects.";
+const NO_HANDHELD_SUBJECT: &str =
+    "Keep the person's torso in view and leave space between them and nearby objects.";
 
 pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
+    validate_frame(frame, near, far)?;
     let (width, height) = (frame.width, frame.height);
-    if width < 8
-        || height < 8
-        || width.checked_mul(height) != Some(frame.depth.len())
-        || ![frame.fx, frame.fy, frame.cx, frame.cy]
-            .iter()
-            .all(|x| x.is_finite())
-        || frame.fx <= 0.0
-        || frame.fy <= 0.0
-        || near >= far
-    {
-        return Err("Invalid depth frame or scan range.".into());
-    }
 
     // When the crosshair falls between a person's arm and torso, the
     // strongest center depth may be the wall. Try nearby chest positions.
@@ -41,6 +32,220 @@ pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
         }
     }
     Err(NO_SUBJECT.into())
+}
+
+fn validate_frame(frame: &Frame, near: u16, far: u16) -> Result<(), String> {
+    let (width, height) = (frame.width, frame.height);
+    if width < 8
+        || height < 8
+        || width.checked_mul(height) != Some(frame.depth.len())
+        || ![frame.fx, frame.fy, frame.cx, frame.cy]
+            .iter()
+            .all(|x| x.is_finite())
+        || frame.fx <= 0.0
+        || frame.fy <= 0.0
+        || near >= far
+    {
+        return Err("Invalid depth frame or scan range.".into());
+    }
+    Ok(())
+}
+
+/// Keep a torso-sized connected foreground without assuming which side faces the camera.
+pub fn isolate_handheld(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
+    validate_frame(frame, near, far)?;
+    let sampling = frame.width.div_ceil(160);
+    let columns = frame.width.div_ceil(sampling);
+    let rows = frame.height.div_ceil(sampling);
+    let floor = estimate_floor(frame, near, far, far);
+    let usable = |x, y, depth| {
+        depth != 0
+            && (near..=far).contains(&depth)
+            && floor.is_none_or(|plane| plane.distance(camera_point(frame, x, y, depth)) > 0.022)
+    };
+    let mut grid = vec![0; columns * rows];
+    for (y, row) in grid.chunks_mut(columns).enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            let (x, y) = (x * sampling, y * sampling);
+            let depth = frame.depth[y * frame.width + x];
+            if usable(x, y, depth) {
+                *cell = depth;
+            }
+        }
+    }
+    let mut visited = vec![false; grid.len()];
+    let mut component = Vec::new();
+    let mut winner = Vec::new();
+    let mut bounds = [0; 4];
+    let mut best_score = f32::NEG_INFINITY;
+    let up = floor.map_or(Vec3::Y, |plane| plane.normal);
+    let across = up.cross(Vec3::X.cross(up)).normalize();
+    // Scan the middle of the image for seeds. Each component can grow to the
+    // edges, which preserves an arm, head or feet near the frame boundary.
+    for y in rows / 5..rows * 4 / 5 {
+        for x in columns / 8..columns * 7 / 8 {
+            let seed = y * columns + x;
+            if grid[seed] == 0 || visited[seed] {
+                continue;
+            }
+            component.clear();
+            component.push(seed);
+            visited[seed] = true;
+            let mut cursor = 0;
+            while let Some(&i) = component.get(cursor) {
+                cursor += 1;
+                for (nx, ny) in neighbors(i % columns, i / columns, columns, rows) {
+                    let adjacent = ny * columns + nx;
+                    // Bridge a single missing sample, but never jump across
+                    // recorded foreground or background.
+                    let next = if grid[adjacent] == 0 {
+                        let dx = nx as isize - (i % columns) as isize;
+                        let dy = ny as isize - (i / columns) as isize;
+                        let x = nx.wrapping_add_signed(dx);
+                        let y = ny.wrapping_add_signed(dy);
+                        if x >= columns || y >= rows {
+                            continue;
+                        }
+                        y * columns + x
+                    } else {
+                        adjacent
+                    };
+                    if !visited[next] && grid[next] != 0 && grid[next].abs_diff(grid[i]) <= 65 {
+                        visited[next] = true;
+                        component.push(next);
+                    }
+                }
+            }
+            if component.len() < 12 {
+                continue;
+            }
+            if let Some((score, candidate_bounds)) = handheld_candidate(
+                frame,
+                &grid,
+                &component,
+                sampling,
+                (columns, rows),
+                (across, up),
+            ) {
+                if score > best_score {
+                    best_score = score;
+                    bounds = candidate_bounds;
+                    winner.clone_from(&component);
+                }
+            }
+        }
+    }
+    if winner.is_empty() {
+        return Err(NO_HANDHELD_SUBJECT.into());
+    }
+
+    let [left, right, top, bottom] = bounds;
+    let pad = sampling * 2;
+    let [left, right] = [left.saturating_sub(pad), (right + pad).min(frame.width - 1)];
+    let [top, bottom] = [
+        top.saturating_sub(pad),
+        (bottom + pad).min(frame.height - 1),
+    ];
+    let mut isolated = vec![0; frame.depth.len()];
+    let mut fill = Vec::with_capacity(winner.len() * sampling * sampling);
+    for i in winner {
+        let index = i / columns * sampling * frame.width + i % columns * sampling;
+        isolated[index] = frame.depth[index];
+        fill.push(index);
+    }
+    let mut cursor = 0;
+    while let Some(&i) = fill.get(cursor) {
+        cursor += 1;
+        for (x, y) in neighbors(i % frame.width, i / frame.width, frame.width, frame.height) {
+            if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
+                continue;
+            }
+            let next = y * frame.width + x;
+            let depth = frame.depth[next];
+            if isolated[next] == 0 && depth.abs_diff(isolated[i]) <= 45 && usable(x, y, depth) {
+                isolated[next] = depth;
+                fill.push(next);
+            }
+        }
+    }
+    frame.depth = isolated;
+    Ok(())
+}
+
+fn neighbors(
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+    ]
+    .into_iter()
+    .map(move |(dx, dy)| (x.wrapping_add_signed(dx), y.wrapping_add_signed(dy)))
+    .filter(move |&(x, y)| x < width && y < height)
+}
+
+fn handheld_candidate(
+    frame: &Frame,
+    grid: &[u16],
+    component: &[usize],
+    sampling: usize,
+    (columns, rows): (usize, usize),
+    (across, up): (Vec3, Vec3),
+) -> Option<(f32, [usize; 4])> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let (mut left, mut right, mut top, mut bottom) = (columns, 0, rows, 0);
+    let mut row_width = vec![0.; rows];
+    let mut area = 0.;
+    for &i in component {
+        let (x, y) = (i % columns, i / columns);
+        left = left.min(x);
+        right = right.max(x);
+        top = top.min(y);
+        bottom = bottom.max(y);
+        let point = camera_point(frame, x * sampling, y * sampling, grid[i]);
+        let physical = Vec3::new(point.dot(across), point.dot(up), point.z);
+        min = min.min(physical);
+        max = max.max(physical);
+        let sample_width = -point.z * sampling as f32 / frame.fx;
+        row_width[y] += sample_width;
+        area += sample_width * (-point.z * sampling as f32 / frame.fy);
+    }
+    let spans = max - min;
+    let middle_depth = -(min.z + max.z) * 0.5;
+    let row_height = middle_depth * sampling as f32 / frame.fy;
+    let torso_height = row_width[top..=bottom]
+        .iter()
+        .filter(|&&width| width >= 0.17)
+        .count() as f32
+        * row_height;
+    let bounds_area = (bottom - top + 1) * (right - left + 1);
+    let fills_rectangle = component.len() * 100 >= bounds_area * 92;
+    if !(0.50..=2.40).contains(&spans.y)
+        || !(0.17..=1.55).contains(&spans.x)
+        || spans.z > 0.85
+        || area < 0.095
+        || torso_height < 0.22
+        || (fills_rectangle && spans.z < 0.065 && top > 0 && bottom + 1 < rows)
+    {
+        return None;
+    }
+    let screen_center = (left + right) as f32 * sampling as f32 * 0.5;
+    let offset = (screen_center - frame.cx).abs() / frame.width as f32;
+    let score = area.min(0.55) + spans.y.min(1.8) * 0.12 - offset * 1.25;
+    Some((
+        score,
+        [left, right, top, bottom].map(|value| value * sampling),
+    ))
 }
 
 fn isolate_at(
@@ -444,6 +649,96 @@ mod tests {
             cx: 80.0,
             cy: 60.0,
         }
+    }
+
+    fn handheld_person(profile: usize, clipped: bool) -> (Frame, Vec<bool>) {
+        let mut frame = test_frame();
+        frame.depth.fill(3060);
+        for y in 89..120 {
+            let floor = (0.84 * frame.fy / (y as f32 - frame.cy) * 1000.).round() as u16;
+            frame.depth[y * 160..(y + 1) * 160].fill(floor.min(3060));
+        }
+        for y in 54..86 {
+            frame.depth[y * 160 + 50..y * 160 + 66].fill(1160);
+        }
+        let mut person = vec![false; frame.depth.len()];
+        let center = [88, 96, 85][profile];
+        let torso_width = [28, 17, 24][profile];
+        let shift = if clipped { 26 } else { 0 };
+        let mut part = |left, right, top: usize, bottom: usize, offset: i32| {
+            for y in top.saturating_sub(shift)..bottom.saturating_sub(shift) {
+                for x in left..right {
+                    let relative: i32 = x as i32 - center as i32;
+                    let depth = 2230 + offset + relative * [2, 6, -4][profile];
+                    frame.depth[y * 160 + x] = depth as u16;
+                    person[y * 160 + x] = true;
+                }
+            }
+        };
+        part(center - 6, center + 6, 13, 28, 10);
+        part(center - 4, center + 4, 28, 32, 25);
+        part(
+            center - torso_width / 2,
+            center + torso_width / 2,
+            32,
+            70,
+            0,
+        );
+        part(center - 9, center + 1, 70, 108, 5);
+        part(center + 2, center + 11, 66, 109, 35);
+        part(
+            center + torso_width / 2 - 2,
+            center + torso_width / 2 + 7,
+            38,
+            57,
+            -18,
+        );
+        (frame, person)
+    }
+
+    #[test]
+    fn handheld_mask_keeps_side_back_and_oblique_surfaces() {
+        for profile in 0..3 {
+            let (mut frame, subject) = handheld_person(profile, false);
+            isolate_handheld(&mut frame, 800, 4000).unwrap();
+            let count = subject.iter().filter(|&&part| part).count();
+            let kept = frame
+                .depth
+                .iter()
+                .zip(&subject)
+                .filter(|&(d, part)| *d > 0 && *part)
+                .count();
+            assert!(kept * 100 > count * 94, "profile {profile}: {kept}/{count}");
+            assert!(frame
+                .depth
+                .iter()
+                .zip(&subject)
+                .all(|(depth, subject)| *depth == 0 || *subject));
+        }
+    }
+
+    #[test]
+    fn handheld_mask_accepts_a_clipped_view_with_a_torso() {
+        let (mut frame, _) = handheld_person(1, true);
+        isolate_handheld(&mut frame, 800, 4000).unwrap();
+        assert!(frame.depth[23 * 160 + 96] > 0);
+        assert!(frame.depth[96] > 0);
+        assert_eq!(frame.depth[62 * 160 + 58], 0);
+    }
+
+    #[test]
+    fn handheld_mask_rejects_small_foreground_and_vertical_clutter() {
+        let mut frame = test_frame();
+        frame.depth.fill(3000);
+        for y in 21..89 {
+            frame.depth[y * 160 + 76..y * 160 + 85].fill(1630);
+        }
+        for y in 55..98 {
+            frame.depth[y * 160 + 93..y * 160 + 141].fill(1280);
+        }
+        let original = frame.depth.clone();
+        assert!(isolate_handheld(&mut frame, 800, 4000).is_err());
+        assert_eq!(frame.depth, original);
     }
 
     #[test]

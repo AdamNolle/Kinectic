@@ -18,6 +18,29 @@ use std::{
     },
     time::{Duration, Instant},
 };
+type CaptureAction = (&'static str, Mode);
+
+mod range;
+
+fn capture_actions(profile: usize) -> (CaptureAction, CaptureAction) {
+    let label = [
+        "Start object scan",
+        "Start room scan",
+        "Start body scan",
+        "Start close-up scan",
+    ][profile];
+    let still = if profile == 3 {
+        "Capture detail still"
+    } else {
+        "Capture still"
+    };
+    ((label, Mode::Fuse), (still, Mode::Burst))
+}
+
+fn timer_seconds(body: bool, delay: bool, mode: Mode) -> Option<u64> {
+    (delay && mode == Mode::Burst).then_some(if body { 15 } else { 5 })
+}
+
 fn label(text: &str) -> RichText {
     RichText::new(text.to_uppercase())
         .font(title(11.))
@@ -182,6 +205,11 @@ pub fn launch() -> Result<(), String> {
             })
             .with_min_inner_size([1000., 660.]),
         depth_buffer: 24,
+        multisampling: if cfg!(windows) && std::env::var_os("KINECTIC_NO_MSAA").is_none() {
+            4
+        } else {
+            0
+        },
         vsync: true,
         ..Default::default()
     };
@@ -264,6 +292,9 @@ struct App {
     room_error: Option<String>,
     png: Option<PngExport>,
     pending_png: Option<PathBuf>,
+    dlss: bool,
+    #[cfg(windows)]
+    dlss_installed: bool,
     recording: Option<PathBuf>,
     source_views: Option<crate::recording::Browser>,
     finished_folder: Option<PathBuf>,
@@ -300,6 +331,12 @@ struct App {
     mode: Mode,
     settings: Settings,
     profile: usize,
+    setup_page: usize,
+    distance: range::Guide,
+    focus_uv: Option<[f32; 2]>,
+    print_preview: Option<TextureHandle>,
+    compare_print: bool,
+    photo_scale: f32,
     material: usize,
     surface_hint: String,
     model: Arc<Model>,
@@ -393,6 +430,9 @@ impl App {
             room_error: None,
             png: None,
             pending_png: None,
+            dlss: false,
+            #[cfg(windows)]
+            dlss_installed: crate::dlss::installed(),
             recording: None,
             source_views,
             finished_folder: None,
@@ -432,7 +472,13 @@ impl App {
             mode: Mode::Live,
             settings,
             profile: 1,
-            material: 0,
+            setup_page: 0,
+            distance: Default::default(),
+            focus_uv: None,
+            print_preview: None,
+            compare_print: false,
+            photo_scale: 1.,
+            material: 5,
             surface_hint: String::new(),
             model: Arc::default(),
             generation: 0,
@@ -564,6 +610,8 @@ impl App {
         }
         if matches!(m, Mode::Live | Mode::Burst | Mode::Fuse) {
             self.shown = 0;
+            self.distance = Default::default();
+            self.print_preview = None;
             self.room_index = 0;
             self.circuit = Default::default();
             self.support = Default::default();
@@ -577,6 +625,10 @@ impl App {
             self.surface = None;
             self.lost = 0;
             if m == Mode::Fuse {
+                if let Some(cam) = &self.cam {
+                    cam.full_preview
+                        .store(self.profile != 1, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.model = Arc::default();
                 self.generation += 1;
             }
@@ -640,6 +692,7 @@ impl App {
         self.edge_job = None;
         self.confirm = false;
         self.points.clear();
+        self.focus_uv = None;
         self.path = None;
         self.section = None;
         self.show_section = false;
@@ -667,6 +720,7 @@ impl App {
         self.orbit
             .follow(self.bounds, self.viewport.aspect_ratio(), true);
         self.points.clear();
+        self.focus_uv = None;
     }
     fn review(&mut self, m: Model) {
         self.history.clear();
@@ -675,6 +729,10 @@ impl App {
         self.recent = None;
         self.edge_job = None;
         self.mode = Mode::Review;
+        self.photo_scale = 1.;
+        self.print_preview = None;
+        self.selected_photo = 0;
+        self.review_photo = None;
         self.motor_msg.clear();
         self.measured = None;
         self.gaps = None;
@@ -693,6 +751,7 @@ impl App {
         self.orbit
             .fit_scan(self.bounds, self.viewport.aspect_ratio());
         self.points.clear();
+        self.focus_uv = None;
         self.section = None;
         self.show_section = self.settings.body;
         if self.show_section {
@@ -751,6 +810,7 @@ impl App {
                 self.auto_angle = true;
                 self.originals.clear();
                 self.shown = 0;
+                self.distance = Default::default();
                 self.anchor = None;
                 self.recent = None;
                 self.surface = None;
@@ -886,6 +946,15 @@ impl App {
                 self.revisits = u.revisits;
                 self.refinements = u.refinements;
                 self.center = u.center;
+                if matches!(u.mode, Mode::Live | Mode::Fuse) {
+                    let reading = if self.paused || (u.mode == Mode::Fuse && !u.message.is_empty())
+                    {
+                        None
+                    } else {
+                        u.center
+                    };
+                    self.distance.observe(Instant::now(), reading, u.depth_fx);
+                }
                 self.tracking = u.message;
                 if let Some(m) = u.model {
                     if self.mode == Mode::Review {
@@ -1004,8 +1073,7 @@ impl App {
         ["object", "room", "body", "close"][self.profile]
     }
     fn start(&mut self, m: Mode) {
-        if self.delay {
-            let seconds = if self.settings.body { 15 } else { 5 };
+        if let Some(seconds) = timer_seconds(self.settings.body, self.delay, m) {
             self.timer = Some((Instant::now() + Duration::from_secs(seconds), m));
         } else {
             self.command(m)
@@ -1030,16 +1098,17 @@ impl App {
             ) {
                 self.settings = preset(self.profile_name()).unwrap();
                 self.delay = self.settings.body;
+                self.setup_page = 0;
                 self.fit();
                 self.command(Mode::Live);
                 self.model = Arc::default();
                 self.generation += 1;
             }
-            note(ui,match self.profile{
-                0=>"Frame the object from at least 0.8 m. Adjust the crop to exclude nearby surfaces.",
-                1=>"Aim at a corner or furniture. Start still, then pan slowly with overlapping views.",
-                2=>"Level the camera. Stand about 2.5 m away, arms clear of the waist. Center the torso.",
-                _=>"Center one matte object 0.8–1.1 m away. Set the camera down for the 21-frame still."
+            note(ui, match self.profile {
+                0 => "Frame the object from 0.8–1.2 m. Move around it slowly, keeping its edges in view.",
+                1 => "Start at a corner or furniture. Pan slowly and overlap each view.",
+                2 => "Start 2.5–3 m away. Ask them to stay still with arms apart. Walk around them with their torso centered.",
+                _ => "Center a matte object at 0.8–1.1 m. Move in a small arc. For print, keep the cover facing the camera."
             });
         }
         if !self.error.is_empty() {
@@ -1128,25 +1197,8 @@ impl App {
                 },
                 format!("{:02}:{:02}", elapsed / 60, elapsed % 60),
             );
-            if let Some(cam) = &self.cam {
-                if let Some(writer) = cam.archive.lock().unwrap().as_ref() {
-                    let (saved, dropped) = writer.counts();
-                    stat(ui, "Saved color and depth views", saved);
-                    let (depth, missed) = writer.depth_counts();
-                    if depth > 0 || missed > 0 {
-                        stat(ui, "Extra depth saved", depth);
-                        if missed > 0 {
-                            ui.colored_label(LILAC, format!("{missed} extra depth frames skipped"));
-                        }
-                    }
-                    let untracked = writer.untracked_count();
-                    if untracked > 0 {
-                        stat(ui, "Saved without a pose", untracked);
-                    }
-                    if dropped > 0 {
-                        ui.colored_label(LILAC, format!("{dropped} views skipped by the recorder"));
-                    }
-                }
+            if !self.paused && self.tracking.is_empty() {
+                self.distance.show(ui, self.settings, self.settings.body);
             }
             if ui
                 .checkbox(&mut self.follow, "Keep whole scan in view")
@@ -1203,10 +1255,19 @@ impl App {
             if self.lost == 0 && self.good > 0 {
                 self.support.draw(ui);
             }
-            ui.collapsing("Motor tilt", |ui| {
+            if self.settings.body {
+                self.motor_panel(ui);
+                note(
+                    ui,
+                    "Set the base down and clear the camera head before tilting.",
+                );
+            } else {
+                ui.collapsing("Motor tilt", |ui| {
                 note(ui,"Keep the base fixed. Use small adjustments and check tracking before moving again.");
                 self.motor_panel(ui);
             });
+            }
+            ui.collapsing("Preview and coverage", |ui| {
             if let Some(cam) = &self.cam {
                 ui.checkbox(&mut self.show_live,"Show live depth").on_hover_text("Updates between whole-mesh rebuilds. If tracking is lost, live depth is shown separately and is excluded from the saved mesh.");
                 if self.show_live {
@@ -1240,6 +1301,28 @@ impl App {
             if let Some(map) = &self.map {
                 map.draw(ui);
             }
+            });
+            ui.collapsing("Tracking and recording", |ui| {
+            if let Some(cam) = &self.cam {
+                if let Some(writer) = cam.archive.lock().unwrap().as_ref() {
+                    let (saved, dropped) = writer.counts();
+                    stat(ui, "Saved color and depth views", saved);
+                    let (depth, missed) = writer.depth_counts();
+                    if depth > 0 || missed > 0 {
+                        stat(ui, "Extra depth saved", depth);
+                        if missed > 0 {
+                            ui.colored_label(LILAC, format!("{missed} extra depth frames skipped"));
+                        }
+                    }
+                    let untracked = writer.untracked_count();
+                    if untracked > 0 {
+                        stat(ui, "Saved without a pose", untracked);
+                    }
+                    if dropped > 0 {
+                        ui.colored_label(LILAC, format!("{dropped} views skipped by the recorder"));
+                    }
+                }
+            }
             stat(ui, "Processing", format!("{:.1} fps", self.fps));
             stat(ui, "Fused", format!("{:.1} fps", self.rates.fused));
             stat(
@@ -1269,6 +1352,7 @@ impl App {
                 ui,
                 self.good as f32 / (self.good + self.rejected).max(1) as f32,
             );
+            });
             ui.collapsing("Camera route", |ui| {
                 path_plot(ui, &self.route, self.forward);
                 stat(ui, "Largest turn", format!("{:.0}°", self.last_turn));
@@ -1285,40 +1369,70 @@ impl App {
             && self.writing.is_none()
             && !self.model.indices.is_empty()
             && (!self.settings.detail || self.tracking.is_empty());
-        ui.add_enabled_ui(enabled, |ui| {
-            let (primary, secondary) = if room {
-                (
-                    ("Start room scan", Mode::Fuse),
-                    ("Capture still", Mode::Burst),
-                )
-            } else if self.settings.detail {
-                (
-                    ("Capture detail still", Mode::Burst),
-                    ("Start multi-view scan", Mode::Fuse),
-                )
-            } else {
-                (
-                    ("Capture still", Mode::Burst),
-                    ("Start multi-view scan", Mode::Fuse),
-                )
-            };
-            if action(ui, primary.0, true) {
-                self.start(primary.1);
-            } else if action(ui, secondary.0, false) {
-                self.start(secondary.1);
-            }
-        });
+        let (primary, still) = capture_actions(self.profile);
+        self.distance.show(
+            ui,
+            self.settings,
+            self.settings.body && !self.model.indices.is_empty(),
+        );
+        if ui
+            .add_enabled_ui(enabled, |ui| action(ui, primary.0, true))
+            .inner
+        {
+            self.start(primary.1);
+            return;
+        }
         if !self.tracking.is_empty() {
             ui.colored_label(LILAC, &self.tracking);
         }
-        if room {
-            ui.checkbox(&mut self.split_room, "Keep sections after fast turns");
-            if self.split_room {
-                note(ui,"When tracking breaks, slow down briefly. Separate meshes save locally in Kinectic Sessions.");
-            }
+        if self.record_views {
+            note(ui, "Recording on · Saves full photos and depth locally.");
         }
-        if room && self.hd {
-            ui.collapsing("Sensor originals", |ui|{
+        ui.collapsing("Scanning alone · still capture", |ui| {
+            ui.checkbox(
+                &mut self.delay,
+                if self.settings.body {
+                    "15-second timer"
+                } else {
+                    "5-second timer"
+                },
+            );
+            let solo = self.settings.body
+                && self.delay
+                && self.photo.is_some()
+                && self.motor.is_none()
+                && self.writing.is_none();
+            if ui
+                .add_enabled_ui(enabled || solo, |ui| action(ui, still.0, false))
+                .inner
+            {
+                self.start(still.1);
+            }
+            note(
+                ui,
+                if self.settings.detail {
+                    "Keep the Kinect steady for 21 frames."
+                } else {
+                    "Set the Kinect down for one stacked view."
+                },
+            );
+        });
+        rule(ui);
+        segments(
+            ui,
+            &mut self.setup_page,
+            &["Quality", "Motor tilt", "Recording"],
+        );
+        ui.add_space(5.);
+        if self.setup_page == 2 {
+            if room {
+                ui.checkbox(&mut self.split_room, "Keep sections after fast turns");
+                if self.split_room {
+                    note(ui,"When tracking breaks, slow down briefly. Separate meshes save locally in Kinectic Sessions.");
+                }
+            }
+            if room && self.hd {
+                ui.collapsing("Sensor originals", |ui|{
                 #[cfg(target_os="linux")]
                 if crate::bridge::enabled(){
                     note(ui,"In WSL use tools/wsl.sh --record-raw SECONDS FILE.kraw to record with Windows USB.");
@@ -1334,45 +1448,38 @@ impl App {
                     ui.ctx().request_repaint();
                 }
             });
-            if self.sensor_task.is_some() {
-                return;
+                if self.sensor_task.is_some() {
+                    return;
+                }
             }
-        }
-        ui.checkbox(&mut self.record_views, "Record color and depth");
-        if self.record_views {
-            if self.hd {
-                ui.checkbox(&mut self.record_depth,"Save depth between photos").on_hover_text("Keeps additional tracked depth for offline reconstruction. Uses more space within the same 4 GB cap.");
+            ui.checkbox(&mut self.record_views, "Record color and depth");
+            if self.record_views {
+                if self.hd {
+                    ui.checkbox(&mut self.record_depth,"Save depth between photos").on_hover_text("Keeps additional tracked depth for offline reconstruction. Uses more space within the same 4 GB cap.");
+                }
+                note(ui, "Multi-view only. Saves tracked and untracked views, including background, in Kinectic Sessions. Up to 4 GB per scan.");
             }
-            note(ui, "Multi-view only. Saves tracked and untracked views, including background, in Kinectic Sessions. Up to 4 GB per scan.");
-        }
 
-        rule(ui);
-        ui.label(label("Live preview"));
-        stat(
-            ui,
-            "Center distance",
-            self.center.map_or("No reading".to_owned(), |d| {
-                format!("{:.2} m", f32::from(d) / 1000.)
-            }),
-        );
-        stat(
-            ui,
-            "Depth in range",
-            format!("{:.0}%", 100. * self.valid_fraction),
-        );
-        let guidance = match self.center {
-            None => "Aim the center at a matte surface to check distance.",
-            Some(d) if d < self.settings.near => "Subject is too near for the current range.",
-            Some(d) if d > self.settings.far => "Subject is beyond the current range.",
-            Some(_) if self.valid_fraction < 0.1 => "Little depth visible. Try another angle.",
-            Some(_) if self.settings.detail => "Keep the camera still during the 21-frame capture.",
-            Some(_) => "",
-        };
-        if !guidance.is_empty() {
-            note(ui, guidance);
+            return;
         }
-
-        ui.add_space(5.);
+        if self.setup_page == 1 {
+            note(
+                ui,
+                "Keep the base steady and the head clear before moving the motor.",
+            );
+            self.motor_panel(ui);
+            if self.profile <= 1 && self.measured.is_some() {
+                ui.collapsing("Three-angle scan", |ui| {
+                note(ui, "Keep the base fixed and clear the camera head. Saves three HD views, then returns to the starting angle.");
+                if ui.add_enabled(self.motor.is_none(), Button::new("Capture here, +8° and −8°")).clicked() {
+                    self.cam.take();
+                    self.tilt_scan = Some(crate::tilt_scan::Task::start(self.settings));
+                    ui.ctx().request_repaint();
+                }
+            });
+            }
+            return;
+        }
         let mut profile = usize::from(self.hd);
         if segments(ui, &mut profile, &["Smooth motion", "Sharper color"]) {
             self.hd = profile == 1;
@@ -1461,26 +1568,16 @@ impl App {
         if changed || mesh_changed {
             self.command(Mode::Live);
         }
-        ui.checkbox(
-            &mut self.delay,
-            if self.settings.body {
-                "15-second timer"
-            } else {
-                "5-second timer"
-            },
+        stat(
+            ui,
+            "Depth in range",
+            format!("{:.0}%", 100. * self.valid_fraction),
         );
-
-        rule(ui);
-        self.motor_panel(ui);
-        if self.profile <= 1 && self.measured.is_some() {
-            ui.collapsing("Three-angle scan", |ui| {
-                note(ui, "Keep the base fixed and clear the camera head. Saves three HD views, then returns to the starting angle.");
-                if ui.add_enabled(self.motor.is_none(), Button::new("Capture here, +8° and −8°")).clicked() {
-                    self.cam.take();
-                    self.tilt_scan = Some(crate::tilt_scan::Task::start(self.settings));
-                    ui.ctx().request_repaint();
-                }
-            });
+        if self.valid_fraction < 0.1 && self.photo.is_some() {
+            note(
+                ui,
+                "Little depth visible. Aim at a matte surface or back up slightly.",
+            );
         }
     }
     fn tilt_command(&mut self, target: Option<i32>) {
@@ -1758,6 +1855,7 @@ impl App {
             {
                 self.clip_height = self.bounds[0].y + mm * 0.001_f32;
                 self.points.clear();
+                self.focus_uv = None;
             }
             note(ui,"Measured from the lowest vertex. Affects picking and the 4K view. Saved meshes stay complete.");
         }
@@ -1805,6 +1903,7 @@ impl App {
             ui.label(label("Distance"));
             if !self.points.is_empty() && ui.small_button("Clear").clicked() {
                 self.points.clear();
+                self.focus_uv = None;
             }
         });
         match self.points.len() {
@@ -1841,6 +1940,7 @@ impl App {
                             .clicked()
                         {
                             self.recent=None;
+                            self.photo_scale *= factor;
                             for v in &mut Arc::make_mut(&mut self.model).vertices {
                                 for x in &mut v.position {
                                     *x *= factor;
@@ -1871,6 +1971,65 @@ impl App {
                 ui,
                 "Click two points on the mesh to measure their straight-line distance.",
             ),
+        }
+        if let (Some([x, y]), Some(texture)) = (self.focus_uv, &self.review_photo) {
+            let dims = texture.size_vec2();
+            let span = vec2(160., 80.);
+            let top_left = (vec2(x + 0.5, y + 0.5) - span / 2.)
+                .clamp(Vec2::ZERO, dims - span)
+                .round();
+            let uv = Rect::from_min_size((top_left / dims).to_pos2(), span / dims);
+            let display = span * (ui.available_width() / span.x);
+            ui.horizontal(|ui| {
+                ui.label(label("HD detail"));
+                let frame = self.originals[self.selected_photo].frame;
+                note(ui, &format!("Frame {frame}"));
+                if ui.small_button("Full size").clicked() {
+                    self.photo_zoom = 1;
+                    self.color_window = true;
+                }
+            });
+            ui.add(Image::new((texture.id(), display)).uv(uv))
+                .on_hover_text("Original crop from the sharpest retained HD view at this point.");
+            ui.checkbox(&mut self.compare_print, "Compare 2× print enhancement");
+            if self.compare_print {
+                let enlarged = self.print_preview.get_or_insert_with(|| {
+                    let photo = &self.originals[self.selected_photo];
+                    let start = top_left.x as usize;
+                    let crop: Vec<_> = photo
+                        .pixels
+                        .chunks_exact(dims.x as usize)
+                        .skip(top_left.y as usize)
+                        .take(span.y as usize)
+                        .flat_map(|row| row[start..start + span.x as usize].iter().copied())
+                        .collect();
+                    let pixels =
+                        crate::photos::upscale_print(&crop, span.x as usize, span.y as usize);
+                    ui.ctx().load_texture(
+                        "2x print estimate",
+                        ColorImage::from_rgb(
+                            [(span.x * 2.) as usize, (span.y * 2.) as usize],
+                            bytemuck::cast_slice(&pixels),
+                        ),
+                        TextureOptions::LINEAR,
+                    )
+                });
+                ui.image((enlarged.id(), display));
+                note(ui,"Learned estimate below the original. Check letters and digits against the photo above.");
+            }
+        } else if self
+            .originals
+            .iter()
+            .any(|p| !p.observation.color_uv.is_empty())
+        {
+            note(
+                ui,
+                if self.points.is_empty() {
+                    "Select print or a fine edge to find its sharpest HD view."
+                } else {
+                    "No clear registered HD view here. Try a nearby edge."
+                },
+            );
         }
         rule(ui);
         ui.collapsing("Material hints", |ui| {
@@ -1937,11 +2096,12 @@ impl App {
                             .add(Slider::new(&mut n, 1..=self.originals.len()).text("View"))
                             .changed()
                     {
+                        self.focus_uv = None;
                         self.selected_photo = n - 1;
                         self.review_photo = None;
                     }
                     let sample = &self.originals[self.selected_photo];
-                    if ui.button("Project on mesh").clicked(){ self.recent=Some(sample.clone());self.material=0;}
+                    if ui.add_enabled(self.photo_scale == 1., Button::new("Project on mesh")).clicked(){ self.recent=Some(sample.clone());self.material=0;}
                     let size = crate::photos::size(&sample.pixels);
                     let texture = self.review_photo.get_or_insert_with(|| {
                         ui.ctx().load_texture(
@@ -2002,13 +2162,31 @@ impl App {
         if action(ui, "Save mesh…", true) {
             self.save(ext)
         }
+        #[cfg(windows)]
+        if self.dlss_installed && self.png.is_none() && self.pending_png.is_none() {
+            ui.checkbox(&mut self.dlss, "NVIDIA DLSS · 4K export");
+            if self.dlss {
+                note(ui, "Combines eight shifted 1080p renders. Check small print in the original photo.");
+            }
+        }
         if self.png.is_some() || self.pending_png.is_some() {
             ui.spinner();
-            note(ui, "Rendering 3840 × 2160…");
+            note(
+                ui,
+                if self.dlss {
+                    "Rendering 4K with NVIDIA DLSS…"
+                } else {
+                    "Rendering 3840 × 2160…"
+                },
+            );
         } else if action(ui, "Export 4K view…", false) {
             if let Some(mut path) = rfd::FileDialog::new()
                 .set_directory(scan_dir())
-                .set_file_name("room-4k.png")
+                .set_file_name(if self.dlss {
+                    "scan-dlss-4k.png"
+                } else {
+                    "scan-4k.png"
+                })
                 .add_filter("PNG", &["png"])
                 .save_file()
             {
@@ -2113,7 +2291,7 @@ impl App {
             if let Some(path) = self.pending_png.take().filter(|_| review) {
                 let (tx, rx) = mpsc::channel();
                 self.png = Some((path, rx));
-                scene().capture(&painter, self.renderer.clone(), tx);
+                scene().capture(&painter, self.renderer.clone(), tx, self.dlss);
             }
             scene().draw(&painter, self.renderer.clone());
             if review {
@@ -2128,7 +2306,31 @@ impl App {
                         self.points.clear()
                     }
                     self.surface_hint = crate::material::inspect(&self.model, hit);
-                    self.points.push(hit)
+                    self.points.push(hit);
+                    self.focus_uv = None;
+                    self.print_preview = None;
+                    if let Some((photo, center)) = crate::photos::sharpest_projection(
+                        &self.originals,
+                        (hit / self.photo_scale).into(),
+                    ) {
+                        if let Some(index) =
+                            self.originals.iter().position(|p| std::ptr::eq(p, photo))
+                        {
+                            self.selected_photo = index;
+                            self.focus_uv = Some(center);
+                            self.review_photo = Some(ui.ctx().load_texture(
+                                "focused photo",
+                                ColorImage::from_rgb(
+                                    crate::photos::size(&photo.pixels),
+                                    bytemuck::cast_slice(&photo.pixels),
+                                ),
+                                TextureOptions::LINEAR,
+                            ));
+                            if matches!(self.material, 0 | 5) && self.photo_scale == 1. {
+                                self.recent = Some(photo.clone());
+                            }
+                        }
+                    }
                 }
             }
             let screen = |v| render::project(mat, rect, v).0;
@@ -2340,6 +2542,10 @@ impl App {
         if rect.width() > 760. && rect.height() > 580. && self.error.is_empty() {
             let hint = if review {
                 "Drag to orbit  ·  Scroll to zoom  ·  Right-drag to pan"
+            } else if self.mode == Mode::Fuse {
+                "Space to finish · Click camera to enlarge"
+            } else if self.settings.body {
+                "Space to start body scan · Center torso"
             } else {
                 "Space to capture  ·  Click camera to enlarge"
             };
@@ -2599,11 +2805,8 @@ impl eframe::App for App {
                     && !self.model.indices.is_empty()
                     && (!self.settings.detail || self.tracking.is_empty())
                 {
-                    self.start(if self.profile == 1 {
-                        Mode::Fuse
-                    } else {
-                        Mode::Burst
-                    })
+                    let (primary, _) = capture_actions(self.profile);
+                    self.start(primary.1)
                 }
             }
         }
@@ -2922,6 +3125,25 @@ impl eframe::App for App {
                 self.renderer.lock().unwrap().destroy(gl);
                 self.surface_renderer.lock().unwrap().destroy(gl);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operator_scans_start_immediately_even_with_the_still_timer_checked() {
+        for profile in 0..=3 {
+            let (start, still) = capture_actions(profile);
+            assert!(start.1 == Mode::Fuse && still.1 == Mode::Burst);
+            assert_eq!(timer_seconds(profile == 2, true, start.1), None);
+            assert_eq!(
+                timer_seconds(profile == 2, true, still.1),
+                Some(if profile == 2 { 15 } else { 5 })
+            );
+            assert_eq!(timer_seconds(profile == 2, false, still.1), None);
         }
     }
 }

@@ -1,10 +1,43 @@
+#[cfg(windows)]
+mod temporal;
 use super::{egui, egui_glow, glow, Arc, HasContext, Mutex, Renderer, Scene};
 use std::sync::mpsc::Sender;
+#[cfg(windows)]
+pub use temporal::compare;
 
 const WIDTH: i32 = 3840;
 const HEIGHT: i32 = 2160;
 const BAND_HEIGHT: i32 = 540;
 const ROW_BYTES: usize = WIDTH as usize * 3;
+
+enum Samples {
+    Native(Vec<u8>),
+    #[cfg(windows)]
+    Dlss(crate::dlss::Frames),
+}
+
+impl Samples {
+    fn png(self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Native(pixels) => encode(&pixels),
+            #[cfg(windows)]
+            Self::Dlss(frames) => {
+                let mut pixels = frames.resolve()?;
+                flip_rows(&mut pixels, ROW_BYTES);
+                encode(&pixels)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn flip_rows<T>(pixels: &mut [T], width: usize) {
+    let height = pixels.len() / width;
+    for i in 0..height / 2 {
+        let (before, after) = pixels.split_at_mut((height - 1 - i) * width);
+        before[i * width..(i + 1) * width].swap_with_slice(&mut after[..width]);
+    }
+}
 
 impl Scene {
     pub fn capture(
@@ -12,6 +45,7 @@ impl Scene {
         painter: &egui::Painter,
         renderer: Arc<Mutex<Renderer>>,
         result: Sender<Result<Vec<u8>, String>>,
+        dlss: bool,
     ) {
         if !self.rect.is_positive()
             || !self.rect.is_finite()
@@ -28,7 +62,20 @@ impl Scene {
                 if let Some(result) = request.lock().unwrap().take() {
                     let pixels = match renderer.lock() {
                         Ok(mut renderer) => unsafe {
-                            self.capture_pixels(painter.gl(), &mut renderer)
+                            if dlss {
+                                #[cfg(windows)]
+                                {
+                                    self.temporal_frames(painter.gl(), &mut renderer, None)
+                                        .map(Samples::Dlss)
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    Err("DLSS export requires the Windows bridge.".to_owned())
+                                }
+                            } else {
+                                self.capture_pixels(painter.gl(), &mut renderer)
+                                    .map(Samples::Native)
+                            }
                         },
                         Err(_) => Err("The scan renderer is unavailable.".into()),
                     };
@@ -38,7 +85,7 @@ impl Scene {
                             if let Err(error) = std::thread::Builder::new()
                                 .name("scan-png".into())
                                 .spawn(move || {
-                                    let _ = worker_result.send(encode(&pixels));
+                                    let _ = worker_result.send(pixels.png());
                                 })
                             {
                                 let _ = result.send(Err(error.to_string()));
@@ -70,12 +117,12 @@ impl Scene {
         let target = [4, 2, 1]
             .into_iter()
             .filter(|&samples| samples <= max_samples || samples == 1)
-            .find_map(|samples| Target::new(gl, samples, true).ok())
+            .find_map(|samples| Target::new(gl, samples, true, [WIDTH, BAND_HEIGHT]).ok())
             .ok_or_else(|| {
                 "The graphics driver could not allocate a 4K render target.".to_owned()
             })?;
         let resolved = (target.samples > 1)
-            .then(|| Target::new(gl, 1, false))
+            .then(|| Target::new(gl, 1, false, [WIDTH, BAND_HEIGHT]))
             .transpose()?;
 
         let scale = (WIDTH as f32 / self.rect.width()).min(HEIGHT as f32 / self.rect.height());
@@ -160,16 +207,23 @@ struct Target<'a> {
     color: Option<glow::Renderbuffer>,
     depth: Option<glow::Renderbuffer>,
     samples: i32,
+    size: [i32; 2],
 }
 
 impl<'a> Target<'a> {
-    unsafe fn new(gl: &'a glow::Context, samples: i32, depth: bool) -> Result<Self, String> {
+    unsafe fn new(
+        gl: &'a glow::Context,
+        samples: i32,
+        depth: bool,
+        size: [i32; 2],
+    ) -> Result<Self, String> {
         let mut target = Self {
             gl,
             framebuffer: Some(gl.create_framebuffer()?),
             color: None,
             depth: None,
             samples,
+            size,
         };
         gl.bind_framebuffer(glow::FRAMEBUFFER, target.framebuffer);
         target.color = Some(gl.create_renderbuffer()?);
@@ -194,15 +248,16 @@ impl<'a> Target<'a> {
     unsafe fn attach(&self, buffer: Option<glow::Renderbuffer>, format: u32, attachment: u32) {
         let gl = self.gl;
         gl.bind_renderbuffer(glow::RENDERBUFFER, buffer);
+        let [width, height] = self.size;
         if self.samples == 1 {
-            gl.renderbuffer_storage(glow::RENDERBUFFER, format, WIDTH, BAND_HEIGHT);
+            gl.renderbuffer_storage(glow::RENDERBUFFER, format, width, height);
         } else {
             gl.renderbuffer_storage_multisample(
                 glow::RENDERBUFFER,
                 self.samples,
                 format,
-                WIDTH,
-                BAND_HEIGHT,
+                width,
+                height,
             );
         }
         gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, buffer);
@@ -278,6 +333,11 @@ struct State<'a> {
 
 impl<'a> State<'a> {
     unsafe fn for_capture(gl: &'a glow::Context) -> Self {
+        // A stale flag from the hosting GUI must not reject a complete framebuffer.
+        let incoming = gl.get_error();
+        if incoming != glow::NO_ERROR {
+            eprintln!("OpenGL before render capture 0x{incoming:x}");
+        }
         let mut state = Self {
             gl,
             read: gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
@@ -354,13 +414,9 @@ impl Drop for State<'_> {
             gl.color_mask(red, green, blue, alpha);
             gl.depth_mask(self.depth_mask);
             gl.depth_func(self.depth_func);
-            let [front, back] = self.polygon_mode;
-            if front == back {
-                gl.polygon_mode(glow::FRONT_AND_BACK, front as u32);
-            } else {
-                gl.polygon_mode(glow::FRONT, front as u32);
-                gl.polygon_mode(glow::BACK, back as u32);
-            }
+            // Core OpenGL accepts only FRONT_AND_BACK. Some implementations
+            // return just the first slot for a shared polygon mode.
+            gl.polygon_mode(glow::FRONT_AND_BACK, self.polygon_mode[0] as u32);
             gl.line_width(self.line_width);
         }
     }

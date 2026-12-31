@@ -74,6 +74,8 @@ Launch Kinectic to open the camera. If it stays unavailable, run `kinectic --dev
 
 ## Make your first scan
 
+Pick a subject. **Space** starts a moving scan immediately and finishes it on the next press. For one fixed view, open **Scanning alone · still capture**. The [distance guide](docs/scanning.md) shows when you move closer or farther away.
+
 | Subject | Starting position | How to move |
 | --- | --- | --- |
 | **Room** | Face a corner or furniture. | Pan slowly with overlapping views. Revisit purple boundaries from a new angle. |
@@ -83,7 +85,9 @@ Launch Kinectic to open the camera. If it stays unavailable, run `kinectic --dev
 
 **Sharper color** captures 1280 × 960 at about 12 fps on the tested sensor. **Smooth motion** captures 640 × 480 at up to 30 fps. Both use 640 × 480 depth. Leave **Fuse between photos** enabled for extra geometry in HD.
 
-For an offline rebuild, choose **Room → Sharper color → Sensor originals**. Kinectic pauses the live preview, records Bayer images, packed depth, timestamps and factory calibration, then builds the room. Allow about 550 MB for 20 seconds. [Keep the original sensor samples](docs/scanning.md#keep-the-original-sensor-samples).
+For an offline rebuild, choose **Room → Quality → Sharper color**, then **Recording → Sensor originals**. Kinectic pauses the live preview, records Bayer images, packed depth, timestamps and factory calibration, then builds the room. Allow about 550 MB for 20 seconds. [Keep the original sensor samples](docs/scanning.md#keep-the-original-sensor-samples).
+
+**Inspect small print.** Click an edge on the finished scan to see its sharpest retained HD photo. [Compare the original with a learned 2× crop](docs/scanning.md#inspect-print-and-surface-shading). Use **Studio** to see shadows, **Color** to check the recorded colors and **Clay** to inspect the surface. Native 4K export works without the [optional Windows DLSS bridge](docs/dlss.md).
 
 ## Check dimensions before modeling
 

@@ -1,6 +1,28 @@
 use crate::{body, detail, fusion, Frame};
 use glam::Vec3;
 
+mod close_walk;
+mod handheld;
+
+pub(crate) fn save_fixture(name: &str, model: &fusion::Model) {
+    if let Some(output) = std::env::var_os("KINECTIC_SIM_OUTPUT") {
+        let folder = std::path::PathBuf::from(output);
+        assert!(
+            folder.is_dir(),
+            "KINECTIC_SIM_OUTPUT must name an existing directory."
+        );
+        let path = folder.join(name);
+        crate::export::save_new(&path, model)
+            .unwrap_or_else(|error| panic!("Save {}: {error}", path.display()));
+        eprintln!(
+            "Saved {} ({} vertices, {} triangles)",
+            path.display(),
+            model.vertices.len(),
+            model.indices.len() / 3,
+        );
+    }
+}
+
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 const FOCAL: f32 = 520.;
