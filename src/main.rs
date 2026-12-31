@@ -82,6 +82,8 @@ mod sections;
 mod sensor_session;
 #[cfg(test)]
 mod sim_subjects;
+mod solo;
+mod solo_fit;
 mod studio;
 mod sweep;
 mod tilt_scan;
@@ -342,6 +344,7 @@ fn verify_stream(hd: bool, seconds: u64, motor: Option<i32>) -> Result<(), Strin
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--slideshow") if args.len()>=3 => render::slideshow(Path::new(&args[1]), &args[2..]),
         #[cfg(windows)]
         Some("--dlss-4k-worker") if args.len()==1 => dlss::worker(),
         #[cfg(windows)]
@@ -415,7 +418,7 @@ fn main() -> Result<(), String> {
         None => ui::launch(),
         _ => Err(concat!(
             "Usage: kinectic [--record-raw SECONDS FILE.kraw | --verify-raw SECONDS | --develop-raw FILE.kraw FOLDER VOXEL_MM | --raw-photo FILE.kraw NUMBER FILE.png | --device-info | --firmware-info | --probe | --probe-hd | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
-            "--stack-color RECORDING VIEW NEW.png | --recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
+            "--slideshow NEW_DIRECTORY PLY... | --stack-color RECORDING VIEW NEW.png | --recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),
     }

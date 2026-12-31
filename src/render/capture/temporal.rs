@@ -101,17 +101,12 @@ fn run(gl: &glow::Context, source: &Path, folder: &Path) -> Result<(), String> {
     if model.indices.is_empty() {
         return Err("Choose a PLY with triangles.".into());
     }
-    let bounds = model.vertices.iter().fold(
-        [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)],
-        |[a, b], v| {
-            let p = Vec3::from(v.position);
-            [a.min(p), b.max(p)]
-        },
-    );
+    let bounds = crate::render::bounds(&model);
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(W as f32, H as f32));
     let mut orbit = Orbit::default();
     orbit.fit_scan(bounds, rect.aspect_ratio());
     let scene = Scene {
+        shaded: None,
         model: Arc::new(model),
         id: 1,
         clip_y: f32::MAX,

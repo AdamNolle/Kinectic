@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, Weak};
 mod capture;
 #[cfg(windows)]
 pub use capture::compare;
-mod normals;
+pub use capture::slideshow;
+pub(crate) mod normals;
+pub(crate) mod room;
 mod shadow;
 
 const VERT: &str = r#"#version 330 core
@@ -123,8 +125,19 @@ impl Renderer {
         }
     }
 }
+pub(crate) fn bounds(m: &Model) -> [Vec3; 2] {
+    m.vertices.iter().fold(
+        [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)],
+        |[a, b], v| {
+            let p = Vec3::from(v.position);
+            [a.min(p), b.max(p)]
+        },
+    )
+}
+pub(crate) type Shading = Arc<Vec<[i8; 4]>>;
 #[derive(Clone)]
 pub struct Scene {
+    pub shaded: Option<Shading>,
     pub clip_y: f32,
     pub overlay: bool,
     pub detail: bool,
@@ -294,9 +307,10 @@ impl Scene {
         let aspect = Vec3::new(
             self.rect.aspect_ratio(),
             1.,
-            -self.mat.row(1).truncate().length() * 10.,
+            -self.mat.row(1).truncate().length() / self.mat.row(2).truncate().length().max(1e-6),
         );
         let shadows = self.mode == 5
+            && self.mat.row(3).truncate().length_squared() < 0.1
             && !self.overlay
             && !self.model.indices.is_empty()
             && !r.shadow_unavailable;
@@ -330,11 +344,17 @@ impl Scene {
         gl.uniform_1_i32(loc("smooth_normals").as_ref(), i32::from(smooth.is_some()));
         if let Some(matrix) = smooth {
             if r.normals_generation != Some(self.id) {
-                let values = normals::packed(&self.model);
+                let fallback;
+                let values = if let Some(v) = &self.shaded {
+                    v.as_slice()
+                } else {
+                    fallback = normals::packed(&self.model);
+                    &fallback
+                };
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(r.normals_vbo));
                 gl.buffer_data_u8_slice(
                     glow::ARRAY_BUFFER,
-                    bytemuck::cast_slice(&values),
+                    bytemuck::cast_slice(values),
                     glow::DYNAMIC_DRAW,
                 );
                 r.normals_generation = Some(self.id);
@@ -514,13 +534,16 @@ impl Orbit {
     }
 }
 pub fn project(mat: Mat4, rect: Rect, v: Vec3) -> (Pos2, f32) {
-    let q = mat.transform_point3(v);
+    let q = mat.project_point3(v);
     (
         rect.center() + Vec2::new(q.x * rect.width(), -q.y * rect.height()) * 0.5,
         q.z,
     )
 }
 pub fn pick(model: &Model, mat: Mat4, rect: Rect, mouse: Pos2, clip_y: f32) -> Option<Vec3> {
+    if mat.row(3).truncate().length_squared() > 0.1 {
+        return room::perspective_pick(model, mat, rect, mouse, clip_y);
+    }
     let mut best = f32::INFINITY;
     let mut hit = None;
     for v in &model.vertices {

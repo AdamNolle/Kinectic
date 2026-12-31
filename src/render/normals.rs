@@ -6,7 +6,7 @@ use glam::{Mat3, Mat4, Vec3};
 // on at least one face even when the two face areas differ.
 pub(super) const BLEND: [f32; 2] = [0.76, 0.94];
 
-pub(super) fn packed(model: &Model) -> Vec<[i8; 4]> {
+pub(crate) fn packed(model: &Model) -> Vec<[i8; 4]> {
     let mut areas = vec![Vec3::ZERO; model.vertices.len()];
     for &[a, b, c] in model.indices.as_chunks::<3>().0 {
         let [a, b, c] = [a as usize, b as usize, c as usize];

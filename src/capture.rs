@@ -45,6 +45,7 @@ pub enum Mode {
     Review,
 }
 pub struct Update {
+    pub section: usize,
     pub sections: Vec<std::path::PathBuf>,
     pub section_error: Option<String>,
     pub live_color: Option<crate::photos::Photo>,
@@ -172,6 +173,9 @@ fn rebase_color_seed(
 }
 
 pub struct Preview {
+    pub bounds: [glam::Vec3; 2],
+    pub shaded: Option<crate::render::Shading>,
+    pub section: usize,
     pub edges: Arc<Vec<u32>>,
     pub sequence: u64,
     pub accepted: usize,
@@ -181,6 +185,7 @@ type TiltRequest = (i32, Sender<Result<f32, String>>);
 pub struct Camera {
     pub room_folder: Slot<std::path::PathBuf>,
     pub section: Arc<AtomicUsize>,
+    pub new_room: Arc<AtomicBool>,
     pub received: Arc<AtomicUsize>,
     tilt: Sender<TiltRequest>,
     interrupt: Arc<AtomicBool>,
@@ -188,6 +193,7 @@ pub struct Camera {
     pub recovering: Slot<String>,
     pub picture: Slot<crate::photos::Pixels>,
     pub matched: Slot<(u64, crate::photos::Photo)>,
+    matched_section: Arc<AtomicUsize>,
     pub preview: Slot<Preview>,
     pub tx: Sender<(Mode, Settings)>,
     pub latest: Arc<Mutex<Option<Update>>>,
@@ -195,6 +201,7 @@ pub struct Camera {
     pub paused: Arc<AtomicBool>,
     pub extra_depth: Arc<AtomicBool>,
     pub record_depth: Arc<AtomicBool>,
+    pub shading: Arc<AtomicBool>,
     pub full_preview: Arc<AtomicBool>,
     pub boundaries: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -364,6 +371,17 @@ fn torso_depth(frame: &Frame) -> Option<u16> {
 }
 
 impl Camera {
+    pub fn take_matched(&self) -> Option<(u64, usize, crate::photos::Photo)> {
+        let mut matched = self.matched.lock().unwrap();
+        matched.take().map(|(sequence, photo)| {
+            (
+                sequence,
+                self.matched_section.load(Ordering::Relaxed),
+                photo,
+            )
+        })
+    }
+
     pub fn tilt(&self, target: i32, reply: Sender<Result<f32, String>>) {
         if let Err(e) = self.tilt.send((target, reply)) {
             let _ =
@@ -398,6 +416,8 @@ impl Camera {
         let photo = picture.clone();
         let matched = Arc::new(Mutex::new(None));
         let accepted_photo = matched.clone();
+        let matched_section = Arc::new(AtomicUsize::new(0));
+        let photo_section = matched_section.clone();
         let preview = Arc::new(Mutex::new(None));
         let staged = preview.clone();
         let (tx, rx) = mpsc::channel();
@@ -414,6 +434,8 @@ impl Camera {
         let record_auxiliary = record_depth.clone();
         let full_preview = Arc::new(AtomicBool::new(false));
         let fine = full_preview.clone();
+        let shading = Arc::new(AtomicBool::new(true));
+        let shaded_request = shading.clone();
         let boundaries = Arc::new(AtomicBool::new(false));
         let outline = boundaries.clone();
         let hold = paused.clone();
@@ -426,6 +448,8 @@ impl Camera {
         let folder = room_folder.clone();
         let section = Arc::new(AtomicUsize::new(0));
         let section_index = section.clone();
+        let new_room = Arc::new(AtomicBool::new(false));
+        let room_request = new_room.clone();
         let worker = thread::spawn(move || {
             let mut room = crate::sections::Room::default();
             let input = Arc::new(Mutex::new(InputQueue::default()));
@@ -578,6 +602,7 @@ impl Camera {
                         cancel.store(true, Ordering::Relaxed);
                     }
                     sequence += 1;
+                    room_request.store(false, Ordering::Release);
                     s = settings;
                     mode = next;
                     auxiliary_ready.store(false, Ordering::Relaxed);
@@ -598,7 +623,20 @@ impl Camera {
                         rejected = 0;
                     }
                 }
-                if hold.load(Ordering::Relaxed) || !use_extra.load(Ordering::Relaxed) {
+                let room_requested = room_request.load(Ordering::Acquire);
+                let requested_room = room_requested
+                    && mode == Mode::Fuse
+                    && room.folder.is_some()
+                    && previous.is_some()
+                    && !s.body
+                    && !s.detail;
+                if room_requested && !requested_room {
+                    room_request.store(false, Ordering::Release);
+                }
+                if requested_room
+                    || hold.load(Ordering::Relaxed)
+                    || !use_extra.load(Ordering::Relaxed)
+                {
                     suspend_auxiliary(&auxiliary_ready, &input);
                 }
                 if mode == Mode::Finish {
@@ -614,6 +652,7 @@ impl Camera {
                     let ok = !m.indices.is_empty();
                     mode = if ok { Mode::Review } else { Mode::Live };
                     *out.lock().unwrap() = Some(Update {
+                        section: room.index,
                         live_color: None,
                         sections: paths,
                         section_error: room.error.take(),
@@ -773,7 +812,9 @@ impl Camera {
                             None
                         }
                         Mode::Fuse => {
-                            let mut result = if s.body || s.detail {
+                            let mut result = if requested_room {
+                                Err("Waiting for overlapping depth in the new room.".into())
+                            } else if s.body || s.detail {
                                 let result =
                                     subject_tracker.integrate(&mut fusion, &mut f, s, auxiliary);
                                 if s.body {
@@ -790,19 +831,31 @@ impl Camera {
                                 && !auxiliary
                                 && result.is_err()
                                 && previous.is_some()
-                                && room.resume(&mut fusion, &f, s)
                             {
-                                if let Some((cancel, _)) = &mesher {
-                                    cancel.store(true, Ordering::Release);
+                                let switched = if requested_room {
+                                    room.new_room(&mut fusion, &f, s)
+                                } else {
+                                    room.resume(&mut fusion, &f, s)
+                                };
+                                if switched {
+                                    if let Some((cancel, _)) = &mesher {
+                                        cancel.store(true, Ordering::Release);
+                                    }
+                                    staged.lock().unwrap().take();
+                                    accepted_photo.lock().unwrap().take();
+                                    section_index.store(room.index, Ordering::Release);
+                                    result = Ok(());
+                                } else if room.saving() {
+                                    result =
+                                        Err("Saving the previous room. Keep the new room in view."
+                                            .into());
                                 }
-                                staged.lock().unwrap().take();
-                                accepted_photo.lock().unwrap().take();
-                                section_index.store(room.index, Ordering::Release);
-                                result = Ok(());
+                                if requested_room && (switched || room.error.is_some()) {
+                                    room_request.store(false, Ordering::Release);
+                                }
                             }
                             match result {
                                 Ok(()) => {
-                                    room.tracked();
                                     good += 1;
                                     if auxiliary {
                                         if record_auxiliary.load(Ordering::Relaxed) {
@@ -822,6 +875,7 @@ impl Camera {
                                             }
                                         }
                                     } else {
+                                        room.tracked();
                                         let frame = Arc::new(f);
                                         if !s.body && !s.detail {
                                             previous =
@@ -840,10 +894,12 @@ impl Camera {
                                             .is_none_or(|(_, task)| task.is_finished())
                                     {
                                         let volume = fusion.snapshot();
+                                        let lit = shaded_request.load(Ordering::Relaxed);
                                         let detailed = fine.load(Ordering::Relaxed);
                                         let detail_setting = fine.clone();
                                         let edges_requested = outline.load(Ordering::Relaxed);
                                         let stage = staged.clone();
+                                        let section = room.index;
                                         last_snapshot = Instant::now();
                                         let cancel = Arc::new(AtomicBool::new(false));
                                         let cancelled = cancel.clone();
@@ -868,9 +924,16 @@ impl Camera {
                                             } else {
                                                 Arc::default()
                                             };
+                                            let bounds = crate::render::bounds(&model);
+                                            let shaded = (lit && !obsolete()).then(|| {
+                                                Arc::new(crate::render::normals::packed(&model))
+                                            });
                                             let mut stage = stage.lock().unwrap();
                                             if !obsolete() {
                                                 *stage = Some(Preview {
+                                                    bounds,
+                                                    shaded,
+                                                    section,
                                                     edges,
                                                     sequence,
                                                     accepted: good,
@@ -956,9 +1019,12 @@ impl Camera {
                             writer.submit_section(photo.clone(), room.index);
                         }
                     }
-                    *accepted_photo.lock().unwrap() = Some((sequence, photo));
+                    let mut matched = accepted_photo.lock().unwrap();
+                    photo_section.store(room.index, Ordering::Relaxed);
+                    *matched = Some((sequence, photo));
                 }
                 *out.lock().unwrap() = Some(Update {
+                    section: room.index,
                     live_color,
                     sections: Vec::new(),
                     section_error: room.error.clone(),
@@ -998,12 +1064,14 @@ impl Camera {
             received,
             room_folder,
             section,
+            new_room,
             tilt,
             interrupt,
             archive,
             recovering,
             picture,
             matched,
+            matched_section,
             preview,
             tx,
             latest,
@@ -1012,6 +1080,7 @@ impl Camera {
             paused,
             extra_depth,
             record_depth,
+            shading,
             full_preview,
             boundaries,
             thread: Some(worker),

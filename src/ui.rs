@@ -1,4 +1,5 @@
 use crate::pixels::*;
+use crate::render::bounds;
 use crate::studio;
 use crate::{
     body,
@@ -19,8 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 type CaptureAction = (&'static str, Mode);
+type SoloFit = std::thread::JoinHandle<Result<(Vec<PathBuf>, String), String>>;
 
 mod range;
+mod slides;
 
 fn capture_actions(profile: usize) -> (CaptureAction, CaptureAction) {
     let label = [
@@ -278,6 +281,7 @@ struct App {
     filled: usize,
 
     map: Option<crate::coverage::Map>,
+    shaded: Option<render::Shading>,
     show_gaps: bool,
     inspect_gaps: bool,
     edge_job: Option<Receiver<Arc<Vec<u32>>>>,
@@ -332,6 +336,14 @@ struct App {
     settings: Settings,
     profile: usize,
     setup_page: usize,
+    review_page: usize,
+    capture_page: usize,
+    room_view: usize,
+    inside: render::room::Interior,
+    person_mode: usize,
+    solo_clear: bool,
+    solo: Option<crate::solo::Task>,
+    solo_fit: Option<SoloFit>,
     distance: range::Guide,
     focus_uv: Option<[f32; 2]>,
     print_preview: Option<TextureHandle>,
@@ -416,6 +428,7 @@ impl App {
             filled: 0,
             surface_renderer: Arc::new(Mutex::new(unsafe { Renderer::new(gl)? })),
             map: None,
+            shaded: None,
             show_gaps: false,
             inspect_gaps: false,
             edge_job: None,
@@ -473,6 +486,14 @@ impl App {
             settings,
             profile: 1,
             setup_page: 0,
+            review_page: 0,
+            capture_page: 0,
+            room_view: 0,
+            inside: Default::default(),
+            person_mode: 0,
+            solo_clear: false,
+            solo: None,
+            solo_fit: None,
             distance: Default::default(),
             focus_uv: None,
             print_preview: None,
@@ -613,6 +634,11 @@ impl App {
             self.distance = Default::default();
             self.print_preview = None;
             self.room_index = 0;
+            self.capture_page = 0;
+            self.inside = Default::default();
+            self.room_view = 0;
+            self.clip = false;
+            self.solo_clear = false;
             self.circuit = Default::default();
             self.support = Default::default();
             self.history.clear();
@@ -629,6 +655,7 @@ impl App {
                     cam.full_preview
                         .store(self.profile != 1, std::sync::atomic::Ordering::Relaxed);
                 }
+                self.shaded = None;
                 self.model = Arc::default();
                 self.generation += 1;
             }
@@ -700,6 +727,7 @@ impl App {
         if self.profile == 0 || self.profile == 3 {
             self.orbit.scale = 1.75;
         }
+        self.shaded = None;
         self.model = Arc::default();
         self.generation += 1;
         self.error.clear();
@@ -713,7 +741,36 @@ impl App {
         self.sequence = 0;
         self.command(Mode::Live);
     }
+    fn view_selector(&mut self, ui: &mut Ui) {
+        if segments(ui, &mut self.room_view, &["Orbit", "Inside", "Top"]) {
+            self.auto_angle = false;
+            self.follow = true;
+            self.clip = false;
+            self.points.clear();
+            self.focus_uv = None;
+            match self.room_view {
+                1 => {
+                    self.inside = Default::default();
+                }
+                2 => {
+                    self.clip_height = render::room::cut_height(self.bounds);
+                    self.plan_view();
+                }
+                _ => self
+                    .orbit
+                    .fit_scan(self.bounds, self.viewport.aspect_ratio()),
+            }
+        }
+        if self.room_view == 1 {
+            note(
+                ui,
+                "Drag to look around. Scroll to zoom. Double-click to reset.",
+            );
+        }
+    }
     fn plan_view(&mut self) {
+        self.room_view = 2;
+        self.auto_angle = false;
         self.clip = true;
         self.orbit.yaw = 0.;
         self.orbit.pitch = std::f32::consts::FRAC_PI_2;
@@ -744,12 +801,25 @@ impl App {
         self.timer = None;
         self.error.clear();
         self.generation += 1;
+        self.shaded = None;
         self.model = Arc::new(m);
         self.bounds = bounds(&self.model);
         self.clip = false;
         self.clip_height = self.bounds[0].y + (self.bounds[1].y - self.bounds[0].y) * 0.60;
         self.orbit
             .fit_scan(self.bounds, self.viewport.aspect_ratio());
+        self.room_view = 0;
+        self.review_page = 0;
+        self.inside = Default::default();
+        let span = self.bounds[1] - self.bounds[0];
+        if span.x.max(span.z) > 2.0 && render::room::surrounds_sensor(&self.model) {
+            self.clip_height = render::room::cut_height(self.bounds);
+            self.clip = true;
+            self.orbit.pitch = 1.;
+            self.orbit.yaw = -0.25;
+            self.orbit
+                .follow(self.bounds, self.viewport.aspect_ratio(), true);
+        }
         self.points.clear();
         self.focus_uv = None;
         self.section = None;
@@ -771,6 +841,10 @@ impl App {
             }
         }
         if let Some(c) = &self.cam {
+            c.shading.store(
+                matches!(self.material, 1 | 5),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             c.boundaries
                 .store(self.show_gaps, std::sync::atomic::Ordering::Relaxed);
             self.rates.update(c, self.good);
@@ -803,6 +877,15 @@ impl App {
                 self.history.clear();
                 self.filled = 0;
                 self.last_turn = 0.;
+                self.inside = Default::default();
+                self.room_view = 0;
+                self.clip = false;
+                self.anchored_at = 0;
+                self.good = 0;
+                self.lost = 0;
+                self.map = None;
+                self.tracking.clear();
+                self.shaded = None;
                 self.model = Arc::default();
                 self.generation += 1;
                 self.orbit = Orbit::default();
@@ -817,9 +900,8 @@ impl App {
                 self.gaps = None;
                 self.route.clear();
             }
-            let matched = c.matched.lock().unwrap().take();
-            if let Some((seq, p)) = matched {
-                if seq == self.sequence {
+            if let Some((seq, section, p)) = c.take_matched() {
+                if seq == self.sequence && (self.mode != Mode::Fuse || section == self.room_index) {
                     if self.mode == Mode::Fuse
                         && (self.anchor.is_none() || p.frame >= self.anchored_at + 3)
                     {
@@ -847,12 +929,25 @@ impl App {
             }
             if self.mode == Mode::Fuse {
                 let part = c.preview.lock().unwrap().take();
-                if let Some(part) = part.filter(|m| m.sequence == self.sequence) {
-                    self.bounds = bounds(&part.model);
+                if let Some(part) =
+                    part.filter(|m| m.sequence == self.sequence && m.section == self.room_index)
+                {
+                    self.bounds = part.bounds;
+                    self.shaded = part.shaded;
+                    if self.profile == 1 {
+                        self.clip_height = render::room::cut_height(self.bounds);
+                    }
                     if self.follow {
                         if self.auto_angle && self.profile == 1 {
-                            let target = Orbit::room_angle(self.bounds);
-                            self.orbit.yaw += (target - self.orbit.yaw).clamp(-0.16, 0.16);
+                            if self.last_turn > 125. || self.clip {
+                                self.orbit.pitch += (1.0 - self.orbit.pitch).clamp(-0.07, 0.07);
+                                self.clip = true;
+                            } else {
+                                self.orbit.yaw = render::room::approach_angle(
+                                    self.orbit.yaw,
+                                    Orbit::room_angle(self.bounds),
+                                );
+                            }
                         }
                         self.orbit.follow(
                             self.bounds,
@@ -875,7 +970,9 @@ impl App {
             let update = c.latest.lock().unwrap().take();
             if let Some(u) = update {
                 // A camera frame can finish processing after the user changed mode or range.
-                if u.sequence != self.sequence {
+                if u.sequence != self.sequence
+                    || (u.mode == Mode::Fuse && u.section != self.room_index)
+                {
                     return;
                 }
                 if u.mode == Mode::Fuse && u.good != self.good && u.good > 0 {
@@ -883,7 +980,6 @@ impl App {
                         && u.message.is_empty()
                         && (self.profile == 1 || self.settings.body)
                     {
-                        let detail_pass = self.circuit.complete();
                         self.circuit.observe(
                             u.position,
                             u.forward,
@@ -891,9 +987,6 @@ impl App {
                             u.center
                                 .filter(|z| (self.settings.near..=self.settings.far).contains(z)),
                         );
-                        if !detail_pass && self.circuit.complete() {
-                            self.show_gaps = true;
-                        }
                     }
                     self.route.push(vec2(u.position[0], u.position[2]));
                     self.forward = vec2(u.forward[0], u.forward[2]);
@@ -960,6 +1053,7 @@ impl App {
                     if self.mode == Mode::Review {
                         self.review(m)
                     } else {
+                        self.shaded = None;
                         self.model = Arc::new(m);
                         self.generation += 1;
                     }
@@ -1069,6 +1163,83 @@ impl App {
             }
         }
     }
+    fn solo_progress(&mut self, ctx: &Context) {
+        use std::sync::atomic::Ordering;
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        ctx.request_repaint_after(Duration::from_millis(80));
+        if self.solo.as_ref().is_some_and(|t| t.worker.is_finished()) {
+            let t = self.solo.take().unwrap();
+            match t
+                .worker
+                .join()
+                .unwrap_or_else(|_| Err("Solo capture interrupted. Check motor angle.".into()))
+            {
+                Ok(session) => {
+                    self.solo_fit =
+                        Some(std::thread::spawn(move || crate::solo_fit::finish(session)))
+                }
+                Err(e) => {
+                    self.reset();
+                    self.notice = e;
+                    return;
+                }
+            }
+        }
+        if self.solo_fit.as_ref().is_some_and(|h| h.is_finished()) {
+            let result = self.solo_fit.take().unwrap().join().unwrap_or_else(|_| {
+                Err("Body alignment stopped. Check Kinectic Sessions for saved views.".into())
+            });
+            match result {
+                Ok((paths, message)) if !paths.is_empty() => {
+                    self.open_set(paths, 0);
+                    if self.mode == Mode::Review {
+                        self.notice = message;
+                    } else {
+                        self.error = "Could not open saved views. Reconnect to resume.".into();
+                    }
+                }
+                Ok(_) => {
+                    self.reset();
+                    self.notice = "No usable views. Check framing and distance.".into();
+                }
+                Err(e) => {
+                    self.reset();
+                    self.notice = e;
+                }
+            }
+            return;
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(PANEL))
+            .show(ctx, |ui| {
+                ui.add_space((ui.available_height() * 0.32).max(10.));
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Solo body scan").font(title(28.)).color(PALE));
+                    ui.add_space(24.);
+                    ui.spinner();
+                    ui.add_space(16.);
+                    if let Some(t) = &self.solo {
+                        ui.label(
+                            RichText::new(t.status.lock().unwrap().clone())
+                                .color(LILAC)
+                                .size(26.),
+                        );
+                        ui.add_space(20.);
+                        note(ui, "Two tones to turn right 45° · One high tone to hold");
+                        if t.cancel.load(Ordering::Relaxed) {
+                            note(ui, "Stopping and checking tilt…");
+                        } else if closing || ui.button("Stop and return").clicked() {
+                            t.cancel.store(true, Ordering::Relaxed);
+                        }
+                    } else {
+                        ui.heading("Checking overlaps between views…");
+                    }
+                });
+            });
+    }
     fn profile_name(&self) -> &'static str {
         ["object", "room", "body", "close"][self.profile]
     }
@@ -1101,12 +1272,20 @@ impl App {
                 self.setup_page = 0;
                 self.fit();
                 self.command(Mode::Live);
+                self.shaded = None;
                 self.model = Arc::default();
                 self.generation += 1;
+            }
+            if self.settings.body
+                && segments(ui, &mut self.person_mode, &["Handheld", "Solo", "Still"])
+            {
+                self.solo_clear = false;
             }
             note(ui, match self.profile {
                 0 => "Frame the object from 0.8–1.2 m. Move around it slowly, keeping its edges in view.",
                 1 => "Start at a corner or furniture. Pan slowly and overlap each view.",
+2 if self.person_mode==1=>"Place the Kinect level at waist height on a stable surface. Leave 2.5–3 m to stand and turn.",
+2 if self.person_mode==2=>"One front view. Keep your head and feet visible.",
                 2 => "Start 2.5–3 m away. Ask them to stay still with arms apart. Walk around them with their torso centered.",
                 _ => "Center a matte object at 0.8–1.1 m. Move in a small arc. For print, keep the cover facing the camera."
             });
@@ -1177,11 +1356,8 @@ impl App {
         if self.mode == Mode::Fuse {
             if self.room_index > 0 {
                 stat(ui, "Room section", self.room_index + 1);
-                note(
-                    ui,
-                    "Earlier sections are saved separately. Use Next in Review to inspect them.",
-                );
             }
+
             if let Some(error) = &self.room_error {
                 ui.colored_label(LILAC, error);
             }
@@ -1193,35 +1369,25 @@ impl App {
                 } else if self.tracking.is_empty() {
                     "Scanning"
                 } else {
-                    "Realign camera"
+                    "Mesh held · Realign"
                 },
                 format!("{:02}:{:02}", elapsed / 60, elapsed % 60),
             );
-            if !self.paused && self.tracking.is_empty() {
-                self.distance.show(ui, self.settings, self.settings.body);
-            }
-            if ui
-                .checkbox(&mut self.follow, "Keep whole scan in view")
-                .changed()
-                && self.follow
-                && self.shown > 0
-            {
-                self.orbit
-                    .follow(self.bounds, self.viewport.aspect_ratio(), true);
-            }
-            if action(ui, "Finish scan", true) {
+            let mut finish = false;
+            let mut pause = false;
+            ui.columns(2, |cols| {
+                pause = action(
+                    &mut cols[0],
+                    if self.paused { "Resume" } else { "Pause" },
+                    false,
+                );
+                finish = action(&mut cols[1], "Finish scan", true);
+            });
+            if finish {
                 self.command(Mode::Finish);
                 return;
             }
-            if action(
-                ui,
-                if self.paused {
-                    "Resume here"
-                } else {
-                    "Pause scan"
-                },
-                false,
-            ) {
+            if pause {
                 self.paused = !self.paused;
                 self.history.clear();
                 self.filled = 0;
@@ -1230,137 +1396,180 @@ impl App {
                         .store(self.paused, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            if self.paused {
-                note(ui, "Match the last camera angle before resuming.")
-            } else if !self.tracking.is_empty() {
-                ui.colored_label(LILAC, &self.tracking);
-                if self.lost >= 2 && self.profile == 1 && self.recording.is_some() {
-                    note(ui,"Keep scanning to record separate views. After finishing, choose Recover room sections in Review.");
+            if self.profile == 1 && self.split_room && self.playback.is_none() {
+                if let Some(cam) = &self.cam {
+                    let pending = cam.new_room.load(std::sync::atomic::Ordering::Acquire);
+                    if ui
+                        .add_enabled_ui(!pending && !self.paused && self.good > 0, |ui| {
+                            action(
+                                ui,
+                                if pending {
+                                    "Looking for a stable view…"
+                                } else {
+                                    "New room"
+                                },
+                                false,
+                            )
+                        })
+                        .inner
+                    {
+                        cam.new_room
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                 }
-            } else {
-                note(
-                    ui,
-                    if self.circuit.complete() {
-                        "Detail pass. Aim at purple edges from a new angle. Real openings can stay open."
-                    } else if self.settings.body {
-                        "Keep the person still. Move the camera slowly around them with the torso centered."
-                    } else {
-                        "Move slowly. Keep the same corners in view as you reveal new surfaces."
-                    },
-                );
             }
-            if self.profile == 1 || self.settings.body {
-                self.circuit.draw(ui);
-            }
-            if self.lost == 0 && self.good > 0 {
-                self.support.draw(ui);
-            }
-            if self.settings.body {
-                self.motor_panel(ui);
+            if self.capture_page == 0 {
+                if !self.paused && self.tracking.is_empty() {
+                    self.distance.show(ui, self.settings, self.settings.body);
+                }
+                if self.profile == 1 && self.shown > 0 {
+                    self.view_selector(ui);
+                }
+                if self.paused {
+                    note(ui, "Match the last camera angle before resuming.")
+                } else if !self.tracking.is_empty() {
+                    ui.colored_label(LILAC, &self.tracking);
+                    if self.lost >= 2 && self.profile == 1 && self.recording.is_some() {
+                        note(ui,"Keep scanning to record separate views. After finishing, choose Recover room sections in Review.");
+                    }
+                } else {
+                    note(
+                        ui,
+                        if self.circuit.complete() {
+                            "Lap complete. Revisit gaps from a different angle. Check boundaries in Preview."
+                        } else if self.settings.body {
+                            "Keep the person still. Move the camera slowly around them with the torso centered."
+                        } else {
+                            "Move slowly. Keep the same corners in view as you reveal new surfaces."
+                        },
+                    );
+                }
+                if self.profile == 1 || self.settings.body {
+                    self.circuit.draw(ui);
+                }
+                if self.lost == 0 && self.good > 0 {
+                    self.support.draw(ui);
+                }
+            } else if self.capture_page == 2 {
                 note(
                     ui,
                     "Set the base down and clear the camera head before tilting.",
                 );
-            } else {
-                ui.collapsing("Motor tilt", |ui| {
-                note(ui,"Keep the base fixed. Use small adjustments and check tracking before moving again.");
                 self.motor_panel(ui);
-            });
-            }
-            ui.collapsing("Preview and coverage", |ui| {
-            if let Some(cam) = &self.cam {
-                ui.checkbox(&mut self.show_live,"Show live depth").on_hover_text("Updates between whole-mesh rebuilds. If tracking is lost, live depth is shown separately and is excluded from the saved mesh.");
-                if self.show_live {
-                    if ui.checkbox(&mut self.predictive,"Preview small gaps").on_hover_text("Reproject matching depth from two earlier views. Preview only. Measurements and saved geometry use captured samples.").changed(){
+            } else if self.capture_page == 1 {
+                if self.room_view != 1
+                    && ui
+                        .checkbox(&mut self.follow, "Keep whole scan in view")
+                        .changed()
+                    && self.follow
+                    && self.shown > 0
+                {
+                    self.orbit
+                        .follow(self.bounds, self.viewport.aspect_ratio(), true);
+                }
+                if self.profile == 1 && ui.checkbox(&mut self.clip, "Cut away ceiling").changed() {
+                    self.auto_angle = false;
+                }
+
+                if let Some(cam) = &self.cam {
+                    ui.checkbox(&mut self.show_live,"Show live depth").on_hover_text("Updates between whole-mesh rebuilds. The last measured mesh stays visible during realignment.");
+                    if self.show_live {
+                        if ui.checkbox(&mut self.predictive,"Preview small gaps").on_hover_text("Reproject matching depth from two earlier views. Preview only. Measurements and saved geometry use captured samples.").changed(){
                         self.history.clear();
                         self.filled=0;
                         self.surface=None;
                     }
-                    if self.predictive && self.filled > 0 {
-                        stat(ui, "Preview estimates", self.filled);
-                    }
-                }
-                if self.hd {
-                    detail_toggle(ui, &mut self.enhance_detail);
-                }
-                if self.hd {
-                    let mut extra = cam.extra_depth.load(std::sync::atomic::Ordering::Relaxed);
-                    if ui.checkbox(&mut extra,"Fuse between photos").on_hover_text("Use intermediate depth frames from the native driver for geometry. These frames have no photo. Disable if tracking falls behind.").changed(){
-                        cam.extra_depth.store(extra,std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                let mut full = cam.full_preview.load(std::sync::atomic::Ordering::Relaxed);
-                if ui.checkbox(&mut full,"Full detail preview").on_hover_text("Uses the final mesh resolution. Turn off for faster updates in large rooms.").changed(){
-                    cam.full_preview.store(full,std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            ui.checkbox(&mut self.show_gaps, "Outline missing areas on mesh");
-            if self.show_gaps {
-                self.gap_hint(ui);
-            }
-            if let Some(map) = &self.map {
-                map.draw(ui);
-            }
-            });
-            ui.collapsing("Tracking and recording", |ui| {
-            if let Some(cam) = &self.cam {
-                if let Some(writer) = cam.archive.lock().unwrap().as_ref() {
-                    let (saved, dropped) = writer.counts();
-                    stat(ui, "Saved color and depth views", saved);
-                    let (depth, missed) = writer.depth_counts();
-                    if depth > 0 || missed > 0 {
-                        stat(ui, "Extra depth saved", depth);
-                        if missed > 0 {
-                            ui.colored_label(LILAC, format!("{missed} extra depth frames skipped"));
+                        if self.predictive && self.filled > 0 {
+                            stat(ui, "Preview estimates", self.filled);
                         }
                     }
-                    let untracked = writer.untracked_count();
-                    if untracked > 0 {
-                        stat(ui, "Saved without a pose", untracked);
+                    if self.hd {
+                        detail_toggle(ui, &mut self.enhance_detail);
                     }
-                    if dropped > 0 {
-                        ui.colored_label(LILAC, format!("{dropped} views skipped by the recorder"));
+                    if self.hd {
+                        let mut extra = cam.extra_depth.load(std::sync::atomic::Ordering::Relaxed);
+                        if ui.checkbox(&mut extra,"Fuse between photos").on_hover_text("Use intermediate depth frames from the native driver for geometry. These frames have no photo. Disable if tracking falls behind.").changed(){
+                        cam.extra_depth.store(extra,std::sync::atomic::Ordering::Relaxed);
+                    }
+                    }
+                    let mut full = cam.full_preview.load(std::sync::atomic::Ordering::Relaxed);
+                    if ui.checkbox(&mut full,"Full detail preview").on_hover_text("Uses the final mesh resolution. Turn off for faster updates in large rooms.").changed(){
+                    cam.full_preview.store(full,std::sync::atomic::Ordering::Relaxed);
+                }
+                }
+                ui.checkbox(&mut self.show_gaps, "Outline missing areas on mesh");
+                if self.show_gaps {
+                    self.gap_hint(ui);
+                }
+                if let Some(map) = &self.map {
+                    map.draw(ui);
+                }
+            } else {
+                if let Some(cam) = &self.cam {
+                    if let Some(writer) = cam.archive.lock().unwrap().as_ref() {
+                        let (saved, dropped) = writer.counts();
+                        stat(ui, "Saved color and depth views", saved);
+                        let (depth, missed) = writer.depth_counts();
+                        if depth > 0 || missed > 0 {
+                            stat(ui, "Extra depth saved", depth);
+                            if missed > 0 {
+                                ui.colored_label(
+                                    LILAC,
+                                    format!("{missed} extra depth frames skipped"),
+                                );
+                            }
+                        }
+                        let untracked = writer.untracked_count();
+                        if untracked > 0 {
+                            stat(ui, "Saved without a pose", untracked);
+                        }
+                        if dropped > 0 {
+                            ui.colored_label(
+                                LILAC,
+                                format!("{dropped} views skipped by the recorder"),
+                            );
+                        }
                     }
                 }
-            }
-            stat(ui, "Processing", format!("{:.1} fps", self.fps));
-            stat(ui, "Fused", format!("{:.1} fps", self.rates.fused));
-            stat(
-                ui,
-                "Whole mesh",
-                format!("{:.1} updates/s", self.rates.mesh),
-            );
-            stat(ui, "Frames fused", self.good);
-            stat(ui, "Frames skipped", self.rejected);
-            stat(ui, "Confirmed returns", self.revisits);
-            stat(ui, "Alignment refinements", self.refinements);
-            note(ui,"Revisit corners from a slightly different angle to refine this section. Factory scale stays fixed.");
-            if self.foreground > 800 {
-                stat(ui, "Unconfirmed depth pixels", self.foreground);
-                note(ui,"Changing surfaces detected. Revisit once clear. Fans, moving pets and reflections can leave gaps.");
-            }
-            stat(
-                ui,
-                "Mesh preview",
-                if self.shown > 0 {
-                    format!("{} frames", self.shown)
-                } else {
-                    "Preparing…".into()
-                },
-            );
-            meter(
-                ui,
-                self.good as f32 / (self.good + self.rejected).max(1) as f32,
-            );
-            });
-            ui.collapsing("Camera route", |ui| {
-                path_plot(ui, &self.route, self.forward);
-                stat(ui, "Largest turn", format!("{:.0}°", self.last_turn));
-                if let Some(photo) = &self.anchor {
-                    ui.label(label("Last tracked view"));
-                    ui.image((photo.id(), vec2(160., 160. / photo.aspect_ratio())));
+                stat(ui, "Processing", format!("{:.1} fps", self.fps));
+                stat(ui, "Fused", format!("{:.1} fps", self.rates.fused));
+                stat(
+                    ui,
+                    "Whole mesh",
+                    format!("{:.1} updates/s", self.rates.mesh),
+                );
+                stat(ui, "Frames fused", self.good);
+                stat(ui, "Frames skipped", self.rejected);
+                stat(ui, "Confirmed returns", self.revisits);
+                stat(ui, "Alignment refinements", self.refinements);
+                note(ui,"Revisit corners from a slightly different angle to refine this section. Factory scale stays fixed.");
+                if self.foreground > 800 {
+                    stat(ui, "Unconfirmed depth pixels", self.foreground);
+                    note(ui,"Changing surfaces detected. Revisit once clear. Fans, moving pets and reflections can leave gaps.");
                 }
-            });
+                stat(
+                    ui,
+                    "Mesh preview",
+                    if self.shown > 0 {
+                        format!("{} frames", self.shown)
+                    } else {
+                        "Preparing…".into()
+                    },
+                );
+                meter(
+                    ui,
+                    self.good as f32 / (self.good + self.rejected).max(1) as f32,
+                );
+
+                ui.collapsing("Camera route", |ui| {
+                    path_plot(ui, &self.route, self.forward);
+                    stat(ui, "Largest turn", format!("{:.0}°", self.last_turn));
+                    if let Some(photo) = &self.anchor {
+                        ui.label(label("Last tracked view"));
+                        ui.image((photo.id(), vec2(160., 160. / photo.aspect_ratio())));
+                    }
+                });
+            }
             return;
         }
         rule(ui);
@@ -1375,20 +1584,59 @@ impl App {
             self.settings,
             self.settings.body && !self.model.indices.is_empty(),
         );
-        if ui
-            .add_enabled_ui(enabled, |ui| action(ui, primary.0, true))
-            .inner
-        {
-            self.start(primary.1);
+        if self.settings.body && self.person_mode == 1 {
+            ui.label(label("Eight views · 12 s to get ready"));
+            note(ui,"Face the camera with arms apart. Turn 45° to your right on two rising tones. Hold on the high tone while the camera tilts. Three low tones mean retry.");
+            note(ui,"Independent body meshes save to Kinectic Sessions. Only matching surfaces can be joined.");
+            ui.checkbox(
+                &mut self.solo_clear,
+                "Base stable, head clear, cable loose, space to turn",
+            );
+            if ui
+                .add_enabled_ui(
+                    self.solo_clear
+                        && self.photo.is_some()
+                        && self.motor.is_none()
+                        && self.writing.is_none(),
+                    |ui| action(ui, "Start solo scan", true),
+                )
+                .inner
+            {
+                self.cam.take();
+                match crate::solo::Task::start(self.settings, self.solo_clear) {
+                    Ok(t) => {
+                        self.solo = Some(t);
+                        self.solo_clear = false;
+                        ui.ctx().request_repaint();
+                    }
+                    Err(e) => {
+                        self.reset();
+                        self.notice = e;
+                    }
+                }
+                return;
+            }
+            ui.collapsing("Level the camera", |ui| self.motor_panel(ui));
             return;
         }
-        if !self.tracking.is_empty() {
-            ui.colored_label(LILAC, &self.tracking);
+        if !self.settings.body || self.person_mode == 0 {
+            if ui
+                .add_enabled_ui(enabled, |ui| action(ui, primary.0, true))
+                .inner
+            {
+                self.start(primary.1);
+                return;
+            }
+            if !self.tracking.is_empty() {
+                ui.colored_label(LILAC, &self.tracking);
+            }
+            if self.record_views {
+                note(ui, "Recording on · Saves full photos and depth locally.");
+            }
         }
-        if self.record_views {
-            note(ui, "Recording on · Saves full photos and depth locally.");
-        }
-        ui.collapsing("Scanning alone · still capture", |ui| {
+        let body = self.settings.body;
+        let still_active = self.person_mode == 2;
+        let still_panel = |ui: &mut Ui| {
             ui.checkbox(
                 &mut self.delay,
                 if self.settings.body {
@@ -1416,7 +1664,15 @@ impl App {
                     "Set the Kinect down for one stacked view."
                 },
             );
-        });
+        };
+        if body {
+            if still_active {
+                let mut still_panel = still_panel;
+                still_panel(ui);
+            }
+        } else {
+            ui.collapsing("Timed still", still_panel);
+        }
         rule(ui);
         segments(
             ui,
@@ -1740,29 +1996,30 @@ impl App {
                 self.source_views = crate::recording::Browser::new(&folder).ok();
             }
         }
-        if let Some(browser) = self.source_views.as_mut() {
-            browser.panel(ui);
-            if let Some(result) = browser.projected(ui) {
-                match result {
-                    Ok(photo) => {
-                        self.material = 0;
-                        self.notice = if photo.observation.color_uv.is_empty() {
-                            "Showing aligned color. HD registration unavailable.".into()
-                        } else {
-                            "Projecting original HD color on depth-matched surfaces.".into()
-                        };
-                        self.recent = Some(photo);
+        if self.review_page == 2 {
+            if let Some(browser) = self.source_views.as_mut() {
+                browser.panel(ui);
+                if let Some(result) = browser.projected(ui) {
+                    match result {
+                        Ok(photo) => {
+                            self.material = 0;
+                            self.notice = if photo.observation.color_uv.is_empty() {
+                                "Showing aligned color. HD registration unavailable.".into()
+                            } else {
+                                "Projecting original HD color on depth-matched surfaces.".into()
+                            };
+                            self.recent = Some(photo);
+                        }
+                        Err(e) => self.notice = e,
                     }
-                    Err(e) => self.notice = e,
                 }
-            }
-            if self.recovery.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Recovering room sections…");
-                });
-            } else if self.recovered.is_empty() {
-                if ui.button("Recover room sections").on_hover_text("Rebuild separate meshes from recorded color and depth at 10 mm voxel spacing. Each section has its own coordinates.").clicked(){
+                if self.recovery.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Recovering room sections…");
+                    });
+                } else if self.recovered.is_empty() {
+                    if ui.button("Recover room sections").on_hover_text("Rebuild separate meshes from recorded color and depth at 10 mm voxel spacing. Each section has its own coordinates.").clicked(){
                     let input=browser.folder().to_owned();
                     let (tx,rx)=mpsc::channel();
                     self.recovery=Some(rx);
@@ -1774,40 +2031,41 @@ impl App {
                         let _=tx.send(result);
                     });
                 }
-            } else {
-                if ui
-                    .add_enabled(
-                        self.path.is_some(),
-                        Button::new(format!("Compare {} room sections", self.recovered.len())),
-                    )
-                    .clicked()
-                {
-                    let mut files = self.recovered.clone();
-                    if let Some(path) = self.path.clone().filter(|p| !files.contains(p)) {
-                        files.push(path);
-                    }
-                    self.open_set(files, 0);
-                }
-                if self.path.is_none() {
-                    note(
-                        ui,
-                        "Save your current mesh as PLY before comparing sections.",
-                    );
                 } else {
-                    note(
+                    if ui
+                        .add_enabled(
+                            self.path.is_some(),
+                            Button::new(format!("Compare {} room sections", self.recovered.len())),
+                        )
+                        .clicked()
+                    {
+                        let mut files = self.recovered.clone();
+                        if let Some(path) = self.path.clone().filter(|p| !files.contains(p)) {
+                            files.push(path);
+                        }
+                        self.open_set(files, 0);
+                    }
+                    if self.path.is_none() {
+                        note(
+                            ui,
+                            "Save your current mesh as PLY before comparing sections.",
+                        );
+                    } else {
+                        note(
                         ui,
                         "Each section has its own origin. Measure within one section at a time.",
                     );
+                    }
                 }
-            }
-        } else if ui.small_button("Browse recording folder…").clicked() {
-            if let Some(folder) = rfd::FileDialog::new()
-                .set_directory(crate::library::sessions())
-                .pick_folder()
-            {
-                match crate::recording::Browser::new(&folder) {
-                    Ok(browser) => self.source_views = Some(browser),
-                    Err(e) => self.notice = e,
+            } else if ui.small_button("Browse recording folder…").clicked() {
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_directory(crate::library::sessions())
+                    .pick_folder()
+                {
+                    match crate::recording::Browser::new(&folder) {
+                        Ok(browser) => self.source_views = Some(browser),
+                        Err(e) => self.notice = e,
+                    }
                 }
             }
         }
@@ -1836,92 +2094,87 @@ impl App {
             }
             rule(ui);
         }
-        let dims = (self.bounds[1] - self.bounds[0]) * 1000.;
-        ui.horizontal(|ui| {
-            if ui.button("Top view").clicked() {
-                self.plan_view();
+        if self.review_page == 0 {
+            let dims = (self.bounds[1] - self.bounds[0]) * 1000.;
+            self.view_selector(ui);
+
+            ui.checkbox(&mut self.clip, "Cut away above height");
+            if self.clip {
+                let mut mm = (self.clip_height - self.bounds[0].y) * 1000.;
+                if ui
+                    .add(Slider::new(&mut mm, 0.0..=dims.y.max(1.)).suffix(" mm"))
+                    .changed()
+                {
+                    self.clip_height = self.bounds[0].y + mm * 0.001_f32;
+                    self.points.clear();
+                    self.focus_uv = None;
+                }
+                note(ui,"Measured from the lowest vertex. Affects picking and the 4K view. Saved meshes stay complete.");
             }
-            if ui.button("Show whole model").clicked() {
-                self.clip = false;
-                self.fit();
-            }
-        });
-        ui.checkbox(&mut self.clip, "Cut away above height");
-        if self.clip {
-            let mut mm = (self.clip_height - self.bounds[0].y) * 1000.;
-            if ui
-                .add(Slider::new(&mut mm, 0.0..=dims.y.max(1.)).suffix(" mm"))
-                .changed()
-            {
-                self.clip_height = self.bounds[0].y + mm * 0.001_f32;
-                self.points.clear();
-                self.focus_uv = None;
-            }
-            note(ui,"Measured from the lowest vertex. Affects picking and the 4K view. Saved meshes stay complete.");
-        }
-        ui.label(label("Visible extents   /   mm"));
-        studio::dimension_readout(ui, dims);
-        ui.checkbox(&mut self.inspect_gaps, "Show missing areas");
-        if self.inspect_gaps {
-            if self.gaps.is_none() && self.edge_job.is_none() {
-                let (tx, rx) = mpsc::channel();
-                self.edge_job = Some(rx);
-                let mesh = self.model.clone();
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(Arc::new(render::open_edges(&mesh)));
-                    ctx.request_repaint();
-                });
-            }
-            if let Some(job) = &self.edge_job {
-                match job.try_recv() {
-                    Ok(edges) => {
-                        self.gaps = Some(edges);
-                        self.edge_job = None;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        ui.spinner();
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.inspect_gaps = false;
-                        self.edge_job = None;
-                        self.notice = "Could not check mesh boundaries.".into();
+            ui.label(label("Model size / mm"));
+            studio::dimension_readout(ui, dims);
+            ui.checkbox(&mut self.inspect_gaps, "Show missing areas");
+            if self.inspect_gaps {
+                if self.gaps.is_none() && self.edge_job.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    self.edge_job = Some(rx);
+                    let mesh = self.model.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Arc::new(render::open_edges(&mesh)));
+                        ctx.request_repaint();
+                    });
+                }
+                if let Some(job) = &self.edge_job {
+                    match job.try_recv() {
+                        Ok(edges) => {
+                            self.gaps = Some(edges);
+                            self.edge_job = None;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            ui.spinner();
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.inspect_gaps = false;
+                            self.edge_job = None;
+                            self.notice = "Could not check mesh boundaries.".into();
+                        }
                     }
                 }
+                if self.gaps.as_ref().is_some_and(|g| g.is_empty()) {
+                    note(
+                        ui,
+                        "No open edges detected. Check that the subject is complete.",
+                    );
+                } else {
+                    self.gap_hint(ui);
+                }
             }
-            if self.gaps.as_ref().is_some_and(|g| g.is_empty()) {
-                note(
-                    ui,
-                    "No open edges detected. Check that the subject is complete.",
-                );
-            } else {
-                self.gap_hint(ui);
-            }
-        }
-        rule(ui);
-        ui.horizontal(|ui| {
-            ui.label(label("Distance"));
-            if !self.points.is_empty() && ui.small_button("Clear").clicked() {
-                self.points.clear();
-                self.focus_uv = None;
-            }
-        });
-        match self.points.len() {
-            2 => {
-                let delta = (self.points[1] - self.points[0]) * 1000.;
-                ui.label(
-                    RichText::new(format!("{:.1} mm", delta.length()))
-                        .size(23.)
-                        .color(LILAC),
-                );
-                note(
-                    ui,
-                    &format!(
-                        "ΔX {:.1}     ΔY {:.1}     ΔZ {:.1} mm",
-                        delta.x, delta.y, delta.z
-                    ),
-                );
-                ui.collapsing("Set scale from a known length", |ui| {
+            ui.collapsing("Kinect controls", |ui| self.motor_panel(ui));
+        } else if self.review_page == 1 {
+            ui.horizontal(|ui| {
+                ui.label(label("Distance"));
+                if !self.points.is_empty() && ui.small_button("Clear").clicked() {
+                    self.points.clear();
+                    self.focus_uv = None;
+                }
+            });
+            match self.points.len() {
+                2 => {
+                    let delta = (self.points[1] - self.points[0]) * 1000.;
+                    ui.label(
+                        RichText::new(format!("{:.1} mm", delta.length()))
+                            .size(23.)
+                            .color(LILAC),
+                    );
+                    note(
+                        ui,
+                        &format!(
+                            "ΔX {:.1}     ΔY {:.1}     ΔZ {:.1} mm",
+                            delta.x, delta.y, delta.z
+                        ),
+                    );
+                    ui.collapsing("Set scale from a known length", |ui| {
                     note(ui,"Use a known length between A and B. Check a second length before trusting the new scale.");
                     ui.horizontal(|ui| {
                         ui.label("Known length");
@@ -1965,129 +2218,131 @@ impl App {
                     });
                     note(ui,"A scale adjustment affects the whole mesh. Decimal places do not indicate accuracy.");
                 });
-            }
-            1 => note(ui, "Click a second point on the surface."),
-            _ => note(
-                ui,
-                "Click two points on the mesh to measure their straight-line distance.",
-            ),
-        }
-        if let (Some([x, y]), Some(texture)) = (self.focus_uv, &self.review_photo) {
-            let dims = texture.size_vec2();
-            let span = vec2(160., 80.);
-            let top_left = (vec2(x + 0.5, y + 0.5) - span / 2.)
-                .clamp(Vec2::ZERO, dims - span)
-                .round();
-            let uv = Rect::from_min_size((top_left / dims).to_pos2(), span / dims);
-            let display = span * (ui.available_width() / span.x);
-            ui.horizontal(|ui| {
-                ui.label(label("HD detail"));
-                let frame = self.originals[self.selected_photo].frame;
-                note(ui, &format!("Frame {frame}"));
-                if ui.small_button("Full size").clicked() {
-                    self.photo_zoom = 1;
-                    self.color_window = true;
                 }
-            });
-            ui.add(Image::new((texture.id(), display)).uv(uv))
-                .on_hover_text("Original crop from the sharpest retained HD view at this point.");
-            ui.checkbox(&mut self.compare_print, "Compare 2× print enhancement");
-            if self.compare_print {
-                let enlarged = self.print_preview.get_or_insert_with(|| {
-                    let photo = &self.originals[self.selected_photo];
-                    let start = top_left.x as usize;
-                    let crop: Vec<_> = photo
-                        .pixels
-                        .chunks_exact(dims.x as usize)
-                        .skip(top_left.y as usize)
-                        .take(span.y as usize)
-                        .flat_map(|row| row[start..start + span.x as usize].iter().copied())
-                        .collect();
-                    let pixels =
-                        crate::photos::upscale_print(&crop, span.x as usize, span.y as usize);
-                    ui.ctx().load_texture(
-                        "2x print estimate",
-                        ColorImage::from_rgb(
-                            [(span.x * 2.) as usize, (span.y * 2.) as usize],
-                            bytemuck::cast_slice(&pixels),
-                        ),
-                        TextureOptions::LINEAR,
-                    )
-                });
-                ui.image((enlarged.id(), display));
-                note(ui,"Learned estimate below the original. Check letters and digits against the photo above.");
-            }
-        } else if self
-            .originals
-            .iter()
-            .any(|p| !p.observation.color_uv.is_empty())
-        {
-            note(
-                ui,
-                if self.points.is_empty() {
-                    "Select print or a fine edge to find its sharpest HD view."
-                } else {
-                    "No clear registered HD view here. Try a nearby edge."
-                },
-            );
-        }
-        rule(ui);
-        ui.collapsing("Material hints", |ui| {
-            if self.points.is_empty() {
-                note(ui, "Select a point on the mesh to inspect its appearance.");
-            } else {
-                note(ui, &self.surface_hint);
-            }
-        });
-        let changed = ui
-            .checkbox(&mut self.show_section, "Horizontal cross-section")
-            .changed();
-        if self.show_section {
-            let mut percent = self.fraction * 100.;
-            let slide = ui.add(
-                Slider::new(&mut percent, 1.0..=99.)
-                    .suffix(" %")
-                    .text("Height"),
-            );
-            self.fraction = percent / 100.;
-            if slide.dragged() {
-                self.section = None;
-            } else if changed || slide.drag_stopped() || slide.changed() {
-                self.section = body::section(&self.model, self.fraction)
-            }
-            if slide.dragged() {
-                note(ui, "Release to measure this section.");
-            } else if let Some(c) = &self.section {
-                stat(ui, "Plane Y", format!("{:.0} mm", c.y * 1000.));
-                stat(ui, "Visible width", format!("{:.1} mm", c.width_mm));
-                stat(ui, "Visible depth", format!("{:.1} mm", c.depth_mm));
-                stat(
+                1 => note(ui, "Click a second point on the surface."),
+                _ => note(
                     ui,
-                    "Perimeter",
-                    c.perimeter_mm
-                        .map(|v| format!("~{v:.0} mm"))
-                        .unwrap_or_else(|| "Unavailable".into()),
+                    "Click two points on the mesh to measure their straight-line distance.",
+                ),
+            }
+            if let (Some([x, y]), Some(texture)) = (self.focus_uv, &self.review_photo) {
+                let dims = texture.size_vec2();
+                let span = vec2(160., 80.);
+                let top_left = (vec2(x + 0.5, y + 0.5) - span / 2.)
+                    .clamp(Vec2::ZERO, dims - span)
+                    .round();
+                let uv = Rect::from_min_size((top_left / dims).to_pos2(), span / dims);
+                let display = span * (ui.available_width() / span.x);
+                ui.horizontal(|ui| {
+                    ui.label(label("HD detail"));
+                    let frame = self.originals[self.selected_photo].frame;
+                    note(ui, &format!("Frame {frame}"));
+                    if ui.small_button("Full size").clicked() {
+                        self.photo_zoom = 1;
+                        self.color_window = true;
+                    }
+                });
+                ui.add(Image::new((texture.id(), display)).uv(uv))
+                    .on_hover_text(
+                        "Original crop from the sharpest retained HD view at this point.",
+                    );
+                ui.checkbox(&mut self.compare_print, "Compare 2× print enhancement");
+                if self.compare_print {
+                    let enlarged = self.print_preview.get_or_insert_with(|| {
+                        let photo = &self.originals[self.selected_photo];
+                        let start = top_left.x as usize;
+                        let crop: Vec<_> = photo
+                            .pixels
+                            .chunks_exact(dims.x as usize)
+                            .skip(top_left.y as usize)
+                            .take(span.y as usize)
+                            .flat_map(|row| row[start..start + span.x as usize].iter().copied())
+                            .collect();
+                        let pixels =
+                            crate::photos::upscale_print(&crop, span.x as usize, span.y as usize);
+                        ui.ctx().load_texture(
+                            "2x print estimate",
+                            ColorImage::from_rgb(
+                                [(span.x * 2.) as usize, (span.y * 2.) as usize],
+                                bytemuck::cast_slice(&pixels),
+                            ),
+                            TextureOptions::LINEAR,
+                        )
+                    });
+                    ui.image((enlarged.id(), display));
+                    note(ui,"Learned estimate below the original. Check letters and digits against the photo above.");
+                }
+            } else if self
+                .originals
+                .iter()
+                .any(|p| !p.observation.color_uv.is_empty())
+            {
+                note(
+                    ui,
+                    if self.points.is_empty() {
+                        "Select print or a fine edge to find its sharpest HD view."
+                    } else {
+                        "No clear registered HD view here. Try a nearby edge."
+                    },
                 );
-            } else {
-                note(ui, "No connected contour at this height.")
             }
-        } else {
-            self.section = None
-        }
-        rule(ui);
-        if let Some(p) = self.recent.clone() {
-            if p.pixels.len() > 640 * 480 {
-                detail_toggle(ui, &mut self.enhance_detail);
-            }
-            ui.horizontal(|ui| {
-                ui.label(format!("Photo {} projected", p.frame));
-                if ui.small_button("Clear").clicked() {
-                    self.recent = None;
+            rule(ui);
+            ui.collapsing("Material hints", |ui| {
+                if self.points.is_empty() {
+                    note(ui, "Select a point on the mesh to inspect its appearance.");
+                } else {
+                    note(ui, &self.surface_hint);
                 }
             });
-        }
-        if !self.originals.is_empty() {
-            ui.collapsing(
+            let changed = ui
+                .checkbox(&mut self.show_section, "Horizontal cross-section")
+                .changed();
+            if self.show_section {
+                let mut percent = self.fraction * 100.;
+                let slide = ui.add(
+                    Slider::new(&mut percent, 1.0..=99.)
+                        .suffix(" %")
+                        .text("Height"),
+                );
+                self.fraction = percent / 100.;
+                if slide.dragged() {
+                    self.section = None;
+                } else if changed || slide.drag_stopped() || slide.changed() {
+                    self.section = body::section(&self.model, self.fraction)
+                }
+                if slide.dragged() {
+                    note(ui, "Release to measure this section.");
+                } else if let Some(c) = &self.section {
+                    stat(ui, "Plane Y", format!("{:.0} mm", c.y * 1000.));
+                    stat(ui, "Visible width", format!("{:.1} mm", c.width_mm));
+                    stat(ui, "Visible depth", format!("{:.1} mm", c.depth_mm));
+                    stat(
+                        ui,
+                        "Perimeter",
+                        c.perimeter_mm
+                            .map(|v| format!("~{v:.0} mm"))
+                            .unwrap_or_else(|| "Unavailable".into()),
+                    );
+                } else {
+                    note(ui, "No connected contour at this height.")
+                }
+            } else {
+                self.section = None
+            }
+        } else if self.review_page == 2 {
+            if let Some(p) = self.recent.clone() {
+                if p.pixels.len() > 640 * 480 {
+                    detail_toggle(ui, &mut self.enhance_detail);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(format!("Photo {} projected", p.frame));
+                    if ui.small_button("Clear").clicked() {
+                        self.recent = None;
+                    }
+                });
+            }
+            if !self.originals.is_empty() {
+                ui.collapsing(
                 format!("Original photos  ({})", self.originals.len()),
                 |ui| {
                     let mut n = self.selected_photo + 1;
@@ -2146,74 +2401,89 @@ impl App {
                     }
                 },
             );
-            rule(ui);
-        }
-        ui.label(label("Export"));
-        segments(ui, &mut self.format, &["PLY", "OBJ", "STL"]);
-        let ext = ["ply", "obj", "stl"][self.format];
-        note(
-            ui,
-            [
-                "Color mesh in meters. Reopens in Kinectic.",
-                "Vertex RGB in meters.",
-                "Triangles in millimeters. Check for holes before printing.",
-            ][self.format],
-        );
-        if action(ui, "Save mesh…", true) {
-            self.save(ext)
-        }
-        #[cfg(windows)]
-        if self.dlss_installed && self.png.is_none() && self.pending_png.is_none() {
-            ui.checkbox(&mut self.dlss, "NVIDIA DLSS · 4K export");
-            if self.dlss {
-                note(ui, "Combines eight shifted 1080p renders. Check small print in the original photo.");
+                rule(ui);
             }
-        }
-        if self.png.is_some() || self.pending_png.is_some() {
-            ui.spinner();
+        } else {
+            ui.label(label("Export"));
+            segments(ui, &mut self.format, &["PLY", "OBJ", "STL"]);
+            let ext = ["ply", "obj", "stl"][self.format];
             note(
                 ui,
-                if self.dlss {
-                    "Rendering 4K with NVIDIA DLSS…"
+                [
+                    "Color mesh in meters. Reopens in Kinectic.",
+                    "Vertex RGB in meters.",
+                    "Triangles in millimeters. Check for holes before printing.",
+                ][self.format],
+            );
+            if action(ui, "Save mesh…", true) {
+                self.save(ext)
+            }
+            if self.writing.is_some() {
+                ui.spinner();
+            } else if action(ui, "2D slideshow…", false) {
+                self.export_slides();
+            }
+            note(
+                ui,
+                if self.scan_set.len() > 1 {
+                    "Includes every open mesh. Choose a parent folder for the slideshow."
                 } else {
-                    "Rendering 3840 × 2160…"
+                    "Open index.html in a browser to play the saved views."
                 },
             );
-        } else if action(ui, "Export 4K view…", false) {
-            if let Some(mut path) = rfd::FileDialog::new()
-                .set_directory(scan_dir())
-                .set_file_name(if self.dlss {
-                    "scan-dlss-4k.png"
-                } else {
-                    "scan-4k.png"
-                })
-                .add_filter("PNG", &["png"])
-                .save_file()
-            {
-                if path.extension().is_none() {
-                    path.set_extension("png");
-                }
-                if !path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                    || path.exists()
-                {
-                    self.notice = "Choose a new PNG filename.".into();
-                } else {
-                    self.pending_png = Some(path);
-                    ui.ctx().request_repaint();
+            #[cfg(windows)]
+            if self.dlss_installed && self.png.is_none() && self.pending_png.is_none() {
+                ui.checkbox(&mut self.dlss, "NVIDIA DLSS · 4K export");
+                if self.dlss {
+                    note(ui, "Combines eight shifted 1080p renders. Check small print in the original photo.");
                 }
             }
+            if self.png.is_some() || self.pending_png.is_some() {
+                ui.spinner();
+                note(
+                    ui,
+                    if self.dlss {
+                        "Rendering 4K with NVIDIA DLSS…"
+                    } else {
+                        "Rendering 3840 × 2160…"
+                    },
+                );
+            } else if action(ui, "Export 4K view…", false) {
+                if let Some(mut path) = rfd::FileDialog::new()
+                    .set_directory(scan_dir())
+                    .set_file_name(if self.dlss {
+                        "scan-dlss-4k.png"
+                    } else {
+                        "scan-4k.png"
+                    })
+                    .add_filter("PNG", &["png"])
+                    .save_file()
+                {
+                    if path.extension().is_none() {
+                        path.set_extension("png");
+                    }
+                    if !path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                        || path.exists()
+                    {
+                        self.notice = "Choose a new PNG filename.".into();
+                    } else {
+                        self.pending_png = Some(path);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+            note(
+                ui,
+                "Renders this view at 3840 × 2160. Sensor detail stays unchanged.",
+            );
+            if action(ui, "Copy measurements", false) {
+                ui.ctx().copy_text(self.metrics())
+            }
+
+            ui.collapsing("Kinect controls", |ui| self.motor_panel(ui));
         }
-        note(
-            ui,
-            "Renders this view at 3840 × 2160. Sensor detail stays unchanged.",
-        );
-        if action(ui, "Copy measurements", false) {
-            ui.ctx().copy_text(self.metrics())
-        }
-        rule(ui);
-        ui.collapsing("Kinect controls", |ui| self.motor_panel(ui));
     }
     fn viewport(&mut self, ui: &mut Ui) {
         let review = self.mode == Mode::Review;
@@ -2222,8 +2492,13 @@ impl App {
         let painter = ui.painter_at(rect);
         let center = rect.center();
         studio::canvas(&painter, rect);
+        let inside = self.room_view == 1;
         if response.double_clicked() {
-            self.fit()
+            if inside {
+                self.inside = Default::default();
+            } else {
+                self.fit();
+            }
         }
         if response.dragged() {
             ui.ctx().request_repaint();
@@ -2231,40 +2506,61 @@ impl App {
         if response.dragged_by(PointerButton::Primary) {
             let d = response.drag_delta();
             self.auto_angle = false;
-            self.orbit.yaw += d.x * 0.008;
-            self.orbit.pitch = (self.orbit.pitch + d.y * 0.008).clamp(-1.56, 1.56);
-            if self.mode == Mode::Fuse && self.shown > 0 && self.follow {
-                self.orbit.follow(self.bounds, rect.aspect_ratio(), false);
+            if inside {
+                self.inside.yaw += d.x * 0.005;
+                self.inside.pitch = (self.inside.pitch + d.y * 0.005).clamp(-1.5, 1.5);
+            } else {
+                self.room_view = 0;
+                self.orbit.yaw += d.x * 0.008;
+                self.orbit.pitch = (self.orbit.pitch + d.y * 0.008).clamp(-1.56, 1.56);
+                if self.mode == Mode::Fuse && self.shown > 0 && self.follow {
+                    self.orbit.follow(self.bounds, rect.aspect_ratio(), false);
+                }
             }
         }
         if response.dragged_by(PointerButton::Secondary) {
-            self.follow = false;
-            self.orbit.pan += response.drag_delta();
+            if inside {
+                let d = response.drag_delta();
+                self.inside.pan(d.x, d.y);
+            } else {
+                self.follow = false;
+                self.orbit.pan += response.drag_delta();
+            }
         }
         if response.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             if dy.abs() > 0.01 {
-                self.follow = false;
-                self.orbit.scale = (self.orbit.scale * (dy * 0.0025).exp()).clamp(0.05, 500.);
+                if inside {
+                    self.inside.fov = (self.inside.fov * (-dy * 0.0025).exp()).clamp(24., 110.);
+                } else {
+                    self.follow = false;
+                    self.orbit.scale = (self.orbit.scale * (dy * 0.0025).exp()).clamp(0.05, 500.);
+                }
             }
         }
-        let mat = self.orbit.transform(rect);
+        let mat = if inside {
+            self.inside.transform(rect)
+        } else {
+            self.orbit.transform(rect)
+        };
         let patch = self.surface.as_ref().filter(|v| {
             self.mode == Mode::Fuse
                 && self.show_live
                 && !self.paused
+                && !self.clip
                 && ((v.photo.frame > self.shown && self.lost == 0)
-                    || (v.photo.frame == 0 && self.lost >= 2))
+                    || (v.photo.frame == 0 && self.lost >= 2 && self.model.vertices.is_empty()))
         });
         let detached = patch.is_some_and(|v| v.photo.frame == 0);
         let base = !self.model.vertices.is_empty() && !detached;
         if base {
-            let clip_y = if review && self.clip {
+            let clip_y = if self.clip {
                 self.clip_height
             } else {
                 f32::MAX
             };
             let scene = || render::Scene {
+                shaded: self.shaded.clone(),
                 clip_y,
                 overlay: false,
                 detail: self.enhance_detail,
@@ -2294,7 +2590,7 @@ impl App {
                 scene().capture(&painter, self.renderer.clone(), tx, self.dlss);
             }
             scene().draw(&painter, self.renderer.clone());
-            if review {
+            if review && !inside {
                 studio::axes(&painter, rect, self.orbit.yaw, self.orbit.pitch);
             }
             if review && response.clicked() {
@@ -2307,6 +2603,7 @@ impl App {
                     }
                     self.surface_hint = crate::material::inspect(&self.model, hit);
                     self.points.push(hit);
+                    self.review_page = 1;
                     self.focus_uv = None;
                     self.print_preview = None;
                     if let Some((photo, center)) = crate::photos::sharpest_projection(
@@ -2334,19 +2631,33 @@ impl App {
                 }
             }
             let screen = |v| render::project(mat, rect, v).0;
-            if let Some(c) = &self.section {
+            let visible = |v: Vec3| {
+                v.y <= clip_y
+                    && (!inside || {
+                        let q = mat * v.extend(1.);
+                        q.w > 0. && q.z.abs() <= q.w
+                    })
+            };
+            if let Some(c) = self
+                .section
+                .as_ref()
+                .filter(|c| c.outline.iter().all(|&v| visible(Vec3::from(v))))
+            {
                 painter.add(Shape::line(
                     c.outline.iter().map(|&v| screen(Vec3::from(v))).collect(),
                     Stroke::new(2_f32, LILAC),
                 ));
             }
-            if self.points.len() == 2 {
+            if self.points.len() == 2 && self.points.iter().copied().all(visible) {
                 painter.line_segment(
                     [screen(self.points[0]), screen(self.points[1])],
                     Stroke::new(2_f32, LILAC),
                 );
             }
             for (i, &v) in self.points.iter().enumerate() {
+                if !visible(v) {
+                    continue;
+                }
                 let p = screen(v);
                 painter.circle_filled(p, 6., INK);
                 painter.circle_stroke(p, 5., Stroke::new(2_f32, LILAC));
@@ -2375,6 +2686,7 @@ impl App {
             photo.forward = [0., 0., -1.];
             photo.up = [0., 1., 0.];
             render::Scene {
+                shaded: None,
                 overlay: base,
                 detail: self.enhance_detail,
                 clip_y: f32::MAX,
@@ -2540,10 +2852,14 @@ impl App {
             }
         }
         if rect.width() > 760. && rect.height() > 580. && self.error.is_empty() {
-            let hint = if review {
+            let hint = if inside {
+                "Drag to look around · Scroll to zoom"
+            } else if review {
                 "Drag to orbit  ·  Scroll to zoom  ·  Right-drag to pan"
             } else if self.mode == Mode::Fuse {
                 "Space to finish · Click camera to enlarge"
+            } else if self.settings.body && self.person_mode == 1 {
+                "Solo · Start from the side panel"
             } else if self.settings.body {
                 "Space to start body scan · Center torso"
             } else {
@@ -2558,6 +2874,9 @@ impl App {
                 FontId::proportional(12.),
                 MUTED,
             );
+        }
+        if inside {
+            return;
         }
         let ppm = if detached {
             Orbit::default().scale
@@ -2594,10 +2913,13 @@ impl App {
         );
     }
     fn fit(&mut self) {
+        self.room_view = 0;
+        self.clip = false;
+        self.inside = Default::default();
         self.follow = true;
         if self.mode == Mode::Review || (self.mode == Mode::Fuse && self.shown > 0) {
             self.orbit
-                .fit_scan(bounds(&self.model), self.viewport.aspect_ratio());
+                .fit_scan(self.bounds, self.viewport.aspect_ratio());
             self.auto_angle = true;
         } else {
             self.orbit = Orbit::default();
@@ -2606,15 +2928,6 @@ impl App {
             }
         }
     }
-}
-fn bounds(m: &Model) -> [Vec3; 2] {
-    m.vertices.iter().fold(
-        [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)],
-        |[a, b], v| {
-            let p = Vec3::from(v.position);
-            [a.min(p), b.max(p)]
-        },
-    )
 }
 pub fn scan_dir() -> PathBuf {
     let root = std::env::var_os("KINECTIC_SCANS")
@@ -2632,6 +2945,10 @@ pub fn scan_dir() -> PathBuf {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if self.solo.is_some() || self.solo_fit.is_some() {
+            self.solo_progress(ctx);
+            return;
+        }
         if let Some(task) = self.sensor_task.as_ref() {
             use std::sync::atomic::Ordering;
             let progress = &task.progress;
@@ -2691,6 +3008,7 @@ impl eframe::App for App {
                 }
                 Err(e) => {
                     self.error = e;
+                    self.shaded = None;
                     self.model = Arc::default();
                     self.photo = None;
                     self.generation += 1;
@@ -2801,12 +3119,17 @@ impl eframe::App for App {
                 if self.mode == Mode::Fuse {
                     self.command(Mode::Finish)
                 } else if self.mode == Mode::Live
+                    && (!self.settings.body || self.person_mode != 1)
                     && self.error.is_empty()
                     && !self.model.indices.is_empty()
                     && (!self.settings.detail || self.tracking.is_empty())
                 {
-                    let (primary, _) = capture_actions(self.profile);
-                    self.start(primary.1)
+                    let (primary, still) = capture_actions(self.profile);
+                    self.start(if self.settings.body && self.person_mode == 2 {
+                        still.1
+                    } else {
+                        primary.1
+                    });
                 }
             }
         }
@@ -3004,8 +3327,27 @@ impl eframe::App for App {
                     .font(title(23.))
                     .color(PALE),
                 );
+                ui.add_space(4.);
+                let page = if review {
+                    segments(
+                        ui,
+                        &mut self.review_page,
+                        &["View", "Measure", "Photos", "Export"],
+                    );
+                    self.review_page
+                } else if self.mode == Mode::Fuse {
+                    segments(
+                        ui,
+                        &mut self.capture_page,
+                        &["Guide", "Preview", "Motor", "Stats"],
+                    );
+                    10 + self.capture_page
+                } else {
+                    20 + self.setup_page
+                };
                 rule(ui);
                 ScrollArea::vertical()
+                    .id_salt(("scan settings", page))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if !self.notice.is_empty() {

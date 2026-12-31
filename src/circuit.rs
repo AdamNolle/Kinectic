@@ -29,6 +29,7 @@ struct Orbit {
 struct Lap {
     start: View,
     last: View,
+    pending: Option<View>,
     orbit: Option<Orbit>,
     sweep: f32,
     current: usize,
@@ -96,6 +97,7 @@ impl Circuit {
             self.lap = Some(Lap {
                 start,
                 last: start,
+                pending: None,
                 orbit,
                 sweep: 0.,
                 current: 0,
@@ -117,19 +119,28 @@ impl Circuit {
         } else {
             heading
         };
-        let step = angle_between(lap.last.angle, angle);
-        if step.abs() > 2. * SECTOR
-            || angle_between(lap.last.heading, heading).abs() > 3. * SECTOR
-            || position.distance_squared(lap.last.position) > 0.65_f32.powi(2)
-        {
-            return;
-        }
-        lap.last = View {
+        let next = View {
             position,
             heading,
             angle,
         };
-        lap.sweep += step;
+        let follows = |v: View| {
+            angle_between(v.angle, angle).abs() <= 2. * SECTOR
+                && angle_between(v.heading, heading).abs() <= 3. * SECTOR
+                && position.distance_squared(v.position) <= 0.65_f32.powi(2)
+        };
+        if follows(lap.last) {
+            lap.sweep += angle_between(lap.last.angle, angle);
+        } else if !lap.pending.is_some_and(follows) {
+            lap.pending = Some(next);
+            return;
+        } else {
+            // Reacquire after two nearby accepted poses. A discontinuity
+            // cannot establish a full lap, even when it lands at the start.
+            lap.sweep = 0.;
+        }
+        lap.pending = None;
+        lap.last = next;
         // Each sector needs a real observation. A skipped angle stays visible.
         lap.current = ((angle_between(lap.start.angle, angle) / SECTOR).round() as i32)
             .rem_euclid(SECTORS as i32) as usize;
@@ -247,6 +258,18 @@ mod tests {
         let look = forward(degrees);
         let position = [-2. * look[0], 0., -2. * look[2]];
         circuit.observe(position, forward(degrees + look_offset), true, Some(2000));
+    }
+
+    #[test]
+    fn coverage_recovers_after_a_fast_turn_without_counting_unseen_angles() {
+        let mut c = Circuit::default();
+        for a in [0, 5, 10, 145, 150, 155, 160] {
+            room(&mut c, a, 0.);
+        }
+        let lap = c.lap.as_ref().unwrap();
+        assert_eq!(lap.current, 11);
+        assert!(lap.visited[2..10].iter().all(|n| *n == 0));
+        assert!(!c.complete());
     }
 
     #[test]

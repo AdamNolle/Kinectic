@@ -497,6 +497,90 @@ fn agrees_on_revisit(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> b
         && data.squared_error <= data.count as f64 * 0.008_f64.powi(2)
 }
 
+/// The isolated depth pyramid for a stationary-base person view.
+pub(crate) struct SoloDepth(Arc<[DepthMap]>);
+
+impl SoloDepth {
+    pub(crate) fn new(frame: &Frame) -> Result<Self, String> {
+        Fusion::tracking_maps(frame, 500, 4500).map(Self)
+    }
+
+    /// Refine the commanded direction using measured overlap on both sides.
+    pub(crate) fn align(&self, reference: &Self, initial: Pose) -> Option<Pose> {
+        let pose = track_scaled(&self.0, &reference.0, initial, 1.10).ok()?;
+        self.agrees(reference, &pose).then_some(pose)
+    }
+
+    pub(crate) fn agrees(&self, reference: &Self, relative: &Pose) -> bool {
+        solo_agreement(&self.0[0], &reference.0[0], relative)
+            && solo_agreement(&reference.0[0], &self.0[0], &relative.inverse())
+    }
+
+    pub(crate) fn integrate(
+        &self,
+        fusion: &mut Fusion,
+        frame: &Frame,
+        pose: Pose,
+    ) -> Result<(), String> {
+        // Each input already passed isolated still capture and pose matching.
+        // Do not apply a live moving-foreground countdown to separated turns.
+        fusion.integrate_at(frame, &self.0[0], pose)
+    }
+}
+
+fn solo_agreement(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> bool {
+    let width = current.camera.width;
+    let first = current.depth.iter().position(|&z| z > 0.).unwrap_or(0) / width;
+    let last = current.depth.iter().rposition(|&z| z > 0.).unwrap_or(0) / width;
+    let rotation = pose.rotation.to_rotation_matrix();
+    let mut occupied = [0; 4];
+    let mut matched = [0; 4];
+    let mut error = 0.;
+    let mut contradictions = 0;
+    for y in (first..=last).step_by(2) {
+        let band = ((y - first) * 4 / (last - first + 1)).min(3);
+        for x in (1..width - 1).step_by(2) {
+            let i = y * width + x;
+            let normal = current.normals[i];
+            if normal == Vec3::zeros() {
+                continue;
+            }
+            occupied[band] += 1;
+            let point = rotation * current.points[i] + pose.translation.vector;
+            let Some(j) = reference.camera.project(point) else {
+                continue;
+            };
+            let depth = reference.depth[j];
+            if depth == 0. {
+                continue;
+            }
+            let target_normal = reference.normals[j];
+            let difference = point - reference.points[j];
+            let agreement = (rotation * normal).dot(&target_normal);
+            if agreement < 0.76 {
+                continue;
+            }
+            if difference.norm_squared() <= 0.028_f32.powi(2) {
+                matched[band] += 1;
+                error += difference.dot(&target_normal).powi(2);
+            } else if difference.z > 0.055 {
+                contradictions += 1;
+            }
+        }
+    }
+    let count = matched.iter().sum::<usize>();
+    count >= 48
+        && count * 100 >= occupied.iter().sum::<usize>() * 20
+        && error <= count as f32 * 0.010_f32.powi(2)
+        && contradictions * 2 <= count
+        && occupied
+            .into_iter()
+            .zip(matched)
+            .filter(|&(seen, good)| good >= 12 && good * 100 >= seen * 14)
+            .count()
+            >= 3
+}
+
 fn keyframe_score(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> f64 {
     let step = if current.depth.len().max(reference.depth.len()) > 50_000 {
         2

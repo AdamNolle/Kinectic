@@ -1,6 +1,8 @@
+mod slides;
 #[cfg(windows)]
 mod temporal;
 use super::{egui, egui_glow, glow, Arc, HasContext, Mutex, Renderer, Scene};
+pub use slides::slideshow;
 use std::sync::mpsc::Sender;
 #[cfg(windows)]
 pub use temporal::compare;
@@ -8,6 +10,7 @@ pub use temporal::compare;
 const WIDTH: i32 = 3840;
 const HEIGHT: i32 = 2160;
 const BAND_HEIGHT: i32 = 540;
+#[cfg(windows)]
 const ROW_BYTES: usize = WIDTH as usize * 3;
 
 enum Samples {
@@ -105,11 +108,24 @@ impl Scene {
         gl: &glow::Context,
         renderer: &mut Renderer,
     ) -> Result<Vec<u8>, String> {
+        self.capture_pixels_at(gl, renderer, [WIDTH, HEIGHT])
+    }
+
+    unsafe fn capture_pixels_at(
+        &self,
+        gl: &glow::Context,
+        renderer: &mut Renderer,
+        [width, height]: [i32; 2],
+    ) -> Result<Vec<u8>, String> {
+        let row_bytes = width as usize * 3;
+        let band_height = BAND_HEIGHT.min(height);
         let mut limits = [0; 2];
         gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut limits);
         let renderbuffer_limit = gl.get_parameter_i32(glow::MAX_RENDERBUFFER_SIZE);
-        if limits[0] < WIDTH || limits[1] < HEIGHT || renderbuffer_limit < WIDTH {
-            return Err("The graphics driver cannot render a 4K view.".into());
+        if limits[0] < width || limits[1] < height || renderbuffer_limit < width.max(band_height) {
+            return Err(format!(
+                "The graphics driver cannot render a {width}×{height} view."
+            ));
         }
 
         let _state = State::for_capture(gl);
@@ -117,24 +133,25 @@ impl Scene {
         let target = [4, 2, 1]
             .into_iter()
             .filter(|&samples| samples <= max_samples || samples == 1)
-            .find_map(|samples| Target::new(gl, samples, true, [WIDTH, BAND_HEIGHT]).ok())
+            .find_map(|samples| Target::new(gl, samples, true, [width, band_height]).ok())
             .ok_or_else(|| {
-                "The graphics driver could not allocate a 4K render target.".to_owned()
+                format!("The graphics driver could not allocate a {width}×{height} render target.")
             })?;
         let resolved = (target.samples > 1)
-            .then(|| Target::new(gl, 1, false, [WIDTH, BAND_HEIGHT]))
+            .then(|| Target::new(gl, 1, false, [width, band_height]))
             .transpose()?;
 
-        let scale = (WIDTH as f32 / self.rect.width()).min(HEIGHT as f32 / self.rect.height());
-        let view_width = ((self.rect.width() * scale).round() as i32).clamp(1, WIDTH);
-        let view_height = ((self.rect.height() * scale).round() as i32).clamp(1, HEIGHT);
-        let left = (WIDTH - view_width) / 2;
-        let bottom = (HEIGHT - view_height) / 2;
+        let scale = (width as f32 / self.rect.width()).min(height as f32 / self.rect.height());
+        let view_width = ((self.rect.width() * scale).round() as i32).clamp(1, width);
+        let view_height = ((self.rect.height() * scale).round() as i32).clamp(1, height);
+        let left = (width - view_width) / 2;
+        let bottom = (height - view_height) / 2;
         let spot = (2.4 * scale).clamp(1.0, 12.0);
         // Render into short bands so the multisample color and depth buffers
         // do not need to hold the entire image at once.
-        let mut pixels = vec![0; ROW_BYTES * HEIGHT as usize];
-        for y in (0..HEIGHT).step_by(BAND_HEIGHT as usize) {
+        let mut pixels = vec![0; row_bytes * height as usize];
+        for y in (0..height).step_by(band_height as usize) {
+            let rows = band_height.min(height - y);
             gl.bind_framebuffer(glow::FRAMEBUFFER, target.framebuffer);
             gl.disable(glow::SCISSOR_TEST);
             gl.clear_buffer_f32_slice(glow::COLOR, 0, &[18. / 255., 18. / 255., 24. / 255., 1.]);
@@ -150,24 +167,24 @@ impl Scene {
                 gl.blit_framebuffer(
                     0,
                     0,
-                    WIDTH,
-                    BAND_HEIGHT,
+                    width,
+                    rows,
                     0,
                     0,
-                    WIDTH,
-                    BAND_HEIGHT,
+                    width,
+                    rows,
                     glow::COLOR_BUFFER_BIT,
                     glow::NEAREST,
                 );
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, resolved.framebuffer);
             }
-            let offset = y as usize * ROW_BYTES;
-            let band = &mut pixels[offset..offset + ROW_BYTES * BAND_HEIGHT as usize];
+            let offset = y as usize * row_bytes;
+            let band = &mut pixels[offset..offset + row_bytes * rows as usize];
             gl.read_pixels(
                 0,
                 0,
-                WIDTH,
-                BAND_HEIGHT,
+                width,
+                rows,
                 glow::RGB,
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(band)),
@@ -175,7 +192,7 @@ impl Scene {
             let error = gl.get_error();
             if error != glow::NO_ERROR {
                 return Err(format!(
-                    "The graphics driver could not read the 4K view (0x{error:x})."
+                    "The graphics driver could not read the render view (0x{error:x})."
                 ));
             }
         }
@@ -184,16 +201,21 @@ impl Scene {
 }
 
 fn encode(pixels: &[u8]) -> Result<Vec<u8>, String> {
+    encode_at(pixels, [WIDTH, HEIGHT])
+}
+
+fn encode_at(pixels: &[u8], [width, height]: [i32; 2]) -> Result<Vec<u8>, String> {
     use std::io::Write;
 
+    let row_bytes = width as usize * 3;
     let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, WIDTH as u32, HEIGHT as u32);
+    let mut encoder = png::Encoder::new(&mut bytes, width as u32, height as u32);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
-    for row in pixels.as_chunks::<ROW_BYTES>().0.iter().rev() {
+    for row in pixels.chunks_exact(row_bytes).rev() {
         stream.write_all(row).map_err(|e| e.to_string())?;
     }
     stream.finish().map_err(|e| e.to_string())?;
