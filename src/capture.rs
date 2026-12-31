@@ -210,6 +210,7 @@ impl Camera {
             let mut sequence = 0;
             let mut fusion = Fusion::new(s.voxel);
             let mut burst = Vec::new();
+            let mut burst_start = Instant::now();
             let (mut good, mut rejected) = (0, 0);
             let mut start = Instant::now();
             let mut fps = 0.;
@@ -219,6 +220,7 @@ impl Camera {
                     sequence += 1;
                     s = settings;
                     mode = next;
+                    burst_start = Instant::now();
                     burst.clear();
                     if matches!(mode, Mode::Fuse | Mode::Live | Mode::Burst) {
                         fusion = Fusion::new(s.voxel);
@@ -309,6 +311,12 @@ impl Camera {
                         if mode == Mode::Burst {
                             burst.clear();
                             good = 0;
+                            if s.body && burst_start.elapsed() >= Duration::from_secs(10) {
+                                mode = Mode::Live;
+                                message =
+                                    "No stable person found. Center your torso and try again."
+                                        .into();
+                            }
                         }
                         if mode == Mode::Live {
                             Some(fusion::preview(&f, s.near, s.far))
@@ -383,7 +391,12 @@ impl Camera {
                                 }
                                 None
                             }
-                            Mode::Live => Some(fusion::preview(&f, s.near, s.far)),
+                            Mode::Live => {
+                                if s.body {
+                                    message = body::framing(&f).unwrap_or_default().to_owned();
+                                }
+                                Some(fusion::preview(&f, s.near, s.far))
+                            }
                             _ => None,
                         }
                     }

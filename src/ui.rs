@@ -235,6 +235,8 @@ struct App {
     section: Option<body::Section>,
     points: Vec<Vec3>,
     path: Option<PathBuf>,
+    scan_set: Vec<PathBuf>,
+    scan_index: usize,
     tilt: i32,
     measured: Option<i32>,
     motor: Option<Receiver<Result<f32, String>>>,
@@ -312,6 +314,8 @@ impl App {
             section: None,
             points: vec![],
             path: None,
+            scan_set: std::env::args_os().skip(2).map(PathBuf::from).collect(),
+            scan_index: 0,
             tilt: 0,
             measured: None,
             motor: None,
@@ -370,6 +374,7 @@ impl App {
         }
     }
     fn reset(&mut self) {
+        self.scan_set.clear();
         self.confirm = false;
         self.points.clear();
         self.path = None;
@@ -418,6 +423,9 @@ impl App {
     fn poll(&mut self, ctx: &Context) {
         if let Some((end, m)) = self.timer {
             if Instant::now() >= end {
+                if self.settings.body {
+                    crate::sweep::cue(false);
+                }
                 self.command(m)
             }
         }
@@ -498,6 +506,12 @@ impl App {
                     self.valid_fraction = u.coverage;
                     self.map = u.map;
                 }
+                if self.settings.body
+                    && self.mode == Mode::Burst
+                    && matches!(u.mode, Mode::Review | Mode::Live)
+                {
+                    crate::sweep::cue(true);
+                }
                 if u.mode == Mode::Live && self.mode == Mode::Burst {
                     self.notice = u.message.clone();
                 }
@@ -558,7 +572,8 @@ impl App {
     }
     fn start(&mut self, m: Mode) {
         if self.delay {
-            self.timer = Some((Instant::now() + Duration::from_secs(5), m));
+            let seconds = if self.settings.body { 15 } else { 5 };
+            self.timer = Some((Instant::now() + Duration::from_secs(seconds), m));
         } else {
             self.command(m)
         }
@@ -613,6 +628,9 @@ impl App {
                 "Capture in {:.1} s",
                 when.saturating_duration_since(Instant::now()).as_secs_f32()
             ));
+            if self.settings.body && !self.tracking.is_empty() {
+                ui.colored_label(LILAC, &self.tracking);
+            }
             if action(ui, "Cancel timer", false) {
                 self.timer = None
             }
@@ -722,7 +740,7 @@ impl App {
         let room = self.profile == 1;
         let enabled = self.motor.is_none()
             && !self.model.indices.is_empty()
-            && (!(self.settings.body || self.settings.detail) || self.tracking.is_empty());
+            && (!self.settings.detail || self.tracking.is_empty());
         ui.add_enabled_ui(enabled, |ui| {
             let still = if self.settings.detail {
                 "Capture detail"
@@ -744,7 +762,14 @@ impl App {
                 self.start(if room { Mode::Burst } else { Mode::Fuse })
             }
         });
-        ui.checkbox(&mut self.delay, "5 second timer");
+        ui.checkbox(
+            &mut self.delay,
+            if self.settings.body {
+                "15 second timer"
+            } else {
+                "5 second timer"
+            },
+        );
         rule(ui);
         self.motor_panel(ui);
         if !self.tracking.is_empty() {
@@ -926,10 +951,52 @@ impl App {
             }
         }
     }
+    fn open_set(&mut self, paths: Vec<PathBuf>, index: usize) {
+        let Some(path) = paths.get(index) else { return };
+        match export::load(path) {
+            Ok(m) if !m.vertices.is_empty() => {
+                self.path = Some(path.clone());
+                self.scan_set = paths;
+                self.scan_index = index;
+                self.originals.clear();
+                self.review_photo = None;
+                self.selected_photo = 0;
+                self.notice.clear();
+                let cross_section = self.show_section;
+                self.review(m);
+                self.show_section = cross_section;
+                self.section = cross_section
+                    .then(|| body::section(&self.model, self.fraction))
+                    .flatten();
+            }
+            Ok(_) => self.notice = "Empty mesh".into(),
+            Err(e) => self.notice = e.to_string(),
+        }
+    }
+
     fn inspect(&mut self, ui: &mut Ui) {
         if self.mode != Mode::Review {
             note(ui,"Capture a still, finish a multi-view scan or open a saved PLY to measure a fixed surface.");
             return;
+        }
+        if self.scan_set.len() > 1 {
+            let i = self.scan_index;
+            let count = self.scan_set.len();
+            ui.add_enabled_ui(self.path.is_some(), |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(i > 0, Button::new("Previous")).clicked() {
+                        self.open_set(self.scan_set.clone(), i - 1);
+                    }
+                    ui.label(RichText::new(format!("{} of {count}", i + 1)).color(LILAC));
+                    if ui.add_enabled(i + 1 < count, Button::new("Next")).clicked() {
+                        self.open_set(self.scan_set.clone(), i + 1);
+                    }
+                });
+            });
+            if self.path.is_none() {
+                note(ui, "Save the scaled mesh as PLY to resume comparison.");
+            }
+            rule(ui);
         }
         let dims = (self.bounds[1] - self.bounds[0]) * 1000.;
         ui.label(label("Dimensions   /   mm"));
@@ -1546,23 +1613,18 @@ impl eframe::App for App {
                             )
                             .clicked()
                         {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_directory(scan_dir())
+                            if let Some(paths) = rfd::FileDialog::new()
+                                .set_directory(
+                                    self.path
+                                        .as_deref()
+                                        .and_then(|p| p.parent())
+                                        .map(PathBuf::from)
+                                        .unwrap_or_else(scan_dir),
+                                )
                                 .add_filter("Kinectic mesh", &["ply"])
-                                .pick_file()
+                                .pick_files()
                             {
-                                match export::load(&p) {
-                                    Ok(m) if !m.vertices.is_empty() => {
-                                        self.path = Some(p);
-                                        self.originals.clear();
-                                        self.review_photo = None;
-                                        self.selected_photo = 0;
-                                        self.notice.clear();
-                                        self.review(m)
-                                    }
-                                    Ok(_) => self.notice = "Empty mesh".into(),
-                                    Err(e) => self.notice = e.to_string(),
-                                }
+                                self.open_set(paths, 0)
                             }
                         }
                     });
@@ -1654,6 +1716,7 @@ impl eframe::App for App {
                 self.viewport(ui);
             });
         if let Some((path, model)) = self.library.show(ctx) {
+            self.scan_set.clear();
             self.path = Some(path);
             self.originals.clear();
             self.review_photo = None;

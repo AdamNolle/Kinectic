@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn cue(end: bool) {
+pub(crate) fn cue(end: bool) {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]

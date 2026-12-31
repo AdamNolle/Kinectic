@@ -312,10 +312,11 @@ fn main() -> Result<(), String> {
             println!("{}", scan_once(Path::new(&args[2]), &args[1])?);
             Ok(())
         }
-        Some("--open"|"--benchmark") if args.len() == 2 => ui::launch(),
+        Some("--open") if args.len() >= 2 => ui::launch(),
+        Some("--benchmark") if args.len() == 2 => ui::launch(),
         None => ui::launch(),
         _ => Err(concat!(
-            "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark FILE.ply | --open FILE.ply | ",
+            "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | ",
             "--capture[-hd] close|object|room|body NEW.ply | --sweep PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),

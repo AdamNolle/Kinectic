@@ -28,7 +28,28 @@ pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
         return Err("Invalid depth frame or scan range.".into());
     }
 
-    let center = (width / 2, height / 2);
+    // When the crosshair falls between a person's arm and torso, the
+    // strongest center depth may be the wall. Try nearby chest positions.
+    for center in [
+        (width / 2, height / 2),
+        (width / 2, height / 3),
+        (width * 5 / 8, height / 3),
+        (width * 3 / 8, height / 3),
+    ] {
+        if isolate_at(frame, near, far, center).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(NO_SUBJECT.into())
+}
+
+fn isolate_at(
+    frame: &mut Frame,
+    near: u16,
+    far: u16,
+    center: (usize, usize),
+) -> Result<(), String> {
+    let (width, height) = (frame.width, frame.height);
     let radius = (width.div_ceil(24), height.div_ceil(24));
     let mut central_depths = Vec::new();
     for y in center.1 - radius.1..=center.1 + radius.1 {
@@ -49,18 +70,18 @@ pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
         .map(|group| group[cluster_size / 2])
         .ok_or(NO_SUBJECT)?;
     let floor = estimate_floor(frame, near, far, torso_depth);
-    let torso_x = camera_point(frame, center.0, center.1, torso_depth).x;
+    let torso = camera_point(frame, center.0, center.1, torso_depth);
+    // A standing subject follows the floor normal even when the motor tilts.
+    // Limit the front-to-back band to avoid connecting into furniture or a wall.
+    let forward = floor.map_or(Vec3::Z, |plane| Vec3::X.cross(plane.normal).normalize());
     let mut candidates = vec![false; frame.depth.len()];
     for (i, (&depth, candidate)) in frame.depth.iter().zip(&mut candidates).enumerate() {
-        if depth == 0
-            || !(near..=far).contains(&depth)
-            || depth < torso_depth.saturating_sub(650)
-            || depth > torso_depth.saturating_add(650)
-        {
+        if depth == 0 || !(near..=far).contains(&depth) {
             continue;
         }
         let point = camera_point(frame, i % width, i / width, depth);
-        *candidate = (point.x - torso_x).abs() <= 1.35
+        *candidate = (point - torso).dot(forward).abs() < 0.215
+            && (point.x - torso.x).abs() <= 1.35
             && floor.is_none_or(|plane| plane.distance(point) > 0.022);
     }
 
@@ -123,7 +144,7 @@ pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
                     }
                     (ny * width + nx, 45)
                 } else {
-                    (neighbor, 65)
+                    (neighbor, 45)
                 };
                 if candidates[next] && frame.depth[next].abs_diff(frame.depth[i]) <= tolerance {
                     candidates[next] = false;
@@ -132,12 +153,16 @@ pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
             }
         }
         let bounds_area = (bottom - top + 1) * (right - left + 1);
+        let span_m = (right - left) as f32 * f32::from(torso_depth) / (1000. * frame.fx);
         let fills_vertical_view = bottom - top + 1 > height * 9 / 10;
         let fills_bounds = queue.len() > bounds_area * 4 / 5;
         if queue.len() >= (frame.depth.len() / 250).max(12)
             && queue.len() <= frame.depth.len() * 3 / 5
             && bottom - top >= height / 7
+            && (span_m < 1.35 || (span_m < 2.25 && queue.len() < bounds_area / 3))
             && !(fills_vertical_view && fills_bounds)
+            && (center == (width / 2, height / 2)
+                || (bottom - top >= height / 2 && bottom - top > right - left))
         {
             let mut isolated = vec![0; frame.depth.len()];
             for i in queue {
@@ -148,6 +173,22 @@ pub fn isolate(frame: &mut Frame, near: u16, far: u16) -> Result<(), String> {
         }
     }
     Err(NO_SUBJECT.into())
+}
+
+/// Assess only the connected foreground after isolation.
+pub fn framing(frame: &Frame) -> Option<&'static str> {
+    let top = frame.depth.iter().position(|&d| d != 0)? / frame.width;
+    let bottom = frame.depth.iter().rposition(|&d| d != 0)? / frame.width;
+    let margin = (frame.height / 60).max(1);
+    match (top < margin, bottom + margin >= frame.height) {
+        (true, true) => Some("Step back until there is space above your head and below your feet."),
+        (true, false) => Some("Head near the top edge. Tilt up slightly or step back."),
+        (false, true) => Some("Feet near the bottom edge. Tilt down slightly or step back."),
+        _ if bottom - top < frame.height / 2 => {
+            Some("Partial view. Check that your head and both feet are visible.")
+        }
+        _ => None,
+    }
 }
 
 fn camera_point(frame: &Frame, x: usize, y: usize, depth: u16) -> Vec3 {
@@ -172,14 +213,13 @@ impl Floor {
 }
 
 fn estimate_floor(frame: &Frame, near: u16, far: u16, torso_depth: u16) -> Option<Floor> {
-    let step = (frame.width / 48).max(1);
-    let points: Vec<_> = (frame.height * 13 / 20..frame.height)
+    let step = (frame.width / 64).max(1);
+    let points: Vec<_> = (frame.height * 73 / 100..frame.height)
         .step_by(step)
         .flat_map(|y| (0..frame.width).step_by(step).map(move |x| (x, y)))
         .filter_map(|(x, y)| {
             let depth = frame.depth[y * frame.width + x];
-            if (frame.width / 3..frame.width * 2 / 3).contains(&x)
-                || depth == 0
+            if depth == 0
                 || !(near..=far).contains(&depth)
                 || depth > torso_depth.saturating_add(1000)
             {
@@ -197,8 +237,8 @@ fn estimate_floor(frame: &Frame, near: u16, far: u16, torso_depth: u16) -> Optio
         points[((u64::from(state) * points.len() as u64) >> 32) as usize].0
     };
     let mut best = None;
-    let mut best_support = (points.len() / 4).max(20);
-    for _ in 0..96 {
+    let mut best_support = (points.len() / 5).max(20);
+    for _ in 0..180 {
         let a = sample();
         let cross = (sample() - a).cross(sample() - a);
         if cross.length_squared() < 0.0004 {
@@ -209,7 +249,7 @@ fn estimate_floor(frame: &Frame, near: u16, far: u16, torso_depth: u16) -> Optio
             normal = -normal;
         }
         let offset = -normal.dot(a);
-        if normal.y < 0.82 || !(0.35..=2.25).contains(&offset) {
+        if normal.x.abs() > 0.18 || normal.y < 0.85 || !(0.35..=2.25).contains(&offset) {
             continue;
         }
         let plane = Floor { normal, offset };
@@ -217,7 +257,7 @@ fn estimate_floor(frame: &Frame, near: u16, far: u16, torso_depth: u16) -> Optio
         let mut min_z = f32::INFINITY;
         let mut max_z = f32::NEG_INFINITY;
         for &(point, left) in &points {
-            if plane.distance(point).abs() <= 0.018 {
+            if plane.distance(point).abs() <= 0.023 {
                 sides[usize::from(left)] += 1;
                 min_z = min_z.min(point.z);
                 max_z = max_z.max(point.z);
@@ -425,6 +465,32 @@ mod tests {
             assert!(isolate(&mut frame, 500, 4500).is_err());
             assert!(frame.depth.iter().all(|&depth| depth == wall_depth));
         }
+    }
+
+    #[test]
+    fn relocates_torso_when_center_sees_a_wide_wall() {
+        let mut frame = test_frame();
+        frame.depth.fill(3000);
+        for row in frame
+            .depth
+            .as_chunks_mut::<160>()
+            .0
+            .iter_mut()
+            .skip(1)
+            .take(97)
+        {
+            row[92..111].fill(2420);
+        }
+        isolate(&mut frame, 800, 3400).unwrap();
+        assert_eq!(frame.depth[40 * 160 + 100], 2420);
+        assert_eq!(frame.depth[60 * 160 + 80], 0);
+        assert!(framing(&frame).unwrap().contains("Head"));
+        frame.depth[..160 * 5].fill(0);
+        assert_eq!(framing(&frame), None);
+        frame.depth[119 * 160 + 100] = 2420;
+        assert!(framing(&frame).unwrap().contains("Feet"));
+        frame.depth[100] = 2420;
+        assert!(framing(&frame).unwrap().contains("Step back"));
     }
 
     fn cylinder(closed: bool) -> Model {

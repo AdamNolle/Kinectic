@@ -19,9 +19,13 @@ For a Windows download, extract the entire ZIP and open **Set up camera.cmd** be
 - **Inspect → Original photos** keeps up to 24 distinct views, preferring sharper images from similar viewpoints. Choose **Save photos + depth** before starting another scan. The folder includes full color originals, corresponding 16-bit depth PNGs in millimeters (zero means invalid), aligned RGB, depth intrinsics and camera poses in the original capture coordinate frame. The exported depth images reflect any masking applied before fusion. The exported source data stays in the original scale when you rescale a mesh. They include the background, even when the mesh is cropped. PLY stores vertex colors only. No room images are sent to the assistant automatically.
 - **Library** lists saved meshes from Kinectic Sessions and Kinectic Scans. Only the configured MCP root is shared with an MCP client.
 
+### Comparing scans
+
+Choose **Open PLY…** and select multiple files, or run `kinectic --open first.ply second.ply`. Use **Previous** and **Next** in Inspect scan. Each view keeps its own geometry. Save any scale adjustment to a new PLY before switching views.
+
 ### Scanning a person
 
-Ask for consent. Set the Kinect around waist height, level it, and start around 2.5 m away. Center the torso on the crosshair. Keep the entire body in frame and clear of walls and furniture. Stand with feet apart and arms slightly away from the sides. Use fitted matte clothing. Person mode enables a five-second timer, suppresses the floor and keeps a connected depth region around the torso. Movement, loose clothing and occluded limbs can invalidate results. Start with a single still. For additional views, have someone move the camera while the subject holds the pose.
+Ask for consent. Set the Kinect around waist height, level it, and start around 2.5 m away. Center the torso on the crosshair. Keep the entire body in frame and clear of walls and furniture. Stand with feet apart and arms slightly away from the sides. Use fitted matte clothing. Person mode defaults to a 15-second timer. It looks around the center and upper torso, suppresses the floor and warns when the silhouette reaches the top or bottom. You can start the timer before stepping into view. Windows plays a start tone and a double tone at the end of a still. Check the result before using its dimensions. Movement, loose clothing and occluded limbs can invalidate results. Start with a single still. For additional views, have someone move the camera while the subject holds the pose.
 
 The section slider measures a connected outline at a fraction of the trimmed upright mesh height. The app reports visible spans and only estimates perimeter on a closed contour that passes shape checks. Height and width are camera-axis extents. A single view misses the back. Verify the highlighted contour before using any number. These are surface estimates for modeling. Check critical dimensions physically.
 
