@@ -39,11 +39,11 @@ Building from source? Windows needs Visual Studio 2022 C++ Build Tools, CMake, G
 | Subject | Start here | Watch for |
 | --- | --- | --- |
 | **Object** | Put a matte object 0.8–1.2 m away. Choose **Capture still** for a nine-frame stack. | Keep all edges inside the crop. |
-| **Close-up** | Center a stationary surface and choose **Capture detail** for a 21-frame stack. | Check for missing depth before moving closer. |
-| **Room** | Face a corner with furniture. Choose **Start room scan**, move slowly and select **Finish scan**. | Keep the previous view partly in frame. Revisit purple gaps from another angle. |
+| **Close-up** | Center a stationary surface and choose **Capture detail still** for a 21-frame stack. | Check for missing depth before moving closer. |
+| **Room** | Face a corner with furniture. Choose **Start room scan**, move slowly and select **Finish scan**. | Keep the previous view partly in frame. Check the depth map and revisit gaps from another angle. |
 | **Person** | With consent, set the camera at waist height. Start about 2.5 m back and use the timer. | Leave space above the head and below the feet. A front view misses the back. |
 
-For a moving pass, **Fast color** gives tracking more frames. For surface detail, **High resolution** keeps more color samples. Both modes use 640 × 480 depth. The [scanning guide](docs/scanning.md) covers motorized views, lost tracking, material hints and recovering an interrupted recording.
+For a moving pass, **Smooth motion** gives tracking more frames. For surface detail, **Sharper color** keeps more color samples. Both modes use 640 × 480 depth. The [scanning guide](docs/scanning.md) covers motorized views, lost tracking, material hints and recovering an interrupted recording.
 
 ## Check dimensions before modeling
 

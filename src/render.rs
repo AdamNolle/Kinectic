@@ -347,6 +347,27 @@ impl Orbit {
         let d = bounds[1] - bounds[0];
         self.scale = 1.68 / d.y.max(d.x / aspect).max(0.05);
     }
+    /// A wide pan often extends beside or behind the first camera. Aim
+    /// toward the room from the first camera instead of looking edge-on.
+    pub fn room_angle([lo, hi]: [Vec3; 2]) -> f32 {
+        let span = hi - lo;
+        if span.z < 1.25 || span.z < span.x * 0.70 {
+            return 0.;
+        }
+        let mid = 0.5 * (hi + lo);
+        let side = mid.x.abs();
+        let blend = ((span.z / span.x.max(0.2) - 0.70) / 0.65).clamp(0., 1.)
+            * ((side - 0.12) / 0.6).clamp(0., 1.);
+        blend * mid.x.atan2((-mid.z).max(0.15))
+    }
+    pub fn fit_scan(&mut self, bounds: [Vec3; 2], aspect: f32) {
+        self.fit(bounds, aspect);
+        self.yaw = Self::room_angle(bounds);
+        if self.yaw.abs() > 0.02 {
+            self.pitch = 0.08;
+            self.follow(bounds, aspect, true);
+        }
+    }
     /// Keep the expanding scan inside the orbit view without changing its rotation.
     /// Zoom out immediately when the bounds grow, ease recentering to avoid jitter.
     pub fn follow(&mut self, [low, high]: [Vec3; 2], aspect: f32, first: bool) {
@@ -368,7 +389,12 @@ impl Orbit {
             + rotate.z_axis.abs() * half.z
             + (rotate * (center - self.center)).abs();
         let fit = 0.84 / radius.y.max(radius.x / aspect).max(0.025);
-        self.scale = if first { fit } else { self.scale.min(fit) };
+        self.scale = if first || fit < self.scale {
+            fit
+        } else {
+            // Recover framing after the center catches up on a large turn.
+            self.scale + (fit - self.scale) * 0.08
+        };
     }
     pub fn transform(&self, rect: Rect) -> Mat4 {
         Mat4::from_translation(Vec3::new(
@@ -452,6 +478,16 @@ mod tests {
             ..Model::default()
         };
         assert_eq!(open_edges(&model), vec![0, 1, 0, 2, 1, 3, 2, 3]);
+    }
+
+    #[test]
+    fn room_pans_face_the_observed_wall_without_rotating_objects() {
+        let room = [Vec3::new(-2.3, -0.76, -2.1), Vec3::new(0.9, 1.4, 3.6)];
+        let mut orbit = Orbit::default();
+        orbit.fit_scan(room, 1.4);
+        assert!(orbit.yaw < -1.);
+        orbit.fit_scan([Vec3::new(-0.3, 0., -1.), Vec3::new(0., 0.8, -0.6)], 1.);
+        assert_eq!(orbit.yaw, 0.);
     }
 
     #[test]

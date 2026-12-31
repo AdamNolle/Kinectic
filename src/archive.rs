@@ -1,4 +1,4 @@
-//! Save tracked observations and their original RGB images to a local archive.
+//! Save color and depth observations and their original RGB images to a local archive.
 
 use crate::photos::{self, Photo};
 use serde_json::json;
@@ -18,6 +18,7 @@ const METADATA_RESERVE: u64 = 4096;
 const QUEUE_CAPACITY: usize = 4;
 
 struct View {
+    reason: Option<String>,
     photo: Photo,
     submitted_unix_ms: u64,
 }
@@ -25,6 +26,9 @@ struct View {
 #[derive(Default)]
 struct Counts {
     saved: AtomicUsize,
+    untracked: AtomicUsize,
+    stream_errors: AtomicUsize,
+    last_error: std::sync::Mutex<Option<(u64, String)>>,
     dropped: AtomicUsize,
     closed: AtomicBool,
 }
@@ -69,10 +73,29 @@ impl Archive {
 
     /// Queue a tracked view. When the queue is full, discard the incoming view.
     pub fn submit(&mut self, photo: Photo) {
+        self.enqueue(photo, None);
+    }
+
+    pub fn submit_untracked(&mut self, photo: Photo, reason: String) {
+        self.enqueue(photo, Some(reason));
+    }
+
+    pub fn untracked_count(&self) -> usize {
+        self.counts.untracked.load(Relaxed)
+    }
+
+    pub fn stream_error(&self, error: &str) {
+        self.counts.stream_errors.fetch_add(1, Relaxed);
+        *self.counts.last_error.lock().unwrap() =
+            Some((unix_ms(), error.chars().take(320).collect()));
+    }
+
+    fn enqueue(&mut self, photo: Photo, reason: Option<String>) {
         let Some(sender) = &self.sender else { return };
         if self.counts.closed.load(Relaxed)
             || sender
                 .try_send(View {
+                    reason,
                     photo,
                     submitted_unix_ms: unix_ms(),
                 })
@@ -119,6 +142,7 @@ fn write_archive(
     let mut failure = None;
     for view in receiver {
         let saved = counts.saved.load(Relaxed);
+        let untracked = view.reason.is_some();
         if !limit_reached && failure.is_none() {
             match save_view(
                 folder,
@@ -128,6 +152,9 @@ fn write_archive(
             ) {
                 Ok(Some(written)) => {
                     bytes += written;
+                    if untracked {
+                        counts.untracked.fetch_add(1, Relaxed);
+                    }
                     counts.saved.fetch_add(1, Relaxed);
                     continue;
                 }
@@ -149,7 +176,10 @@ fn write_archive(
         "complete"
     };
     let summary = json!({
-        "version": 1,
+        "version": 2,
+        "untracked_saved": counts.untracked.load(Relaxed),
+        "stream_errors": counts.stream_errors.load(Relaxed),
+        "last_stream_error": *counts.last_error.lock().unwrap(),
         "started_unix_ms": started_unix_ms,
         "finished_unix_ms": unix_ms(),
         "saved": saved,
@@ -196,11 +226,31 @@ fn save_view(
         .map_err(|e| format!("Stage archive view: {e}"))?;
     let source = staging.path().join("view");
     photos::save_all(std::slice::from_ref(&view.photo), &source)?;
+    let tracked = view.reason.is_none();
+    if !tracked {
+        let manifest = source.join("views.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let entry = data[0].as_object_mut().ok_or("Missing view metadata.")?;
+        for key in ["accepted_frame", "camera_position_m", "forward", "up"] {
+            entry.remove(key);
+        }
+        entry.insert("tracked".into(), json!(false));
+        let mut file = File::options()
+            .write(true)
+            .truncate(true)
+            .open(manifest)
+            .map_err(|e| e.to_string())?;
+        write_json_to(&mut file, &data).map_err(|e| e.to_string())?;
+    }
     write_json(
         &source.join("capture.json"),
         &json!({
             "submitted_unix_ms": view.submitted_unix_ms,
-            "accepted_frame": view.photo.frame,
+            "accepted_frame": tracked.then_some(view.photo.frame),
+            "tracked": tracked,
+            "tracking_error": view.reason,
         }),
     )
     .map_err(|e| format!("Write view timestamp: {e}"))?;
@@ -276,6 +326,27 @@ mod tests {
             assert!(view.join("aligned-01.png").is_file());
             assert!(view.join("views.json").is_file());
         }
+    }
+
+    #[test]
+    fn untracked_images_have_no_pose_and_stream_errors_are_separate() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("untracked");
+        let mut archive = Archive::start(&folder).unwrap();
+        archive.stream_error("Stream timeout");
+        archive.submit_untracked(photo(0), "Tracking lost".into());
+        archive.finish().unwrap();
+        let read = |path: &str| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(folder.join(path)).unwrap()).unwrap()
+        };
+        let summary = read("archive.json");
+        assert_eq!(summary["untracked_saved"], 1);
+        assert_eq!(summary["stream_errors"], 1);
+        let meta = read("view-000001/views.json");
+        assert_eq!(meta[0]["tracked"], false);
+        assert!(meta[0].get("forward").is_none());
+        assert!(meta[0].get("camera_position_m").is_none());
+        assert!(folder.join("view-000001/depth-01.png").is_file());
     }
 
     #[test]

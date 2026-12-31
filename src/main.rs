@@ -59,8 +59,11 @@ mod mcp;
 mod motor;
 mod photos;
 mod pixels;
+mod recording;
 mod render;
 mod replay;
+#[cfg(test)]
+mod sim_subjects;
 mod studio;
 mod sweep;
 mod tilt_scan;
@@ -339,6 +342,7 @@ fn main() -> Result<(), String> {
             result
         },
         Some("--rebuild-room") if args.len()==4=>replay::rebuild(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
+        Some("--retrack-room") if args.len()==4=>replay::retrack(Path::new(&args[1]),Path::new(&args[2]),args[3].parse().map_err(|_|"Expected voxel size in millimeters")?),
         Some("--probe") => probe(),
         Some("--tilt") => {
             let angle = if let Some(arg) = args.get(1) {
@@ -372,11 +376,12 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         Some("--open") if args.len() >= 2 => ui::launch(),
+        Some("--review-recording") if args.len() >= 3 => ui::launch(),
         Some("--benchmark") if args.len() == 2 => ui::launch(),
         None => ui::launch(),
         _ => Err(concat!(
-            "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | ",
-            "--rebuild-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
+            "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
+            "--rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),
     }

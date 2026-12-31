@@ -14,10 +14,18 @@ trap 'rm -rf -- "$scratch"' EXIT
     "$repo/tools/fixture_camera.c" -o "$scratch/libfreenect-fixture.so" -lm
 
 # The fixture supplies all USB entry points. No physical Kinect is opened.
+unset KINECTIC_WINDOWS_EXE
 export KINECT_FREENECT_LIB="$scratch/libfreenect-fixture.so"
 timeout 20 "$binary" --probe
 timeout 50 "$binary" --verify
-KINECT_TEST_DISCONNECT=1 timeout 50 "$binary" --verify-hd
+mkdir "$scratch/recovery"
+KINECT_TEST_RECOVERY_DIR="$scratch/recovery" timeout 50 "$binary" --verify-hd
+for event in disconnected closed-failed-session reopened frames-after-reconnect; do
+    if [[ ! -f "$scratch/recovery/$event" ]]; then
+        printf 'HD recovery check did not reach %s.\n' "$event" >&2
+        exit 1
+    fi
+done
 timeout 45 "$binary" --sweep-hd room 2 "$scratch/test.ply"
 test -s "$scratch/test.ply"
 for name in view-01.png depth-01.png aligned-01.png views.json; do

@@ -208,10 +208,26 @@ fn alignment_sites(frame: &Frame) -> Vec<(usize, usize, u16)> {
         for x in (2..frame.width.saturating_sub(2)).step_by(step) {
             let i = y * frame.width + x;
             let depth = frame.depth[i];
+            // Only align against edges supported by neighboring pixels. An isolated
+            // depth dropout or spike is evidence about the sensor, not camera motion.
+            let coherent_edge = |neighbor: usize, across: usize| {
+                let other = frame.depth[neighbor];
+                depth.abs_diff(other) >= 10
+                    && [-1_isize, 1].into_iter().any(|side| {
+                        let offset = across as isize * side;
+                        frame.depth[i.wrapping_add_signed(offset)].abs_diff(depth) < 6
+                            && frame.depth[neighbor.wrapping_add_signed(offset)].abs_diff(other) < 6
+                    })
+            };
             if depth != 0
-                && [i - 2, i + 2, i - 2 * frame.width, i + 2 * frame.width]
-                    .into_iter()
-                    .any(|j| frame.depth[j].abs_diff(depth) >= 6)
+                && [
+                    (i - 2, frame.width),
+                    (i + 2, frame.width),
+                    (i - 2 * frame.width, 1),
+                    (i + 2 * frame.width, 1),
+                ]
+                .into_iter()
+                .any(|(neighbor, across)| coherent_edge(neighbor, across))
             {
                 sites.push((x, y, depth));
             }

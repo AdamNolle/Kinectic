@@ -24,7 +24,8 @@ const DEPTH_PACKED: c_int = 2;
 const PACKED_BYTES: usize = PIXELS * 11 / 8;
 const LOG_WARNING: c_int = 2;
 const USB_INTERRUPTED: c_int = -10;
-const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_DEPTH_SAMPLES: usize = 64;
 const PAIR_TOLERANCE: Duration = Duration::from_millis(45);
 
 #[cfg(target_os = "windows")]
@@ -542,7 +543,7 @@ fn stream_mode(
     };
     let mut mapping = vec![PIXELS; PIXELS];
     let mut nearest = vec![u16::MAX; PIXELS];
-    let mut last_frame = Instant::now();
+    let mut health = StreamHealth::new(Instant::now());
     while !stop.load(Ordering::Relaxed) {
         let mut timeout = TimeVal {
             seconds: 0,
@@ -575,6 +576,11 @@ fn stream_mode(
             let lut =
                 unsafe { std::slice::from_raw_parts(calibration.registration.raw_to_mm, 2048) };
             let mut depth = unpack(&packed, lut);
+            let usable = has_metric_depth(&depth);
+            health.observe_pair(Instant::now(), usable);
+            if !usable {
+                continue;
+            }
             let rgb =
                 calibration.register_color(&mut depth, &raw_rgb, &mut mapping, &mut nearest, hd);
             // Store factory registration coordinates so the GPU can sample the
@@ -609,13 +615,89 @@ fn stream_mode(
                 },
                 raw_rgb,
             );
-            last_frame = Instant::now();
+            health.observe_pair(Instant::now(), true);
         }
-        if last_frame.elapsed() >= FRAME_TIMEOUT {
-            return Err(format!("Timed out waiting for paired Kinect depth and RGB frames. Received {} depth and {} RGB frames. Connect the powered adapter directly to a USB port and close other camera apps.", capture.depth_frames, capture.video_frames));
+        if let Some(error) = health.failure(Instant::now(), &capture) {
+            return Err(error);
         }
     }
     Ok(())
+}
+
+fn has_metric_depth(depth: &[u16]) -> bool {
+    depth
+        .iter()
+        .copied()
+        .filter(|&mm| mm > 0 && usize::from(mm) < MAX_MM)
+        .nth(MIN_DEPTH_SAMPLES - 1)
+        .is_some()
+}
+
+#[test]
+fn frame_health_distinguishes_unusable_depth_and_missing_pairs() {
+    let invalid = vec![MAX_MM as u16; MIN_DEPTH_SAMPLES];
+    assert!(!has_metric_depth(&invalid));
+    assert!(!has_metric_depth(&[1500; MIN_DEPTH_SAMPLES - 1]));
+    assert!(has_metric_depth(&[1500; MIN_DEPTH_SAMPLES]));
+    let start = Instant::now();
+    let later = start + FRAME_TIMEOUT;
+    let capture = Capture::default();
+    let mut health = StreamHealth::new(start);
+    assert!(health
+        .failure(later, &capture)
+        .unwrap()
+        .contains("stream stalled"));
+    health.observe_pair(later, false);
+    assert!(health
+        .failure(later, &capture)
+        .unwrap()
+        .contains("without enough usable depth"));
+    health.observe_pair(later, true);
+    assert!(health.failure(later, &capture).is_none());
+}
+
+struct StreamHealth {
+    last_pair: Instant,
+    last_usable: Instant,
+    invalid_pairs: usize,
+}
+
+impl StreamHealth {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_pair: now,
+            last_usable: now,
+            invalid_pairs: 0,
+        }
+    }
+
+    fn observe_pair(&mut self, now: Instant, usable: bool) {
+        self.last_pair = now;
+        if usable {
+            self.last_usable = now;
+            self.invalid_pairs = 0;
+        } else {
+            self.invalid_pairs += 1;
+        }
+    }
+
+    fn failure(&self, now: Instant, capture: &Capture) -> Option<String> {
+        if now.duration_since(self.last_pair) >= FRAME_TIMEOUT {
+            let detail = match (capture.depth_frames, capture.video_frames) {
+                (0, 0) => "Neither stream delivered frames.",
+                (0, _) => "No depth frames arrived.",
+                (_, 0) => {
+                    "No complete color frames arrived. If using High resolution, try Fast color."
+                }
+                _ => "Depth and color stopped arriving as usable pairs.",
+            };
+            return Some(format!("Kinect frame stream stalled. {detail} Received {} depth and {} complete color frames. Close other camera apps and check the powered USB adapter.", capture.depth_frames, capture.video_frames));
+        }
+        if self.invalid_pairs > 0 && now.duration_since(self.last_usable) >= FRAME_TIMEOUT {
+            return Some(format!("Kinect delivered {} paired frames without enough usable depth. Point it at a solid surface within range and check for bright sunlight, reflective surfaces, or an obstructed depth sensor.", self.invalid_pairs));
+        }
+        None
+    }
 }
 
 // Eight consecutive 11-bit disparities occupy eleven bytes, most significant bit first.

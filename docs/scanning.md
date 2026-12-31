@@ -6,10 +6,10 @@ Start on a fixed base with a matte object, diffuse light and a ruler beside the 
 
 | Mode | Color | Depth | Best use |
 | --- | --- | --- | --- |
-| High resolution | 1280 × 959, about 12 frames/s on the tested model 1473 | 640 × 480 | Slow passes and still details |
-| Fast color | 640 × 480, up to 30 frames/s | 640 × 480 | Walking or panning |
+| Sharper color | 1280 × 959, about 12 frames/s on the tested model 1473 | 640 × 480 | Slow passes and still details |
+| Smooth motion | 640 × 480, up to 30 frames/s | 640 × 480 | Walking or panning |
 
-The HD stream on the tested unit supplies 960 Bayer rows. The USB parser leaves the last one incomplete. Kinectic uses the 959 complete rows. Color and depth arrive separately, so moving quickly can shift color across edges. Choose **Fast color** if your device cannot open HD.
+The HD stream on the tested unit supplies 960 Bayer rows. The USB parser leaves the last one incomplete. Kinectic uses the 959 complete rows. Color and depth arrive separately, so moving quickly can shift color across edges. Choose **Smooth motion** if your device cannot open HD.
 
 Click **Full size** in the camera view or under **Original photos**. Use 1× to inspect native pixels. The 2× and 4× views magnify the photo on screen. Zoom leaves the saved files, depth and measurements unchanged.
 
@@ -17,8 +17,8 @@ The GPU projects the latest tracked photo onto visible geometry and checks the d
 
 ## Move through a room
 
-1. Start from a corner with several objects in view. The Room preset uses 0.7–4 m. Check **Show missing areas**. The depth map shows weak or absent readings. Purple edges mark open boundaries, including real openings and the outer rim of the scan.
-2. Enable **Record tracked views locally** if you want to rebuild the scan. Click **Start room scan**. For other subjects use **Start multi-view scan**.
+1. Start from a corner with several objects in view. The Room preset uses 0.7–4 m. Check the live depth map. Enable **Outline missing areas on mesh** to see the boundaries. The depth map shows weak or absent readings. Purple edges mark open boundaries, including real openings and the outer rim of the scan.
+2. Enable **Record color and depth** if you want to rebuild the scan. Click **Start room scan**. For other subjects use **Start multi-view scan**.
 3. Move slowly, keeping a corner or curved surface in view. **Keep whole scan in view** follows the growing mesh. Manual pan or zoom disables it. Press **F** to fit the scan again.
 4. Watch the accepted and skipped counts. If tracking slips, retrace your last movement. If the camera reader stops, hold the same view during up to five restart attempts. Use **Finish partial scan** if it cannot resume. Save the partial mesh before reconnecting the powered adapter.
 5. Revisit gaps from a slightly different angle. Select **Finish scan**, then **Save mesh…**. Use a new PLY filename. Save the original photos separately before starting over.
@@ -49,13 +49,24 @@ Drag to orbit, right-drag to pan and scroll to zoom. Select several files with *
 
 **Original photos** keeps up to 24 distinct views, favoring sharper images at similar viewpoints. **Save photos + depth…** writes the full color photos, processed 16-bit depth PNGs in millimeters, aligned RGB, camera intrinsics and poses. Zero depth is invalid. Depth reflects any masking before fusion. A cropped mesh can still have full backgrounds in its photos.
 
-**Record tracked views locally** offers each accepted multi-view observation to a background writer. Recordings go to `Kinectic Sessions/Recording-…`. The writer counts skipped views if its queue fills or it reaches the 4 GB limit. A normal finish drains the queue and writes a summary. A completed view can survive an interrupted session without that summary.
+**Record color and depth** queues both tracked and untracked multi-view observations for a background writer. Failed tracking saves a view without a pose, separately from camera stream errors. The archive summary counts both. Paused scans do not queue new views. Recordings go to `Kinectic Sessions/Recording-…`. The writer counts skipped views if its queue fills or it reaches the 4 GB limit. A normal finish drains the queue and writes a summary. A completed view can survive an interrupted session without that summary.
 
 To rebuild a room, pass the recording directory, a new PLY path and the voxel spacing in millimeters. Replay uses the recorded poses and the 0.7–4 m room range even if you customized it live. Check the reported counts and any unreadable views. Smaller voxels need more memory.
 
 ```sh
 kinectic --rebuild-room "Recording-123456" recovered.ply 12
 ```
+
+### Recover tracking and inspect individual views
+
+Use `--retrack-room` if a recording contains frames without poses, or if old poses drift. The command estimates fresh camera positions from the depth sequence and prints each accepted pose as one line of JSON. It skips views that cannot be aligned. Both replay commands refuse to overwrite an existing mesh. **Confirmed returns** counts matches to earlier views after moving away. The tracker verifies local depth in both directions. A repeated wall or a large jump can still prevent a reliable match. This does not optimize the entire trajectory.
+
+```sh
+kinectic --retrack-room "Recording-123456" retracked.ply 8
+kinectic --review-recording "Recording-123456" retracked.ply recovered.ply
+```
+
+In review, choose **Browse recording**. Switch between original color, color registered to the depth camera and depth in millimeters. Hover over depth for an individual reading. A purple pixel has no reading. The viewer shows the source images independently of the selected mesh and any later scale corrections.
 
 ## Command line
 

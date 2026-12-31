@@ -23,6 +23,15 @@ type Grid = [i32; 3];
 type Matrix6 = SMatrix<f64, 6, 6>;
 type Vector6 = SVector<f64, 6>;
 
+fn normalized_pose(mut pose: Pose) -> Pose {
+    pose.rotation.renormalize();
+    pose
+}
+
+fn compose_pose(a: Pose, b: Pose) -> Pose {
+    normalized_pose(a * b)
+}
+
 const NO_COLOR: [u8; 3] = [164, 186, 202];
 const COLOR_SCALE: f32 = 256.0;
 const BLOCK: i32 = 8;
@@ -30,6 +39,9 @@ const VOXELS_PER_BLOCK: usize = (BLOCK * BLOCK * BLOCK) as usize;
 const MAX_BLOCKS: usize = 32_768;
 const KEYFRAME_LIMIT: usize = 5;
 const KEYFRAME_INTERVAL: usize = 8;
+const REVISIT_LIMIT: usize = 20;
+const REVISIT_INTERVAL: usize = 12;
+const REVISIT_AGE: usize = 30;
 const CORNERS: [Grid; 8] = [
     [0, 0, 0],
     [1, 0, 0],
@@ -91,6 +103,7 @@ impl Camera {
     }
 }
 
+#[derive(Clone)]
 struct DepthMap {
     camera: Camera,
     depth: Vec<f32>,
@@ -323,10 +336,19 @@ fn correspondences(
 }
 
 fn track(current: &[DepthMap], previous: &[DepthMap], initial: Pose) -> Result<Pose, String> {
+    track_scaled(current, previous, initial, 1.0)
+}
+
+fn track_scaled(
+    current: &[DepthMap],
+    previous: &[DepthMap],
+    initial: Pose,
+    distance_scale: f32,
+) -> Result<Pose, String> {
     // Align current camera coordinates to the last accepted camera, coarse to fine.
-    let mut pose = initial;
+    let mut pose = normalized_pose(initial);
     for level in (0..current.len().min(previous.len())).rev() {
-        let distance = [0.035, 0.065, 0.12][level];
+        let distance = [0.035, 0.065, 0.12][level] * distance_scale;
         let iterations = [7, 9, 12][level];
         let step = if level == 0 && current[0].depth.len() > 50_000 {
             2
@@ -359,14 +381,14 @@ fn track(current: &[DepthMap], previous: &[DepthMap], initial: Pose) -> Result<P
                 Translation3::from(translation),
                 UnitQuaternion::from_scaled_axis(rotation),
             );
-            pose = update * pose;
+            pose = compose_pose(update, pose);
             if translation.norm_squared() + rotation.norm_squared() < 1.0e-9 {
                 break;
             }
         }
     }
 
-    let data = correspondences(&current[0], &previous[0], &pose, 0.035, 1);
+    let data = correspondences(&current[0], &previous[0], &pose, 0.035 * distance_scale, 1);
     let available = current[0].normal_count.max(previous[0].normal_count);
     if data.count < 32
         || data.count * 100 < available * 28
@@ -422,6 +444,43 @@ struct Reference {
     pose: Pose,
 }
 
+struct RevisitAnchor {
+    maps: Arc<[DepthMap]>,
+    pose: Pose,
+    accepted: usize,
+    departed: bool,
+}
+
+fn revisit_levels(maps: &[DepthMap]) -> &[DepthMap] {
+    &maps[maps.len().saturating_sub(2)..]
+}
+
+fn agrees_on_revisit(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> bool {
+    let data = correspondences(current, reference, pose, 0.042, 1);
+    let available = current.normal_count.max(reference.normal_count);
+    data.count >= 48
+        && data.count * 100 >= available * 55
+        && data.squared_error <= data.count as f64 * 0.008_f64.powi(2)
+}
+
+fn keyframe_score(current: &DepthMap, reference: &DepthMap, pose: &Pose) -> f64 {
+    let step = if current.depth.len().max(reference.depth.len()) > 50_000 {
+        2
+    } else {
+        1
+    };
+    let available = current
+        .normal_count
+        .max(reference.normal_count)
+        .div_ceil(step * step);
+    let measure = |source: &DepthMap, target: &DepthMap, pose: &Pose| {
+        let data = correspondences(source, target, pose, 0.035, step);
+        let missing = available.saturating_sub(data.count) as f64;
+        data.squared_error + missing * 0.018_f64.powi(2)
+    };
+    measure(current, reference, pose) + measure(reference, current, &pose.inverse())
+}
+
 pub struct Fusion {
     voxel: f32,
     blocks: HashMap<Grid, Arc<[Voxel; VOXELS_PER_BLOCK]>>,
@@ -430,6 +489,10 @@ pub struct Fusion {
     keyframes: VecDeque<Reference>,
     accepted: usize,
     tracked_motion: Pose,
+    anchors: VecDeque<RevisitAnchor>,
+    last_revisit: Option<usize>,
+    /// Number of accepted returns to previously left, geometrically verified views.
+    pub revisits: usize,
     pub skipped_foreground: usize,
     pending: Vec<u8>,
 }
@@ -449,6 +512,9 @@ impl Fusion {
             keyframes: VecDeque::new(),
             accepted: 0,
             tracked_motion: Pose::identity(),
+            anchors: VecDeque::new(),
+            last_revisit: None,
+            revisits: 0,
             skipped_foreground: 0,
             pending: Vec::new(),
         }
@@ -477,6 +543,9 @@ impl Fusion {
             keyframes: VecDeque::new(),
             accepted: 0,
             tracked_motion: Pose::identity(),
+            anchors: VecDeque::new(),
+            last_revisit: None,
+            revisits: self.revisits,
             skipped_foreground: 0,
             pending: Vec::new(),
         }
@@ -498,7 +567,7 @@ impl Fusion {
         });
         let predicted = sequential
             .as_ref()
-            .map_or(self.pose, |pose| self.pose * *pose);
+            .map_or(self.pose, |pose| compose_pose(self.pose, *pose));
         let recovering = sequential.is_err();
         if recovering || self.accepted.is_multiple_of(KEYFRAME_INTERVAL) {
             let mut candidates: Vec<_> = self
@@ -508,7 +577,7 @@ impl Fusion {
                     if Arc::ptr_eq(&self.previous, &reference.maps) {
                         return None;
                     }
-                    let initial = reference.pose.inverse() * predicted;
+                    let initial = compose_pose(reference.pose.inverse(), predicted);
                     let distance = initial.translation.vector.norm();
                     let angle = initial.rotation.angle();
                     (distance < 0.40 && angle < 0.45).then_some((
@@ -525,7 +594,7 @@ impl Fusion {
                 let Ok(relative) = track(maps, &reference.maps, initial) else {
                     continue;
                 };
-                let correction = initial.inverse() * relative;
+                let correction = compose_pose(initial.inverse(), relative);
                 let (distance, angle) = if recovering {
                     (0.22, 0.30)
                 } else {
@@ -533,13 +602,176 @@ impl Fusion {
                 };
                 if correction.translation.vector.norm() <= distance
                     && correction.rotation.angle() <= angle
+                    && (recovering
+                        || keyframe_score(&maps[0], &reference.maps[0], &relative)
+                            < 0.995 * keyframe_score(&maps[0], &reference.maps[0], &initial))
                 {
-                    return Ok(reference.pose * relative);
+                    return Ok(compose_pose(reference.pose, relative));
                 }
             }
         }
 
-        sequential.map(|relative| self.pose * relative)
+        sequential.map(|relative| compose_pose(self.pose, relative))
+    }
+
+    fn match_revisit(&self, maps: &[DepthMap], local: Option<Pose>) -> Option<Pose> {
+        if self.accepted < REVISIT_AGE
+            || (local.is_some() && !self.accepted.is_multiple_of(REVISIT_INTERVAL))
+            || self
+                .last_revisit
+                .is_some_and(|last| self.accepted - last < REVISIT_AGE)
+        {
+            return None;
+        }
+        let predicted = local.unwrap_or_else(|| compose_pose(self.pose, self.tracked_motion));
+        let mut candidates: Vec<_> = self
+            .anchors
+            .iter()
+            .filter_map(|anchor| {
+                if !anchor.departed || self.accepted - anchor.accepted < REVISIT_AGE {
+                    return None;
+                }
+                let initial = compose_pose(anchor.pose.inverse(), predicted);
+                let distance = initial.translation.vector.norm();
+                let angle = initial.rotation.angle();
+                (distance <= 0.35 && angle <= 0.38).then_some((
+                    distance + 0.4 * angle,
+                    anchor,
+                    initial,
+                ))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, anchor, initial) in candidates.into_iter().take(2) {
+            let levels = &maps[maps.len().saturating_sub(anchor.maps.len())..];
+            // Older anchors store downsampled depth. Their projected point
+            // spacing is larger, while near-surface RMS remains tightly bounded.
+            let distance_scale = if levels.len() == maps.len() { 1.0 } else { 1.5 };
+            let relative =
+                track_scaled(levels, &anchor.maps, initial, distance_scale).or_else(|error| {
+                    if local.is_none()
+                        && initial.translation.vector.norm() <= 0.18
+                        && initial.rotation.angle() <= 0.18
+                    {
+                        track_scaled(levels, &anchor.maps, Pose::identity(), distance_scale)
+                    } else {
+                        Err(error)
+                    }
+                });
+            let Ok(relative) = relative else {
+                continue;
+            };
+            let correction = compose_pose(initial.inverse(), relative);
+            let (max_distance, max_angle) = if local.is_some() {
+                (0.10, 0.12)
+            } else {
+                (0.17, 0.20)
+            };
+            if correction.translation.vector.norm() > max_distance
+                || correction.rotation.angle() > max_angle
+                || !agrees_on_revisit(&levels[0], &anchor.maps[0], &relative)
+                || !agrees_on_revisit(&anchor.maps[0], &levels[0], &relative.inverse())
+            {
+                continue;
+            }
+            let matched = compose_pose(anchor.pose, relative);
+            return Some(local.map_or(matched, |guess| {
+                Pose::from_parts(
+                    Translation3::from(
+                        guess
+                            .translation
+                            .vector
+                            .lerp(&matched.translation.vector, 0.65),
+                    ),
+                    guess.rotation.slerp(&matched.rotation, 0.65),
+                )
+            }));
+        }
+        if local.is_none() {
+            return self.recover_return(maps);
+        }
+        None
+    }
+
+    /// After a tracking outage the last pose can be far away. Only try a
+    /// fresh alignment when one old view stands out even without a transform.
+    fn recover_return(&self, maps: &[DepthMap]) -> Option<Pose> {
+        let now = maps.last()?;
+        let mut candidates: Vec<_> = self
+            .anchors
+            .iter()
+            .filter_map(|anchor| {
+                let old = anchor.maps.last()?;
+                if old.depth.len() != now.depth.len() {
+                    return None;
+                }
+                let mut valid = 0;
+                let mut same = 0;
+                for (&a, &b) in old.depth.iter().zip(&now.depth).step_by(3) {
+                    if a > 0. || b > 0. {
+                        valid += 1;
+                        if a > 0. && b > 0. && (a - b).abs() < 0.045 + 0.005 * a * a {
+                            same += 1;
+                        }
+                    }
+                }
+                (valid >= 96).then_some((same as f32 / valid.max(1) as f32, anchor))
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let &(score, anchor) = candidates.first()?;
+        if score < 0.72
+            || !anchor.departed
+            || self.accepted - anchor.accepted < REVISIT_AGE
+            || candidates.get(1).is_some_and(|next| next.0 + 0.10 > score)
+        {
+            return None;
+        }
+        let levels = &maps[maps.len().checked_sub(anchor.maps.len())?..];
+        let relative = track(levels, &anchor.maps, Pose::identity()).ok()?;
+        if relative.translation.vector.norm() > 0.10
+            || relative.rotation.angle() > 0.10
+            || !agrees_on_revisit(&levels[0], &anchor.maps[0], &relative)
+            || !agrees_on_revisit(&anchor.maps[0], &levels[0], &relative.inverse())
+        {
+            return None;
+        }
+        Some(compose_pose(anchor.pose, relative))
+    }
+
+    fn record_revisit_state(&mut self, maps: &Arc<[DepthMap]>, pose: Pose, revisited: bool) {
+        if revisited {
+            self.revisits += 1;
+            self.last_revisit = Some(self.accepted);
+        }
+        let mut nearby = false;
+        for anchor in &mut self.anchors {
+            let relative = compose_pose(anchor.pose.inverse(), pose);
+            let distance = relative.translation.vector.norm();
+            let angle = relative.rotation.angle();
+            nearby |= distance < 0.44 && angle < 0.42;
+            if distance > 0.65 || angle > 0.65 {
+                anchor.departed = true;
+            } else if revisited && distance < 0.55 && angle < 0.55 {
+                anchor.departed = false;
+            }
+        }
+        if !nearby {
+            if self.anchors.len() == REVISIT_LIMIT {
+                // Preserve the starting view and replace the oldest intermediate anchor.
+                self.anchors.remove(1);
+            }
+            self.anchors.push_back(RevisitAnchor {
+                maps: if self.anchors.is_empty() {
+                    maps.clone()
+                } else {
+                    revisit_levels(maps).into()
+                },
+                pose,
+                accepted: self.accepted,
+                departed: false,
+            });
+        }
     }
 
     pub fn integrate(&mut self, frame: &Frame, near_mm: u16, far_mm: u16) -> Result<(), String> {
@@ -549,10 +781,16 @@ impl Fusion {
             return Err("Too little valid depth in range.".into());
         }
         let maps: Arc<[DepthMap]> = pyramid(depth).into();
-        let pose = self.estimate(&maps)?;
+        let local = self.estimate(&maps);
+        let revisit = self.match_revisit(&maps, local.as_ref().ok().copied());
+        let pose = normalized_pose(match revisit {
+            Some(pose) => pose,
+            None => local?,
+        });
         self.integrate_at(frame, &maps[0], pose)?;
+        self.record_revisit_state(&maps, pose, revisit.is_some());
         let add_keyframe = self.keyframes.back().is_none_or(|reference| {
-            let motion = reference.pose.inverse() * pose;
+            let motion = compose_pose(reference.pose.inverse(), pose);
             motion.translation.vector.norm() >= 0.17 || motion.rotation.angle() >= 0.20
         });
         if add_keyframe {
@@ -564,7 +802,11 @@ impl Fusion {
                 pose,
             });
         }
-        self.tracked_motion = self.pose.inverse() * pose;
+        self.tracked_motion = if revisit.is_some() {
+            Pose::identity()
+        } else {
+            compose_pose(self.pose.inverse(), pose)
+        };
         self.pose = pose;
         self.accepted += 1;
         self.previous = maps;
@@ -595,7 +837,7 @@ impl Fusion {
             return Err("Invalid recorded camera pose.".into());
         }
         let rotation = UnitQuaternion::face_towards(&-dir, &vertical);
-        let pose = Pose::from_parts(Translation3::from(pos), rotation);
+        let pose = normalized_pose(Pose::from_parts(Translation3::from(pos), rotation));
         let map = DepthMap::from_frame(frame, 700, 4000).ok_or("Invalid room depth map.")?;
         self.integrate_at(frame, &map, pose)?;
         self.previous = Arc::from([map]);
@@ -611,7 +853,7 @@ impl Fusion {
             // A closer surface contradicts a previously observed clear line
             // of sight. Reproject the countdown so it follows the observed
             // surface as the camera moves. Changing depth restarts the wait.
-            let relative = self.pose.inverse() * pose;
+            let relative = compose_pose(self.pose.inverse(), pose);
             for (i, discard) in transient.iter_mut().enumerate() {
                 if map.depth[i] == 0. {
                     continue;
@@ -1160,6 +1402,129 @@ mod tests {
         }
         record(&mut volume, &f);
         assert_eq!(volume.skipped_foreground, 0);
+    }
+
+    #[test]
+    fn continuous_room_scan_tracks_out_and_back_with_a_verified_revisit() {
+        let mut fusion = Fusion::new(32.0);
+        const OUTWARD_STEPS: usize = 48;
+        const RETURN_STEPS: usize = 72;
+        let mut accepted = 0;
+        let mut max_position_error = 0.0_f32;
+        let mut max_angle_error = 0.0_f32;
+        for step in 0..=OUTWARD_STEPS + RETURN_STEPS {
+            let fraction = if step <= OUTWARD_STEPS {
+                step as f32 / OUTWARD_STEPS as f32
+            } else {
+                1.0 - (step - OUTWARD_STEPS) as f32 / RETURN_STEPS as f32
+            };
+            let sway = (fraction * std::f32::consts::PI).sin();
+            let expected = Pose::from_parts(
+                Translation3::new(-0.10 * fraction, 0.035 * sway, 0.76 * fraction),
+                UnitQuaternion::from_euler_angles(0.06 * sway, -0.09 * sway, 0.025 * sway),
+            );
+            let frame = scene(expected, true);
+            if fusion.integrate(&frame, 500, 4000).is_err() {
+                continue;
+            }
+            accepted += 1;
+            max_position_error = max_position_error
+                .max((fusion.pose.translation.vector - expected.translation.vector).norm());
+            max_angle_error =
+                max_angle_error.max(fusion.pose.rotation.angle_to(&expected.rotation));
+        }
+        eprintln!(
+            "out and back: {accepted}/{} frames, maximum position error {:.1} mm, maximum orientation error {:.2} degrees, return error {:.1} mm, {} revisits",
+            OUTWARD_STEPS + RETURN_STEPS + 1,
+            max_position_error * 1000.0,
+            max_angle_error.to_degrees(),
+            fusion.pose.translation.vector.norm() * 1000.0,
+            fusion.revisits,
+        );
+        assert!(accepted >= 117);
+        assert!(max_position_error < 0.040);
+        assert!(max_angle_error < 0.025);
+        assert!(fusion.pose.translation.vector.norm() < 0.025);
+        assert!(fusion.revisits >= 1);
+    }
+
+    #[test]
+    fn unique_return_after_a_long_outage_requires_unambiguous_geometry() {
+        let mut fusion = Fusion::new(25.);
+        let room = scene(Pose::identity(), true);
+        fusion.integrate(&room, 500, 4000).unwrap();
+        let first = fusion.previous.clone();
+        fusion.anchors[0].departed = true;
+        fusion.accepted = 60;
+        fusion.pose = Pose::translation(1., 0., 0.);
+        fusion.keyframes.clear();
+        let mut blank = room.clone();
+        blank.depth.fill(0);
+        fusion.previous = pyramid(DepthMap::from_frame(&blank, 500, 4000).unwrap()).into();
+        fusion.anchors.push_back(RevisitAnchor {
+            pose: fusion.pose,
+            maps: first.clone(),
+            departed: false,
+            accepted: 59,
+        });
+        assert!(fusion.match_revisit(&first, None).is_none());
+        fusion.anchors.pop_back();
+        fusion.integrate(&room, 500, 4000).unwrap();
+        assert_eq!(fusion.revisits, 1);
+        assert!(fusion.pose.translation.vector.norm() < 0.005);
+    }
+
+    #[test]
+    fn older_room_view_recovers_tracking_and_counts_one_return() {
+        let mut fusion = Fusion::new(25.0);
+        let room = scene(Pose::identity(), true);
+        fusion.integrate(&room, 500, 4000).unwrap();
+        let maps = fusion.previous.clone();
+        fusion.record_revisit_state(&maps, Pose::translation(0.8, 0.0, 0.0), false);
+        assert!(fusion.anchors[0].departed);
+
+        let mut occluded = room;
+        occluded.depth.fill(0);
+        fusion.previous = pyramid(DepthMap::from_frame(&occluded, 500, 4000).unwrap()).into();
+        fusion.keyframes.clear();
+        fusion.accepted = 3 * REVISIT_INTERVAL;
+        let expected = Pose::translation(0.02, 0.015, -0.018);
+        let returned = scene(expected, true);
+        fusion.pose = Pose::translation(0.074, 0.015, -0.018);
+        fusion.integrate(&returned, 500, 4000).unwrap();
+        assert_eq!(fusion.revisits, 1);
+        assert!((Vec3::from(fusion.position()) - expected.translation.vector).norm() < 0.02);
+        assert!(!fusion.anchors[0].departed);
+        fusion.integrate(&returned, 500, 4000).unwrap();
+        assert_eq!(fusion.revisits, 1);
+    }
+
+    #[test]
+    fn flat_view_cannot_relocalize_against_an_old_anchor() {
+        let mut fusion = Fusion::new(25.0);
+        let plane = scene(Pose::identity(), false);
+        fusion.integrate(&plane, 500, 4000).unwrap();
+        let maps = fusion.previous.clone();
+        fusion.record_revisit_state(&maps, Pose::translation(0.8, 0.0, 0.0), false);
+        fusion.accepted = 3 * REVISIT_INTERVAL;
+        assert!(fusion.anchors[0].departed);
+        assert!(fusion.integrate(&plane, 500, 4000).is_err());
+        assert_eq!(fusion.revisits, 0);
+    }
+
+    #[test]
+    fn repeated_pose_composition_preserves_camera_basis() {
+        let first = Pose::new(Vec3::zeros(), Vec3::new(0.0012, -0.0021, 0.0018));
+        let second = Pose::new(Vec3::zeros(), Vec3::new(-0.0018, 0.0019, 0.0007));
+        let mut fusion = Fusion::new(25.0);
+        for _ in 0..50_000 {
+            fusion.pose = compose_pose(compose_pose(fusion.pose, first), second);
+        }
+        let forward = Vec3::from(fusion.orientation());
+        let up = Vec3::from(fusion.up());
+        assert!((forward.norm() - 1.0).abs() < 1.0e-6);
+        assert!((up.norm() - 1.0).abs() < 1.0e-6);
+        assert!(forward.dot(&up).abs() < 1.0e-6);
     }
 
     #[test]

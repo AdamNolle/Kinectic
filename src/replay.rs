@@ -14,6 +14,15 @@ const MAX_METADATA_BYTES: u64 = 16 * 1024;
 const MAX_PNG_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn rebuild(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String> {
+    run(folder, output, voxel_mm, false)
+}
+
+/// Ignore the stored extrinsics, including any corrupted by older trackers.
+pub fn retrack(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String> {
+    run(folder, output, voxel_mm, true)
+}
+
+fn run(folder: &Path, output: &Path, voxel_mm: f32, retrack: bool) -> Result<(), String> {
     if !voxel_mm.is_finite() || !(2.0..=100.0).contains(&voxel_mm) {
         return Err("Choose a voxel size between 2 and 100 mm.".into());
     }
@@ -36,14 +45,28 @@ pub fn rebuild(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String
     let mut skipped = 0;
     let mut last_warning = None;
     for (index, view) in views.into_iter().enumerate() {
-        match load_view(&view) {
-            Ok((frame, pose)) => {
-                fusion.replay(&frame, pose.position, pose.forward, pose.up).map_err(|error| {
-                    format!("Replay {} after integrating {integrated} views and skipping {skipped}: {error}", view.display())
-                })?;
-                integrated += 1;
+        let result = load_view(&view, retrack).and_then(|(frame, pose)| {
+            if let Some(pose) = pose {
+                return fusion.replay(&frame, pose.position, pose.forward, pose.up);
             }
+            fusion.integrate(&frame, 700, 4000)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "view": view.file_name().and_then(|s| s.to_str()),
+                    "camera_position_m": fusion.position(),
+                    "forward": fusion.orientation(),
+                    "up": fusion.up()
+                })
+            );
+            Ok(())
+        });
+        match result {
+            Ok(()) => integrated += 1,
             Err(error) => {
+                if error.contains("volume limit") || error.contains("volume is full") {
+                    return Err(error);
+                }
                 skipped += 1;
                 let warning = format!("{}: {error}", view.display());
                 eprintln!("Warning: skipped {warning}");
@@ -76,7 +99,7 @@ pub fn rebuild(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String
     Ok(())
 }
 
-fn view_directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn view_directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = fs::read_dir(folder).map_err(|error| format!("Open archive: {error}"))?;
     let mut views = Vec::new();
     for entry in entries {
@@ -106,7 +129,7 @@ struct Pose {
     up: [f32; 3],
 }
 
-fn load_view(folder: &Path) -> Result<(Frame, Pose), String> {
+fn load_view(folder: &Path, retrack: bool) -> Result<(Frame, Option<Pose>), String> {
     let metadata =
         fs::symlink_metadata(folder).map_err(|error| format!("Read view directory: {error}"))?;
     if !metadata.is_dir() {
@@ -145,20 +168,28 @@ fn load_view(folder: &Path) -> Result<(Frame, Pose), String> {
     let fy = scalar(&intrinsics["fy"], "fy", 100.0, 2000.0)?;
     let cx = scalar(&intrinsics["cx"], "cx", 0.0, (WIDTH - 1) as f64)?;
     let cy = scalar(&intrinsics["cy"], "cy", 0.0, (HEIGHT - 1) as f64)?;
-    let pose = Pose {
-        position: vector(view, "camera_position_m", 1000.0)?,
-        forward: vector(view, "forward", 1.005)?,
-        up: vector(view, "up", 1.005)?,
+    let pose = if retrack {
+        None
+    } else {
+        if view["tracked"] == false {
+            return Err("No recorded pose. Use --retrack-room to estimate it from depth.".into());
+        }
+        let pose = Pose {
+            position: vector(view, "camera_position_m", 1000.0)?,
+            forward: vector(view, "forward", 1.005)?,
+            up: vector(view, "up", 1.005)?,
+        };
+        let forward = Vec3::from(pose.forward);
+        let up = Vec3::from(pose.up);
+        if Vec3::from(pose.position).length() > 1000.
+            || (forward.length() - 1.).abs() > 0.005
+            || (up.length() - 1.).abs() > 0.005
+            || forward.dot(up).abs() > 0.005
+        {
+            return Err("Invalid recorded camera pose.".into());
+        }
+        Some(pose)
     };
-    let forward = Vec3::from(pose.forward);
-    let up = Vec3::from(pose.up);
-    if Vec3::from(pose.position).length() > 1000.
-        || (forward.length() - 1.).abs() > 0.005
-        || (up.length() - 1.).abs() > 0.005
-        || forward.dot(up).abs() > 0.005
-    {
-        return Err("Invalid recorded camera pose.".into());
-    }
     let depth_png = image(
         &folder.join("depth-01.png"),
         png::ColorType::Grayscale,
@@ -222,7 +253,7 @@ fn vector(view: &Value, name: &str, limit: f64) -> Result<[f32; 3], String> {
     Ok(result)
 }
 
-fn regular_file(path: &Path, max_bytes: u64) -> Result<File, String> {
+pub(crate) fn regular_file(path: &Path, max_bytes: u64) -> Result<File, String> {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| format!("Read {}: {error}", path.display()))?;
     if !metadata.is_file() || metadata.len() > max_bytes {
@@ -331,6 +362,18 @@ mod tests {
             .iter()
             .all(|vertex| (vertex.position[2] + 1.7).abs() < 0.05));
         assert!(rebuild(&archive_path, &output, 16.).is_err());
+        let path = valid.join("views.json");
+        let mut views: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        views[0]["forward"] = serde_json::json!([0., 0., -1.23]);
+        fs::write(&path, views.to_string()).unwrap();
+        assert!(load_view(&valid, false).is_err());
+        let fresh = temp.path().join("retracked.ply");
+        retrack(&archive_path, &fresh, 16.).unwrap();
+        assert!(export::load(&fresh)
+            .unwrap()
+            .vertices
+            .iter()
+            .all(|v| (v.position[2] + 1.6).abs() < 0.05));
     }
 
     #[test]

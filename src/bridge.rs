@@ -5,11 +5,13 @@ use crate::Frame;
 use std::io::Write;
 use std::io::{self, Read};
 
-const MAGIC: &[u8; 8] = b"KINRGBD2";
+const MAGIC: &[u8; 8] = b"KINRGBD3";
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 const PIXELS: usize = WIDTH * HEIGHT;
 const HEADER: usize = 16;
+const ERROR_MARKER: &[u8; 8] = b"KINECT!\x00";
+const MAX_ERROR_BYTES: usize = 4096;
 type Photo = Vec<[u8; 3]>;
 
 fn photo_size(hd: bool) -> usize {
@@ -60,6 +62,20 @@ fn write_frame(out: &mut impl Write, frame: Frame, photo: Photo, hd: bool) -> io
 fn read_frame(input: &mut impl Read, hd: bool) -> io::Result<(Frame, Photo)> {
     let mut header = [0; HEADER];
     input.read_exact(&mut header)?;
+    if &header[..8] == ERROR_MARKER {
+        let size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        if size == 0 || size > MAX_ERROR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid Windows Kinect worker error record",
+            ));
+        }
+        let mut message = vec![0; size];
+        input.read_exact(&mut message)?;
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&message).into_owned(),
+        ));
+    }
     let [fx, fy, cx, cy] =
         std::array::from_fn(|i| f32::from_le_bytes(header[i * 4..i * 4 + 4].try_into().unwrap()));
     if ![fx, fy, cx, cy].iter().all(|x| x.is_finite())
@@ -105,6 +121,20 @@ fn read_frame(input: &mut impl Read, hd: bool) -> io::Result<(Frame, Photo)> {
     ))
 }
 
+#[cfg(any(windows, test))]
+fn write_camera_error(output: &mut impl Write, error: &str) -> io::Result<()> {
+    let mut header = [0; HEADER];
+    header[..8].copy_from_slice(ERROR_MARKER);
+    let mut size = error.len().min(MAX_ERROR_BYTES);
+    while !error.is_char_boundary(size) {
+        size -= 1;
+    }
+    header[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+    output.write_all(&header)?;
+    output.write_all(&error.as_bytes()[..size])?;
+    output.flush()
+}
+
 #[cfg(windows)]
 pub fn serve(hd: bool) -> Result<(), String> {
     use std::ffi::c_void;
@@ -134,7 +164,7 @@ pub fn serve(hd: bool) -> Result<(), String> {
         control.store(true, Ordering::Relaxed);
     });
     // The raw transport starts after validating both pipes. Camera startup
-    // diagnostics remain on stderr and are never serialized as frame bytes.
+    // errors use a separate terminal record so they cannot be mistaken for pixels.
     let mut output = io::BufWriter::with_capacity(1024 * 1024, stdout.lock());
     output
         .write_all(MAGIC)
@@ -157,7 +187,12 @@ pub fn serve(hd: bool) -> Result<(), String> {
     match output_error {
         Some(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Some(error) => Err(error.to_string()),
-        None => result,
+        None => {
+            if let Err(error) = &result {
+                let _ = write_camera_error(&mut output, error);
+            }
+            result
+        }
     }
 }
 
@@ -281,12 +316,16 @@ mod client {
                     emit(frame, photo);
                     last = Instant::now();
                 }
-                Ok(Err(error)) => break Err(format!("Camera worker stopped sending frames ({error}). Check that no other app is using the Kinect.")),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Other => break Err(error.to_string()),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof && !received => {
+                    break Err("Windows camera worker exited before its first frame. Check that both binaries are from the same release and the Windows install includes the camera DLLs.".into());
+                }
+                Ok(Err(error)) => break Err(format!("Read Windows camera worker: {error}")),
                 Err(mpsc::RecvTimeoutError::Timeout)
-                    if last.elapsed() >= Duration::from_secs(if received {4} else {10}) =>
+                    if last.elapsed() >= crate::freenect::FRAME_TIMEOUT + Duration::from_secs(if received {3} else {10}) =>
                 {
                     break Err(
-                        "Camera worker timed out while waiting for paired depth and color.".into(),
+                        "Windows camera worker stopped responding. Close other camera apps and check the powered USB adapter.".into(),
                     )
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -335,6 +374,19 @@ pub use client::{enabled, tilt};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_error_is_distinct_from_a_disconnected_pipe() {
+        let mut wire = Vec::new();
+        write_camera_error(&mut wire, "Kinect delivered no usable depth.").unwrap();
+        let error = read_frame(&mut wire.as_slice(), true).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "Kinect delivered no usable depth.");
+        let error = read_frame(&mut &wire[..wire.len() - 1], true)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn frame_round_trip_in_both_modes() {

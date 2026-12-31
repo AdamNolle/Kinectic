@@ -196,6 +196,8 @@ struct App {
     hd: bool,
     record_views: bool,
     recording: Option<PathBuf>,
+    source_views: Option<crate::recording::Browser>,
+    finished_folder: Option<PathBuf>,
     recent: Option<crate::photos::Photo>,
     originals: Vec<crate::photos::Photo>,
     selected_photo: usize,
@@ -206,6 +208,7 @@ struct App {
     anchored_at: usize,
     shown: usize,
     follow: bool,
+    auto_angle: bool,
     library: crate::library::Library,
     camera_large: bool,
     color_window: bool,
@@ -237,6 +240,7 @@ struct App {
     good: usize,
     rejected: usize,
     foreground: usize,
+    revisits: usize,
     tracking: String,
     error: String,
     notice: String,
@@ -268,14 +272,23 @@ impl App {
         eprintln!("OpenGL: {gpu}");
         let renderer = Arc::new(Mutex::new(unsafe { Renderer::new(gl)? }));
         let settings = preset("room")?;
-        let path = std::env::args_os()
-            .nth(1)
-            .filter(|v| v == "--open" || v == "--benchmark")
-            .and_then(|_| std::env::args_os().nth(2))
-            .map(PathBuf::from);
+        let command = std::env::args_os().nth(1).unwrap_or_default();
+        let from_recording = command == "--review-recording";
+        let first = if from_recording { 3 } else { 2 };
+        let path = std::env::args_os().nth(first).map(PathBuf::from);
+        let source_views = if from_recording {
+            let folder = std::env::args_os()
+                .nth(2)
+                .ok_or("Missing recording directory")?;
+            Some(crate::recording::Browser::new(std::path::Path::new(
+                &folder,
+            ))?)
+        } else {
+            None
+        };
         let mut app = Self {
             map: None,
-            show_gaps: true,
+            show_gaps: false,
             inspect_gaps: false,
             edge_job: None,
             gaps: None,
@@ -283,6 +296,8 @@ impl App {
             hd: true,
             record_views: false,
             recording: None,
+            source_views,
+            finished_folder: None,
             recent: None,
             originals: vec![],
             selected_photo: 0,
@@ -293,6 +308,7 @@ impl App {
             anchored_at: 0,
             shown: 0,
             follow: true,
+            auto_angle: true,
             library: Default::default(),
             camera_large: false,
             color_window: false,
@@ -328,6 +344,7 @@ impl App {
             good: 0,
             rejected: 0,
             foreground: 0,
+            revisits: 0,
             tracking: String::new(),
             error: String::new(),
             notice: String::new(),
@@ -336,7 +353,7 @@ impl App {
             section: None,
             points: vec![],
             path: None,
-            scan_set: std::env::args_os().skip(2).map(PathBuf::from).collect(),
+            scan_set: std::env::args_os().skip(first).map(PathBuf::from).collect(),
             scan_index: 0,
             tilt: 0,
             measured: None,
@@ -397,6 +414,8 @@ impl App {
         if matches!(m, Mode::Live | Mode::Burst | Mode::Fuse) {
             self.shown = 0;
             self.follow = true;
+            self.auto_angle = true;
+            self.revisits = 0;
             self.recent = None;
             self.gaps = None;
             self.map = None;
@@ -426,6 +445,7 @@ impl App {
     }
     fn finish_recording(&mut self) {
         if let Some(folder) = self.recording.take() {
+            self.finished_folder = Some(folder.clone());
             if let Some(writer) = self
                 .cam
                 .as_ref()
@@ -446,6 +466,8 @@ impl App {
     fn reset(&mut self) {
         self.finish_recording();
         self.scan_set.clear();
+        self.finished_folder = None;
+        self.source_views = None;
         self.edge_job = None;
         self.confirm = false;
         self.points.clear();
@@ -487,7 +509,8 @@ impl App {
         self.generation += 1;
         self.model = Arc::new(m);
         self.bounds = bounds(&self.model);
-        self.orbit.fit(self.bounds, self.viewport.aspect_ratio());
+        self.orbit
+            .fit_scan(self.bounds, self.viewport.aspect_ratio());
         self.points.clear();
         self.section = None;
         self.show_section = self.settings.body;
@@ -508,6 +531,8 @@ impl App {
             }
         }
         if let Some(c) = &self.cam {
+            c.boundaries
+                .store(self.show_gaps, std::sync::atomic::Ordering::Relaxed);
             ctx.request_repaint_after(Duration::from_millis(16));
             let raw = c.picture.lock().unwrap().take();
             if let Some(raw) = raw {
@@ -544,15 +569,14 @@ impl App {
                 }
             }
             if self.mode == Mode::Fuse {
-                if let Some(part) = c
-                    .preview
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .filter(|m| m.sequence == self.sequence)
-                {
+                let part = c.preview.lock().unwrap().take();
+                if let Some(part) = part.filter(|m| m.sequence == self.sequence) {
                     self.bounds = bounds(&part.model);
                     if self.follow {
+                        if self.auto_angle && self.profile == 1 {
+                            let target = Orbit::room_angle(self.bounds);
+                            self.orbit.yaw += (target - self.orbit.yaw).clamp(-0.16, 0.16);
+                        }
                         self.orbit.follow(
                             self.bounds,
                             self.viewport.aspect_ratio(),
@@ -608,6 +632,7 @@ impl App {
                 self.good = u.good;
                 self.rejected = u.rejected;
                 self.foreground = u.skipped_foreground;
+                self.revisits = u.revisits;
                 self.center = u.center;
                 self.tracking = u.message;
                 if let Some(m) = u.model {
@@ -684,7 +709,7 @@ impl App {
         }
         let ready = self.mode == Mode::Live && self.timer.is_none();
         if ready {
-            ui.label(label("Subject"));
+            ui.label(label("Scan subject"));
             if segments(
                 ui,
                 &mut self.profile,
@@ -783,7 +808,11 @@ impl App {
             if let Some(cam) = &self.cam {
                 if let Some(writer) = cam.archive.lock().unwrap().as_ref() {
                     let (saved, dropped) = writer.counts();
-                    stat(ui, "Saved RGB-D views", saved);
+                    stat(ui, "Saved color and depth views", saved);
+                    let untracked = writer.untracked_count();
+                    if untracked > 0 {
+                        stat(ui, "Saved without a pose", untracked);
+                    }
                     if dropped > 0 {
                         ui.colored_label(LILAC, format!("{dropped} views skipped by the recorder"));
                     }
@@ -837,15 +866,16 @@ impl App {
                     cam.full_preview.store(full,std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            ui.checkbox(&mut self.show_gaps, "Show missing areas");
+            ui.checkbox(&mut self.show_gaps, "Outline missing areas on mesh");
             if self.show_gaps {
                 self.gap_hint(ui);
-                if let Some(map) = &self.map {
-                    map.draw(ui);
-                }
             }
-            stat(ui, "Photos fused", self.good);
-            stat(ui, "Skipped", self.rejected);
+            if let Some(map) = &self.map {
+                map.draw(ui);
+            }
+            stat(ui, "Frames fused", self.good);
+            stat(ui, "Frames skipped", self.rejected);
+            stat(ui, "Confirmed returns", self.revisits);
             if self.foreground > 800 {
                 stat(ui, "Unconfirmed depth pixels", self.foreground);
                 note(ui,"Changing surfaces detected. Revisit once clear. Fans, moving pets and reflections can leave gaps.");
@@ -863,73 +893,55 @@ impl App {
                 ui,
                 self.good as f32 / (self.good + self.rejected).max(1) as f32,
             );
-            path_plot(ui, &self.route, self.forward);
-            stat(ui, "Largest turn", format!("{:.0}°", self.last_turn));
-            if let Some(photo) = &self.anchor {
-                ui.label(label("Last tracked view"));
-                ui.image((photo.id(), vec2(160., 160. / photo.aspect_ratio())));
-            }
+            ui.collapsing("Camera route", |ui| {
+                path_plot(ui, &self.route, self.forward);
+                stat(ui, "Largest turn", format!("{:.0}°", self.last_turn));
+                if let Some(photo) = &self.anchor {
+                    ui.label(label("Last tracked view"));
+                    ui.image((photo.id(), vec2(160., 160. / photo.aspect_ratio())));
+                }
+            });
             return;
         }
         rule(ui);
-        ui.checkbox(&mut self.show_gaps, "Show missing areas");
-        if self.show_gaps {
-            self.gap_hint(ui);
-        }
-        ui.checkbox(&mut self.record_views, "Record tracked views locally");
-        if self.record_views {
-            note(ui,"Multi-view only. Saves full photos including the background, depth and poses in Kinectic Sessions. Up to 4 GB per scan.");
-        }
         let room = self.profile == 1;
         let enabled = self.motor.is_none()
             && self.writing.is_none()
             && !self.model.indices.is_empty()
             && (!self.settings.detail || self.tracking.is_empty());
         ui.add_enabled_ui(enabled, |ui| {
-            let still = if self.settings.detail {
-                "Capture detail"
+            let (primary, secondary) = if room {
+                (
+                    ("Start room scan", Mode::Fuse),
+                    ("Capture still", Mode::Burst),
+                )
+            } else if self.settings.detail {
+                (
+                    ("Capture detail still", Mode::Burst),
+                    ("Start multi-view scan", Mode::Fuse),
+                )
             } else {
-                "Capture still"
+                (
+                    ("Capture still", Mode::Burst),
+                    ("Start multi-view scan", Mode::Fuse),
+                )
             };
-            if action(ui, if room { "Start room scan" } else { still }, true) {
-                self.start(if room { Mode::Fuse } else { Mode::Burst })
-            }
-            if action(
-                ui,
-                if room {
-                    "Capture a still"
-                } else {
-                    "Start multi-view scan"
-                },
-                false,
-            ) {
-                self.start(if room { Mode::Burst } else { Mode::Fuse })
+            if action(ui, primary.0, true) {
+                self.start(primary.1);
+            } else if action(ui, secondary.0, false) {
+                self.start(secondary.1);
             }
         });
-        ui.checkbox(
-            &mut self.delay,
-            if self.settings.body {
-                "15 second timer"
-            } else {
-                "5 second timer"
-            },
-        );
-        rule(ui);
-        self.motor_panel(ui);
-        if self.profile <= 1 && self.measured.is_some() {
-            ui.collapsing("Three-angle scan", |ui| {
-                note(ui,"Clear the head and keep the base fixed. Saves three full-frame HD views in Kinectic Sessions, then returns to the starting tilt.");
-                if ui.add_enabled(self.motor.is_none(),Button::new("Capture here, +8° and −8°")).clicked() {
-                    self.cam.take();
-                    self.tilt_scan=Some(crate::tilt_scan::Task::start(self.settings));
-                    ui.ctx().request_repaint();
-                }
-            });
-        }
         if !self.tracking.is_empty() {
             ui.colored_label(LILAC, &self.tracking);
         }
+        ui.checkbox(&mut self.record_views, "Record color and depth");
+        if self.record_views {
+            note(ui, "Multi-view only. Saves tracked and untracked views, including background, in Kinectic Sessions. Up to 4 GB per scan.");
+        }
+
         rule(ui);
+        ui.label(label("Live preview"));
         stat(
             ui,
             "Center distance",
@@ -937,30 +949,26 @@ impl App {
                 format!("{:.2} m", f32::from(d) / 1000.)
             }),
         );
-        meter(ui, self.valid_fraction);
         stat(
             ui,
             "Depth in range",
             format!("{:.0}%", 100. * self.valid_fraction),
         );
         let guidance = match self.center {
-            None => "Aim at a matte surface. Move back if the subject is very close.",
-            Some(d) if d < self.settings.near => "Move back or lower the near limit.",
-            Some(d) if d > self.settings.far => "Move closer or raise the far limit.",
+            None => "Aim the center at a matte surface to check distance.",
+            Some(d) if d < self.settings.near => "Subject is too near for the current range.",
+            Some(d) if d > self.settings.far => "Subject is beyond the current range.",
             Some(_) if self.valid_fraction < 0.1 => "Little depth visible. Try another angle.",
-            Some(_) if self.settings.detail => "Keep still while the camera combines the frames.",
-            _ => "Center in range.",
+            Some(_) if self.settings.detail => "Keep the camera still during the 21-frame capture.",
+            Some(_) => "",
         };
-        note(ui, guidance);
-        if self.show_gaps {
-            if let Some(map) = &self.map {
-                map.draw(ui);
-            }
+        if !guidance.is_empty() {
+            note(ui, guidance);
         }
-        rule(ui);
-        ui.label(label("Color resolution"));
+
+        ui.add_space(5.);
         let mut profile = usize::from(self.hd);
-        if segments(ui, &mut profile, &["Fast color", "High resolution"]) {
+        if segments(ui, &mut profile, &["Smooth motion", "Sharper color"]) {
             self.hd = profile == 1;
             self.reset();
             return;
@@ -968,32 +976,99 @@ impl App {
         note(
             ui,
             if self.hd {
-                "1280 × 959 color, about 12 fps. Hold still for the sharpest photos."
+                "1280 × 959 color · about 12 fps. Keep the camera steady."
             } else {
-                "640 × 480 color, up to 30 fps. Best for handheld movement."
+                "640 × 480 color · up to 30 fps. Use for handheld movement."
             },
         );
+
         rule(ui);
-        ui.collapsing("Range, crop and resolution",|ui|{
-            let before=self.settings;
-            Grid::new("depth-range").num_columns(2).spacing(vec2(10.,8.)).show(ui,|ui|{
-                ui.label("Near");
-                ui.add(Slider::new(&mut self.settings.near,400..=self.settings.far-100).suffix(" mm"));
-                ui.end_row();
-                ui.label("Far");
-                ui.add(Slider::new(&mut self.settings.far,self.settings.near+100..=6000).suffix(" mm"));
-                ui.end_row();
-                ui.label("Voxel");
-                ui.add(Slider::new(&mut self.settings.voxel,2.0..=20.0).step_by(1.).suffix(" mm"));
-                ui.end_row();
-                if self.profile==0{
-                    ui.label("Crop");ui.add(Slider::new(&mut self.settings.crop,20..=100).suffix(" %"));
-                    ui.end_row();
+        ui.label(label("Capture settings"));
+        let changed = ui
+            .collapsing("Depth range and framing", |ui| {
+                let before = self.settings;
+                let slider_width = (ui.available_width() - 90.).clamp(80., 200.);
+                ui.spacing_mut().slider_width = slider_width;
+                Grid::new("depth-range")
+                    .num_columns(2)
+                    .spacing(vec2(10., 8.))
+                    .show(ui, |ui| {
+                        ui.label("Near limit");
+                        ui.add(
+                            Slider::new(&mut self.settings.near, 400..=self.settings.far - 100)
+                                .suffix(" mm"),
+                        );
+                        ui.end_row();
+                        ui.label("Far limit");
+                        ui.add(
+                            Slider::new(&mut self.settings.far, self.settings.near + 100..=6000)
+                                .suffix(" mm"),
+                        );
+                        ui.end_row();
+                        if self.profile == 0 {
+                            ui.label("Center crop");
+                            ui.add(Slider::new(&mut self.settings.crop, 20..=100).suffix(" %"));
+                            ui.end_row();
+                        }
+                    });
+                note(
+                    ui,
+                    "Depth outside the near and far limits is excluded from the scan.",
+                );
+                self.settings != before
+            })
+            .body_returned
+            .unwrap_or(false);
+        let mesh_changed = ui
+            .collapsing("Mesh and coverage", |ui| {
+                let before = self.settings.voxel;
+                ui.horizontal(|ui| {
+                    ui.label("Voxel size");
+                    ui.add(
+                        Slider::new(&mut self.settings.voxel, 2.0..=20.0)
+                            .step_by(1.)
+                            .suffix(" mm"),
+                    );
+                });
+                note(
+                    ui,
+                    "Smaller voxels capture finer mesh detail and use more memory.",
+                );
+                ui.checkbox(&mut self.show_gaps, "Show missing areas");
+                if self.show_gaps {
+                    self.gap_hint(ui);
+                    if let Some(map) = &self.map {
+                        map.draw(ui);
+                    }
+                }
+                before != self.settings.voxel
+            })
+            .body_returned
+            .unwrap_or(false);
+        if changed || mesh_changed {
+            self.command(Mode::Live);
+        }
+        ui.checkbox(
+            &mut self.delay,
+            if self.settings.body {
+                "15-second timer"
+            } else {
+                "5-second timer"
+            },
+        );
+
+        rule(ui);
+        self.motor_panel(ui);
+        if self.profile <= 1 && self.measured.is_some() {
+            ui.collapsing("Three-angle scan", |ui| {
+                note(ui, "Keep the base fixed and clear the camera head. Saves three HD views, then returns to the starting angle.");
+                if ui.add_enabled(self.motor.is_none(), Button::new("Capture here, +8° and −8°")).clicked() {
+                    self.cam.take();
+                    self.tilt_scan = Some(crate::tilt_scan::Task::start(self.settings));
+                    ui.ctx().request_repaint();
                 }
             });
-            if self.settings!=before{self.command(Mode::Live)}
-            note(ui,"Smaller voxels add mesh detail and use more memory. Sensor accuracy varies with distance.");
-        });
+        }
     }
     fn tilt_command(&mut self, target: Option<i32>) {
         if self.motor.is_some()
@@ -1136,7 +1211,7 @@ impl App {
         note(
             ui,
             if self.material == 3 {
-                "Choose Color or Solid to see boundaries."
+                "Choose Color or Clay to see boundaries."
             } else if self.settings.body {
                 "Purple outlines gaps and the silhouette. Check the head, hands and feet. A front view cannot cover the back."
             } else {
@@ -1149,6 +1224,24 @@ impl App {
         if self.mode != Mode::Review {
             note(ui,"Capture a still, finish a multi-view scan or open a saved PLY to measure a fixed surface.");
             return;
+        }
+        if self.writing.is_none() {
+            if let Some(folder) = self.finished_folder.take() {
+                self.source_views = crate::recording::Browser::new(&folder).ok();
+            }
+        }
+        if let Some(browser) = self.source_views.as_mut() {
+            browser.panel(ui);
+        } else if ui.small_button("Browse recording folder…").clicked() {
+            if let Some(folder) = rfd::FileDialog::new()
+                .set_directory(crate::library::sessions())
+                .pick_folder()
+            {
+                match crate::recording::Browser::new(&folder) {
+                    Ok(browser) => self.source_views = Some(browser),
+                    Err(e) => self.notice = e,
+                }
+            }
         }
         if self.scan_set.len() > 1 {
             let i = self.scan_index;
@@ -1419,6 +1512,7 @@ impl App {
         }
         if response.dragged_by(PointerButton::Primary) {
             let d = response.drag_delta();
+            self.auto_angle = false;
             self.orbit.yaw += d.x * 0.008;
             self.orbit.pitch = (self.orbit.pitch + d.y * 0.008).clamp(-1.56, 1.56);
             if self.mode == Mode::Fuse && self.shown > 0 && self.follow {
@@ -1601,7 +1695,13 @@ impl App {
                 }
             }
             if self.mode == Mode::Fuse {
-                let text = if self.paused {
+                let recovering = self
+                    .cam
+                    .as_ref()
+                    .is_some_and(|c| c.recovering.lock().unwrap().is_some());
+                let text = if recovering {
+                    "Camera recovering"
+                } else if self.paused {
                     "Paused"
                 } else if !self.tracking.is_empty() {
                     if self.valid_fraction < 0.01 {
@@ -1685,7 +1785,8 @@ impl App {
         self.follow = true;
         if self.mode == Mode::Review || (self.mode == Mode::Fuse && self.shown > 0) {
             self.orbit
-                .fit(bounds(&self.model), self.viewport.aspect_ratio());
+                .fit_scan(bounds(&self.model), self.viewport.aspect_ratio());
+            self.auto_angle = true;
         } else {
             self.orbit = Orbit::default();
             if self.profile == 0 || self.profile == 3 {
@@ -1937,6 +2038,8 @@ impl eframe::App for App {
                                 .add_filter("Kinectic mesh", &["ply"])
                                 .pick_files()
                             {
+                                self.source_views = None;
+                                self.finished_folder = None;
                                 self.open_set(paths, 0)
                             }
                         }
@@ -2063,6 +2166,8 @@ impl eframe::App for App {
         }
         if let Some((path, model)) = self.library.show(ctx) {
             self.scan_set.clear();
+            self.source_views = None;
+            self.finished_folder = None;
             self.path = Some(path);
             self.originals.clear();
             self.review_photo = None;

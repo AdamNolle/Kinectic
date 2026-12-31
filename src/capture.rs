@@ -44,6 +44,7 @@ pub enum Mode {
 }
 pub struct Update {
     pub live_color: Option<crate::photos::Photo>,
+    pub revisits: usize,
     pub skipped_foreground: usize,
     pub live_edges: Option<Arc<Vec<u32>>>,
     pub map: Option<crate::coverage::Map>,
@@ -80,6 +81,7 @@ pub struct Camera {
     pub error: Arc<Mutex<Option<String>>>,
     pub paused: Arc<AtomicBool>,
     pub full_preview: Arc<AtomicBool>,
+    pub boundaries: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -188,6 +190,7 @@ impl Camera {
     fn create(initial: Settings, interactive: bool, hd: bool) -> Self {
         let archive: Slot<crate::archive::Archive> = Arc::default();
         let recorder = archive.clone();
+        let monitor = archive.clone();
         let recovering: Slot<String> = Arc::default();
         let retry = recovering.clone();
         let watchdog = recovering.clone();
@@ -205,6 +208,8 @@ impl Camera {
         let paused = Arc::new(AtomicBool::new(false));
         let full_preview = Arc::new(AtomicBool::new(hd && interactive));
         let fine = full_preview.clone();
+        let boundaries = Arc::new(AtomicBool::new(false));
+        let outline = boundaries.clone();
         let hold = paused.clone();
         let (tilt, requests) = mpsc::channel::<TiltRequest>();
         let interrupt = Arc::new(AtomicBool::new(false));
@@ -267,6 +272,11 @@ impl Camera {
                     if healthy_frames >= 60 {
                         attempt = 0;
                     }
+                    if let Err(error) = &result {
+                        if let Some(writer) = monitor.lock().unwrap().as_ref() {
+                            writer.stream_error(error);
+                        }
+                    }
                     let delays = [8, 15, 25, 35, 50];
                     match result {
                         Ok(()) => break,
@@ -327,12 +337,14 @@ impl Camera {
                         let _ = preview.join();
                     }
                     staged.lock().unwrap().take();
+                    let returns = fusion.revisits;
                     let m = fusion.model();
                     fusion = Fusion::new(s.voxel);
                     let ok = !m.indices.is_empty();
                     mode = if ok { Mode::Review } else { Mode::Live };
                     *out.lock().unwrap() = Some(Update {
                         live_color: None,
+                        revisits: returns,
                         skipped_foreground: fusion.skipped_foreground,
                         live_edges: None,
                         map: None,
@@ -363,7 +375,7 @@ impl Camera {
                     if last_frame.elapsed() > Duration::from_secs(7) && !sensor.is_finished() {
                         let mut notice = watchdog.lock().unwrap();
                         notice.get_or_insert_with(|| {
-                            "Waiting for USB frames. Hold still or finish a partial scan.".into()
+                            "Waiting for usable camera frames. Hold still or finish a partial scan.".into()
                         });
                     }
                     thread::sleep(Duration::from_millis(3));
@@ -473,6 +485,7 @@ impl Camera {
                                             let volume = fusion.snapshot();
                                             let detailed = fine.load(Ordering::Relaxed);
                                             let detail_setting = fine.clone();
+                                            let edges_requested = outline.load(Ordering::Relaxed);
                                             let stage = staged.clone();
                                             last_snapshot = Instant::now();
                                             let cancel = Arc::new(AtomicBool::new(false));
@@ -491,8 +504,11 @@ impl Camera {
                                                 if model.indices.is_empty() || obsolete() {
                                                     return;
                                                 }
-                                                let edges =
-                                                    Arc::new(crate::render::open_edges(&model));
+                                                let edges = if edges_requested {
+                                                    Arc::new(crate::render::open_edges(&model))
+                                                } else {
+                                                    Arc::default()
+                                                };
                                                 let mut stage = stage.lock().unwrap();
                                                 if !obsolete() {
                                                     *stage = Some(Preview {
@@ -507,6 +523,19 @@ impl Camera {
                                         }
                                     }
                                     Err(e) => {
+                                        if let Some(writer) = recorder.lock().unwrap().as_mut() {
+                                            writer.submit_untracked(
+                                                crate::photos::Photo {
+                                                    frame: 0,
+                                                    pixels: raw.clone(),
+                                                    observation: Arc::new(f),
+                                                    position: [0.; 3],
+                                                    forward: [0.; 3],
+                                                    up: [0.; 3],
+                                                },
+                                                e.clone(),
+                                            );
+                                        }
                                         rejected += 1;
                                         message = e;
                                     }
@@ -522,7 +551,8 @@ impl Camera {
                                     &f,
                                     s.near,
                                     s.far,
-                                    interactive.then_some(&mut edges),
+                                    (interactive && outline.load(Ordering::Relaxed))
+                                        .then_some(&mut edges),
                                 );
                                 live_edges = interactive.then(|| Arc::new(edges));
                                 if interactive && hd {
@@ -561,6 +591,7 @@ impl Camera {
                 }
                 *out.lock().unwrap() = Some(Update {
                     live_color,
+                    revisits: fusion.revisits,
                     skipped_foreground: fusion.skipped_foreground,
                     live_edges,
                     map,
@@ -604,6 +635,7 @@ impl Camera {
             stop,
             paused,
             full_preview,
+            boundaries,
             thread: Some(worker),
         }
     }

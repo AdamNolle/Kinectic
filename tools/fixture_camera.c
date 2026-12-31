@@ -5,6 +5,7 @@
 #include <libfreenect_registration.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -16,7 +17,7 @@ struct _freenect_device {
     freenect_depth_cb depth_cb;
     freenect_video_cb video_cb;
     freenect_chunk_cb chunk_cb;
-    bool depth_running, video_running, high, interrupted;
+    bool depth_running, video_running, high, interrupted, disconnected, reopened;
     uint32_t frames;
     uint8_t depth[PIXELS * 11 / 8];
     uint8_t rgb[PIXELS][3];
@@ -27,6 +28,18 @@ struct _freenect_context {
     freenect_device *device;
     freenect_device_flags flags;
 };
+
+static bool recovery_marker(const char *name, const char *mode) {
+    const char *dir = getenv("KINECT_TEST_RECOVERY_DIR");
+    if (!dir) return false;
+    char path[4096];
+    int length = snprintf(path, sizeof path, "%s/%s", dir, name);
+    assert(length > 0 && (size_t)length < sizeof path);
+    FILE *file = fopen(path, mode);
+    if (!file) return false;
+    assert(fclose(file) == 0);
+    return true;
+}
 
 static void fill_images(freenect_device *device) {
     // A fixed curved surface supplies normals along all axes for tracking.
@@ -86,12 +99,19 @@ int freenect_open_device(freenect_context *ctx, freenect_device **out, int index
     if (!*out) return -11;
     ctx->device = *out;
     (*out)->context = ctx;
+    if (recovery_marker("disconnected", "r")) {
+        assert(recovery_marker("closed-failed-session", "r"));
+        assert(recovery_marker("reopened", "wx"));
+        (*out)->reopened = true;
+    }
     fill_images(*out);
     return 0;
 }
 
 int freenect_close_device(freenect_device *device) {
     assert(!device->depth_running && !device->video_running);
+    if (device->disconnected)
+        assert(recovery_marker("closed-failed-session", "wx"));
     device->context->device = NULL;
     free(device);
     return 0;
@@ -133,6 +153,7 @@ int freenect_stop_video(freenect_device *dev) { dev->video_running = false; retu
 int freenect_process_events_timeout(freenect_context *ctx, struct timeval *timeout) {
     freenect_device *device = ctx->device;
     assert(timeout->tv_sec == 0 && timeout->tv_usec == 50000);
+    if (device->disconnected) return -4;
     if (!device->interrupted) {
         device->interrupted = true;
         return -10; // LIBUSB_ERROR_INTERRUPTED
@@ -141,9 +162,11 @@ int freenect_process_events_timeout(freenect_context *ctx, struct timeval *timeo
     nanosleep(&interval, NULL);
     uint32_t timestamp = ++device->frames * 33;
     // Fail in the middle of an ongoing scan, then allow a fresh USB session.
-    if (device->frames == 18 && getenv("KINECT_TEST_DISCONNECT")) {
-        unsetenv("KINECT_TEST_DISCONNECT");
-        return -4;
+    if (device->high && device->frames == 18 && !device->reopened
+        && getenv("KINECT_TEST_RECOVERY_DIR")) {
+        assert(recovery_marker("disconnected", "wx"));
+        device->disconnected = true;
+        return -4; // LIBUSB_ERROR_NO_DEVICE
     }
     if (device->depth_running && device->depth_cb)
         device->depth_cb(device, device->depth, timestamp);
@@ -154,6 +177,8 @@ int freenect_process_events_timeout(freenect_context *ctx, struct timeval *timeo
             if (device->frames == 1 && packet == 12) continue;
             device->chunk_cb(NULL, device->bayer + packet * CHUNK, (int)packet, CHUNK, NULL);
         }
+        if (device->reopened && device->frames == 2 && device->depth_running && device->depth_cb)
+            assert(recovery_marker("frames-after-reconnect", "wx"));
     } else if (device->video_running && device->video_cb) {
         device->video_cb(device, device->rgb, timestamp);
     }
