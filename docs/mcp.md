@@ -31,12 +31,15 @@ The server negotiates MCP versions 2025-11-25, 2025-06-18, 2025-03-26, and 2024-
 | `scan_boundaries` | Counts edges belonging to one triangle and reports their combined length. Includes real openings and the outside rim. |
 | `measure_distance` | Takes `scan`, `vertex_a`, and `vertex_b`. IDs are zero-based PLY vertex indices. Reports the straight-line distance in millimeters. |
 | `section_at_height` | Takes `scan` and either `height_m` in scan coordinates or `height_fraction` from 0 to 1. Reports the resulting section height, width, depth, and perimeter if the contour closes. |
+| `section_profile` | Takes `scan` and 1–12 `height_fractions` from 0 to 1. Samples the scan's trimmed height range along model Y, in the requested order. Reports section heights in meters and visible width, depth and estimated perimeter in millimeters. Missing contours and unreliable perimeters return `null`. |
 | `preview_scan` | Takes `scan` and returns a small PNG image of the mesh vertices. The MCP client needs image-content support to display it. |
 | `export_scan` | Takes `scan` and a new `output` filename ending in `.ply`, `.obj`, or `.stl`. PLY and OBJ retain meter-scale coordinates. STL coordinates are in millimeters. |
 | `export_cad_bundle` | Takes `scan` and a new `output` directory name. Generates mesh files, a measurement manifest, and a [Blender and OpenSCAD handoff](cad.md). |
 | `capture_scan` | Available when the client sets `KINECT_ALLOW_CAPTURE=1` in the server environment. Takes a new `output` PLY filename and a `preset` of `object`, `body`, `close`, or `room`. Captures one stabilized burst using the connected Kinect. |
 
 The MCP client can also list scan resources and read a mesh summary from `kinectic://scans/example.ply`. The `review_scan` prompt takes a `scan` filename and guides inspection and measurement.
+
+For an upright body or object, try `{"scan":"example.ply","height_fractions":[0.2,0.4,0.6,0.8]}`. Each section measures the dominant local contour. An open contour may miss the rear surface or limbs, and the heights depend on how the scan is oriented. Verify important values against the object or person.
 
 ## File access
 

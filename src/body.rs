@@ -273,9 +273,10 @@ fn estimate_floor(frame: &Frame, near: u16, far: u16, torso_depth: u16) -> Optio
 }
 
 pub fn section(model: &Model, fraction: f32) -> Option<Section> {
-    if !fraction.is_finite() || model.vertices.len() < 3 {
-        return None;
-    }
+    section_in_range(model, fraction, height_range(model)?)
+}
+
+pub(crate) fn height_range(model: &Model) -> Option<[f32; 2]> {
     let mut heights: Vec<_> = model
         .vertices
         .iter()
@@ -284,11 +285,20 @@ pub fn section(model: &Model, fraction: f32) -> Option<Section> {
     if heights.len() < 3 {
         return None;
     }
-    heights.sort_unstable_by(f32::total_cmp);
     // An isolated patch above the head or below the feet should not set body height.
     let trim = heights.len() / 200;
-    let (bottom, top) = (heights[trim], heights[heights.len() - 1 - trim]);
-    if top - bottom < 0.01 {
+    let (_, bottom, higher) = heights.select_nth_unstable_by(trim, f32::total_cmp);
+    let (_, top, _) = higher.select_nth_unstable_by(higher.len() - 1 - trim, f32::total_cmp);
+    let span = *top - *bottom;
+    (span.is_finite() && span >= 0.01).then_some([*bottom, *top])
+}
+
+pub(crate) fn section_in_range(
+    model: &Model,
+    fraction: f32,
+    [bottom, top]: [f32; 2],
+) -> Option<Section> {
+    if !fraction.is_finite() {
         return None;
     }
     let height = bottom + (top - bottom) * fraction.clamp(0.0, 1.0);

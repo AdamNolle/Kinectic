@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory() as folder:
     ("scan_boundaries",dict(scan=scan)),
     ("measure_distance", dict(scan=scan,vertex_a=0,vertex_b=168*162)),
         ("section_at_height", dict(scan=scan,height_fraction=0.55)),
+        ("section_profile", dict(scan=scan,height_fractions=[0.2,0.55,0.8])),
         ("preview_scan",dict(scan=scan)),
         ("export_scan",dict(scan=scan,output="mesh.obj")),
         ("export_cad_bundle",dict(scan=scan,output="cad"))
@@ -46,9 +47,15 @@ with tempfile.TemporaryDirectory() as folder:
         assert "result" in r and not r["result"].get("isError"),str(r)[:500]
     assert responses[2]["result"]["resources"][0]["uri"] == "kinectic://scans/test%20vessel.ply"
     tools=responses[1]["result"]["tools"]
-    assert len(tools)==9 and all(t["name"]!="capture_scan" for t in tools)
-    nearest = responses[-7]["result"]["structuredContent"]
+    assert len(tools)==10 and all(t["name"]!="capture_scan" for t in tools)
+    nearest = responses[-8]["result"]["structuredContent"]
     assert nearest["material_hint"] and not nearest["material_identification_verified"]
+    profile = responses[-4]["result"]["structuredContent"]
+    fractions = [row["height_fraction"] for row in profile["sections"]]
+    assert all(abs(a-b)<1e-6 for a,b in zip(fractions,[0.2,0.55,0.8],strict=True))
+    assert profile["height_range_m"][0] < profile["height_range_m"][1]
+    section = responses[-5]["result"]["structuredContent"]
+    assert profile["sections"][1]["section"] == section
     picture=responses[-3]["result"]["content"][0]
     assert base64.b64decode(picture["data"]).startswith(b"\x89PNG")
     assert (Path(folder)/"mesh.obj").stat().st_size>1000

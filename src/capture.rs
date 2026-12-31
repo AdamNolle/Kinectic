@@ -295,7 +295,7 @@ impl Camera {
             });
             let mut last_frame = Instant::now();
             let mut last_snapshot = Instant::now() - Duration::from_secs(1);
-            let mut mesher: Option<thread::JoinHandle<()>> = None;
+            let mut mesher: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
             let mut s = initial;
             let mut mode = Mode::Live;
             let mut sequence = 0;
@@ -308,6 +308,9 @@ impl Camera {
             let mut count = 0;
             while !halt.load(Ordering::Relaxed) {
                 while let Ok((next, settings)) = rx.try_recv() {
+                    if let Some((cancel, _)) = &mesher {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
                     sequence += 1;
                     s = settings;
                     mode = next;
@@ -320,6 +323,10 @@ impl Camera {
                     }
                 }
                 if mode == Mode::Finish {
+                    if let Some((_, preview)) = mesher.take() {
+                        let _ = preview.join();
+                    }
+                    staged.lock().unwrap().take();
                     let m = fusion.model();
                     fusion = Fusion::new(s.voxel);
                     let ok = !m.indices.is_empty();
@@ -459,29 +466,44 @@ impl Camera {
                                         }
                                         if interactive
                                             && last_snapshot.elapsed() >= Duration::from_millis(140)
-                                            && mesher.as_ref().is_none_or(|task| task.is_finished())
+                                            && mesher
+                                                .as_ref()
+                                                .is_none_or(|(_, task)| task.is_finished())
                                         {
                                             let volume = fusion.snapshot();
                                             let detailed = fine.load(Ordering::Relaxed);
+                                            let detail_setting = fine.clone();
                                             let stage = staged.clone();
                                             last_snapshot = Instant::now();
-                                            mesher = Some(thread::spawn(move || {
-                                                let model = if detailed {
-                                                    volume.model()
-                                                } else {
-                                                    volume.live_model()
+                                            let cancel = Arc::new(AtomicBool::new(false));
+                                            let cancelled = cancel.clone();
+                                            let task = thread::spawn(move || {
+                                                let obsolete = || {
+                                                    cancelled.load(Ordering::Relaxed)
+                                                        || detail_setting.load(Ordering::Relaxed)
+                                                            != detailed
                                                 };
-                                                if !model.indices.is_empty() {
-                                                    *stage.lock().unwrap() = Some(Preview {
-                                                        edges: Arc::new(crate::render::open_edges(
-                                                            &model,
-                                                        )),
+                                                let Some(model) =
+                                                    volume.preview_model(detailed, obsolete)
+                                                else {
+                                                    return;
+                                                };
+                                                if model.indices.is_empty() || obsolete() {
+                                                    return;
+                                                }
+                                                let edges =
+                                                    Arc::new(crate::render::open_edges(&model));
+                                                let mut stage = stage.lock().unwrap();
+                                                if !obsolete() {
+                                                    *stage = Some(Preview {
+                                                        edges,
                                                         sequence,
                                                         accepted: good,
                                                         model,
                                                     });
                                                 }
-                                            }));
+                                            });
+                                            mesher = Some((cancel, task));
                                         }
                                     }
                                     Err(e) => {
@@ -557,6 +579,9 @@ impl Camera {
             }
             // A USB driver can block in teardown after a disconnect. Its thread
             // retains the library and handles until it returns.
+            if let Some((cancel, _)) = mesher {
+                cancel.store(true, Ordering::Relaxed);
+            }
             let wait = Instant::now();
             while !sensor.is_finished() && wait.elapsed() < Duration::from_millis(2400) {
                 thread::sleep(Duration::from_millis(10));

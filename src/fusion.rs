@@ -738,14 +738,24 @@ impl Fusion {
     }
 
     pub fn model(&self) -> Model {
-        self.mesh_at_stride(1)
+        self.preview_model(true, || false).unwrap()
     }
 
+    #[cfg(test)]
     pub fn live_model(&self) -> Model {
-        self.mesh_at_stride(2)
+        self.preview_model(false, || false).unwrap()
     }
 
-    fn mesh_at_stride(&self, stride: i32) -> Model {
+    /// Extract a preview from a snapshot. Cancellation discards the partial mesh.
+    pub(crate) fn preview_model(
+        &self,
+        full_detail: bool,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Model> {
+        if cancelled() {
+            return None;
+        }
+        let stride = if full_detail { 1 } else { 2 };
         let mut mesh = MeshBuilder {
             model: Model::default(),
             edges: HashMap::new(),
@@ -756,6 +766,9 @@ impl Fusion {
         let corners = CORNERS.map(|corner| corner.map(|axis| axis * stride));
         let last = BLOCK - stride;
         for (&block, voxels) in blocks {
+            if cancelled() {
+                return None;
+            }
             let mixed = stride > 1
                 || (voxels.iter().any(|v| v.weight > 0.0 && v.distance < 0.0)
                     && voxels.iter().any(|v| v.weight > 0.0 && v.distance >= 0.0));
@@ -828,7 +841,10 @@ impl Fusion {
                 }
             }
         }
-        mesh.model
+        if cancelled() {
+            return None;
+        }
+        Some(mesh.model)
     }
 }
 
@@ -1287,6 +1303,39 @@ mod tests {
             .iter()
             .filter(|v| v.color != rgba(NO_COLOR))
             .all(|v| v.color == original_rgb));
+    }
+
+    #[test]
+    fn preview_cancellation_discards_partial_mesh_and_preserves_snapshot() {
+        let mut fusion = Fusion::new(25.0);
+        fusion
+            .integrate(&scene(Pose::identity(), true), 500, 4000)
+            .unwrap();
+        let snapshot = fusion.snapshot();
+        assert!(snapshot.blocks.len() > 3);
+        for full_detail in [false, true] {
+            assert!(snapshot.preview_model(full_detail, || true).is_none());
+            let mut checks = 0;
+            assert!(snapshot
+                .preview_model(full_detail, || {
+                    checks += 1;
+                    checks == 3
+                })
+                .is_none());
+            assert_eq!(checks, 3);
+            let full = snapshot.preview_model(full_detail, || false).unwrap();
+            let original = if full_detail {
+                fusion.model()
+            } else {
+                fusion.live_model()
+            };
+            assert!(!full.indices.is_empty());
+            assert_eq!(full.indices, original.indices);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&full.vertices),
+                bytemuck::cast_slice::<_, u8>(&original.vertices)
+            );
+        }
     }
 
     #[test]

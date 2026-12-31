@@ -1,0 +1,77 @@
+# Scanning with Kinectic
+
+Start on a fixed base with a matte object, diffuse light and a ruler beside the object. Keep all three in the same position while you check the preview. Set **Near** and **Far** to include the surface. Getting too close can leave a sharp color photo with no usable depth.
+
+## Color and detail
+
+| Mode | Color | Depth | Best use |
+| --- | --- | --- | --- |
+| High resolution | 1280 × 959, about 12 frames/s on the tested model 1473 | 640 × 480 | Slow passes and still details |
+| Fast color | 640 × 480, up to 30 frames/s | 640 × 480 | Walking or panning |
+
+The HD stream on the tested unit supplies 960 Bayer rows. The USB parser leaves the last one incomplete. Kinectic uses the 959 complete rows. Color and depth arrive separately, so moving quickly can shift color across edges. Choose **Fast color** if your device cannot open HD.
+
+Click **Full size** in the camera view or under **Original photos**. Use 1× to inspect native pixels. The 2× and 4× views magnify the photo on screen. Zoom leaves the saved files, depth and measurements unchanged.
+
+The GPU projects the latest tracked photo onto visible geometry and checks the depth before applying color. A background worker refreshes the mesh up to about seven times per second. Clear **Full detail preview** for a faster preview of a large room. The final extraction still uses the selected scan resolution.
+
+## Move through a room
+
+1. Start from a corner with several objects in view. The Room preset uses 0.7–4 m. Check **Show missing areas**. The depth map shows weak or absent readings. Purple edges mark open boundaries, including real openings and the outer rim of the scan.
+2. Enable **Record tracked views locally** if you want to rebuild the scan. Click **Start room scan**. For other subjects use **Start multi-view scan**.
+3. Move slowly, keeping a corner or curved surface in view. **Keep whole scan in view** follows the growing mesh. Manual pan or zoom disables it. Press **F** to fit the scan again.
+4. Watch the accepted and skipped counts. If tracking slips, retrace your last movement. If the camera reader stops, hold the same view during up to five restart attempts. Use **Finish partial scan** if it cannot resume. Save the partial mesh before reconnecting the powered adapter.
+5. Revisit gaps from a slightly different angle. Select **Finish scan**, then **Save mesh…**. Use a new PLY filename. Save the original photos separately before starting over.
+
+If a closer surface suddenly appears, Kinectic waits for four more consistent depth readings before integrating it. A fan or a pet can still appear in the mesh if it stays in view. Revisit the area when clear. Glass, water and glossy finishes may return invalid or misleading depth. Leave uncertain gaps visible for review.
+
+## Use the tilt motor
+
+Keep the base fixed, head clear and cable loose. Use **Down 5°**, **Up 5°** or **Level** under **Motor tilt**. For a precise target, adjust the slider and press **Move**. Check the measured angle after settling. During a multi-view scan the stream pauses for the move, then reopens with the current mesh. Use small changes to preserve overlap. In review, expand **Kinect controls**. See [motor setup](motor.md).
+
+**Three-angle scan** saves three separate HD views around the starting angle for a room or object. Each uses the full frame and the selected depth limits. **Stop and return** completes the current step before attempting to restore the initial angle. Check **Kinectic Sessions** for the meshes, measured angles and photos. Tilt alone cannot reveal the back of an object or determine the precise optical pose.
+
+## Scan a person
+
+Ask for consent and explain where you will keep the photos. Place the level Kinect at waist height with a clear view of the floor. Start around 2.5 m away. Center the torso, keep feet apart and hold arms slightly away from the sides. Fitted matte clothing helps preserve the silhouette.
+
+**Person** starts with a 15-second timer. Start a still, step into view and hold the pose. On Windows a tone marks the start and two tones mark the end. The app looks for a centered torso, suppresses the floor and checks for clipping. Inspect the head, feet, hands and gaps around the limbs before using measurements. For more angles, have another person move the camera slowly while the subject stays still.
+
+## Inspect and measure
+
+Drag to orbit, right-drag to pan and scroll to zoom. Select several files with **Open PLY…** to compare them using **Previous** and **Next**. Save a scaled copy before switching.
+
+- Click two points for their straight-line separation. Use a long reference at the same depth and check another length along a different axis. **Apply scale** changes the entire mesh. It cannot correct local distortion. Source photos, recorded depths and camera poses retain their original scale.
+- **Horizontal cross-section** traces a connected contour at the selected fraction of the trimmed vertical range. Width and depth are visible spans along the model axes. Perimeter requires a closed, sufficiently reliable outline. A single view rarely captures the full circumference.
+- Click a surface and open **Material hints**. Local color, coverage and deviation from a plane can suggest a wood-like or fabric-like appearance. Lighting, curved edges and sensor noise can give similar readings.
+
+## Keep and recover data
+
+**Original photos** keeps up to 24 distinct views, favoring sharper images at similar viewpoints. **Save photos + depth…** writes the full color photos, processed 16-bit depth PNGs in millimeters, aligned RGB, camera intrinsics and poses. Zero depth is invalid. Depth reflects any masking before fusion. A cropped mesh can still have full backgrounds in its photos.
+
+**Record tracked views locally** offers each accepted multi-view observation to a background writer. Recordings go to `Kinectic Sessions/Recording-…`. The writer counts skipped views if its queue fills or it reaches the 4 GB limit. A normal finish drains the queue and writes a summary. A completed view can survive an interrupted session without that summary.
+
+To rebuild a room, pass the recording directory, a new PLY path and the voxel spacing in millimeters. Replay uses the recorded poses and the 0.7–4 m room range even if you customized it live. Check the reported counts and any unreadable views. Smaller voxels need more memory.
+
+```sh
+kinectic --rebuild-room "Recording-123456" recovered.ply 12
+```
+
+## Command line
+
+Use the path to your built executable if it is outside your shell's search path. Close other camera windows before the first five commands. The verification commands use memory only. Capture and sweep save files. The sweep stores up to 24 views and leaves the motor still.
+
+```sh
+kinectic --probe
+kinectic --verify
+kinectic --verify-hd 45
+kinectic --capture-hd room room.ply
+kinectic --sweep-hd object 30 object-sweep.ply
+kinectic --tilt
+kinectic --open room.ply object-sweep.ply
+kinectic --benchmark room.ply
+```
+
+The tilt command without an angle reads feedback. The benchmark rotates a saved model for seven seconds and measures redraws after a one-second warmup.
+
+[Back to Kinectic](../README.md)

@@ -165,9 +165,6 @@ fn save_obj(out: &mut impl Write, model: &Model) -> io::Result<()> {
 fn load_ply(reader: &mut impl BufRead) -> io::Result<Model> {
     let mut header = Vec::new();
     let mut line = Vec::new();
-    let mut vertex_count = None;
-    let mut face_count = None;
-    let mut line_number = 0;
     loop {
         line.clear();
         let n = std::io::Read::take(&mut *reader, (MAX_HEADER - header.len() + 1) as u64)
@@ -177,44 +174,13 @@ fn load_ply(reader: &mut impl BufRead) -> io::Result<Model> {
         }
         header.extend_from_slice(&line);
         if header.len() > MAX_HEADER {
-            return invalid("PLY header is too large");
+            return invalid("PLY header too large");
         }
-        let text = std::str::from_utf8(&line)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "PLY header is not UTF-8"))?
-            .trim();
-        if line_number == 0 && text != "ply" {
-            return invalid("invalid PLY signature");
-        }
-        if text == "format binary_little_endian 1.0" { /* accepted encoding */ }
-        if let Some(value) = text.strip_prefix("element vertex ") {
-            vertex_count = Some(parse_count(value)?);
-        }
-        if let Some(value) = text.strip_prefix("element face ") {
-            face_count = Some(parse_count(value)?);
-        }
-        line_number += 1;
-        if text == "end_header" {
+        if line.trim_ascii() == b"end_header" {
             break;
         }
     }
-    let header_text = std::str::from_utf8(&header).unwrap();
-    if !header_text
-        .lines()
-        .any(|l| l.trim() == "format binary_little_endian 1.0")
-    {
-        return invalid("PLY must use binary little-endian format");
-    }
-    let vertices = vertex_count
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing PLY vertex count"))?;
-    let faces = face_count
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing PLY face count"))?;
-    if !has_vertex_properties(header_text)
-        || !header_text
-            .lines()
-            .any(|l| l.trim() == "property list uchar uint vertex_indices")
-    {
-        return invalid("PLY properties do not match the supported color mesh layout");
-    }
+    let (vertices, faces) = ply_layout(&header)?;
     // Avoid trusting header counts for allocation: a tiny malformed file can
     // otherwise request an enormous reservation before the first read fails.
     let mut model = Model::default();
@@ -253,8 +219,31 @@ fn load_ply(reader: &mut impl BufRead) -> io::Result<Model> {
     Ok(model)
 }
 
-fn has_vertex_properties(header: &str) -> bool {
-    let expected = [
+fn ply_layout(header: &[u8]) -> io::Result<(usize, usize)> {
+    let mut lines = std::str::from_utf8(header)
+        .map_err(|_| invalid_error("PLY header is not UTF-8"))?
+        .lines()
+        .map(str::trim);
+    if lines.next() != Some("ply") {
+        return invalid("invalid PLY signature");
+    }
+    let mut declarations = lines.filter(|line| {
+        !matches!(
+            line.split_ascii_whitespace().next(),
+            None | Some("comment" | "obj_info")
+        )
+    });
+    let matches = |line: Option<&str>, expected: &str| {
+        line.is_some_and(|line| {
+            line.split_ascii_whitespace()
+                .eq(expected.split_ascii_whitespace())
+        })
+    };
+    if !matches(declarations.next(), "format binary_little_endian 1.0") {
+        return invalid("PLY must use binary little-endian format");
+    }
+    let vertices = element_count(declarations.next(), "vertex")?;
+    for property in [
         "property float x",
         "property float y",
         "property float z",
@@ -262,24 +251,37 @@ fn has_vertex_properties(header: &str) -> bool {
         "property uchar green",
         "property uchar blue",
         "property uchar alpha",
-    ];
-    let lines: Vec<_> = header.lines().map(str::trim).collect();
-    let Some(start) = lines
-        .iter()
-        .position(|l| *l == "element vertex 0" || l.starts_with("element vertex "))
-    else {
-        return false;
-    };
-    expected
-        .iter()
-        .enumerate()
-        .all(|(i, p)| lines.get(start + 1 + i) == Some(p))
+    ] {
+        if !matches(declarations.next(), property) {
+            return invalid("PLY vertex properties do not match the supported color mesh layout");
+        }
+    }
+    let faces = element_count(declarations.next(), "face")?;
+    if !matches(
+        declarations.next(),
+        "property list uchar uint vertex_indices",
+    ) || declarations.next() != Some("end_header")
+    {
+        return invalid("PLY face properties do not match the supported triangle layout");
+    }
+    Ok((vertices, faces))
 }
 
-fn parse_count(s: &str) -> io::Result<usize> {
-    s.parse()
+fn element_count(line: Option<&str>, expected: &str) -> io::Result<usize> {
+    let mut fields = line.unwrap_or_default().split_ascii_whitespace();
+    let (Some("element"), Some(name), Some(count), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return invalid("unexpected PLY element declaration");
+    };
+    if name != expected {
+        return invalid("unexpected PLY element order or type");
+    }
+    count
+        .parse()
         .map_err(|_| invalid_error("invalid PLY element count"))
 }
+
 fn invalid<T>(message: &str) -> io::Result<T> {
     Err(invalid_error(message))
 }
@@ -356,6 +358,56 @@ mod tests {
         for (a, b) in result.vertices.iter().zip(sample().vertices) {
             assert_eq!(a.position, b.position);
             assert_eq!(a.color, b.color);
+        }
+    }
+
+    #[test]
+    fn ply_layout_accepts_comments_between_declarations_and_crlf() {
+        let mut bytes = Vec::new();
+        save_ply(&mut bytes, &sample()).unwrap();
+        let payload = bytes
+            .windows(11)
+            .position(|w| w == b"end_header\n")
+            .unwrap()
+            + 11;
+        let header = std::str::from_utf8(&bytes[..payload])
+            .unwrap()
+            .replace(
+                "property float y\n",
+                "comment camera calibration\nproperty float y\n",
+            )
+            .replace(
+                "element face 1\n",
+                "obj_info Kinectic scan\nelement face 1\n",
+            )
+            .replace('\n', "\r\n");
+        let data = [header.as_bytes(), &bytes[payload..]].concat();
+        let restored = load_ply(&mut data.as_slice()).unwrap();
+        assert_eq!(restored.indices, [0, 1, 2]);
+    }
+
+    #[test]
+    fn ply_layout_rejects_unsupported_declarations_before_reading_payload() {
+        let mut bytes = Vec::new();
+        save_ply(&mut bytes, &sample()).unwrap();
+        let payload = bytes
+            .windows(11)
+            .position(|w| w == b"end_header\n")
+            .unwrap()
+            + 11;
+        let header = std::str::from_utf8(&bytes[..payload]).unwrap();
+        for (before, after) in [
+            ("element vertex 3\n", "element vertex 3\nelement vertex 3\n"),
+            ("element face 1\n", "element edge 0\nelement face 1\n"),
+            ("element vertex 3\n", "element face 1\n"),
+            ("element face 1\n", "property uchar extra\nelement face 1\n"),
+            ("end_header\n", "property uchar extra\nend_header\n"),
+        ] {
+            let data = header.replace(before, after);
+            let error = load_ply(&mut data.as_bytes())
+                .err()
+                .expect("invalid layout");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{data}");
         }
     }
 

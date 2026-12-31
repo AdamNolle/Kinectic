@@ -48,7 +48,9 @@ From the Kinectic project directory, run `cargo run --release -- --probe` to che
 
 Kinectic can run the Linux viewer and reconstruction process under WSLg while Windows reads the Kinect. This path uses local process pipes. Keep the camera attached to Windows and close other live camera windows. USB/IP is unnecessary. On the tested PC, direct USB/IP enumeration worked but full frame delivery failed.
 
-Install the Windows build of the same version in the standard local Programs folder or set `KINECTIC_WINDOWS_EXE` to its absolute WSL path. In Ubuntu 24.04, from the source tree, run the following with a current Rust toolchain.
+Use a Windows build from the same release as the Linux binary. The launcher checks `%LOCALAPPDATA%\Kinectic\kinectic.exe` and `%LOCALAPPDATA%\Programs\Kinectic\kinectic.exe` in that order. To use another location, set `KINECTIC_WINDOWS_EXE` to an absolute WSL path such as `/mnt/c/Tools/Kinectic/kinectic.exe`. If the bridge reports an incompatible protocol or closes before sending frames, check that both builds come from the same release and read the preceding Windows error for camera setup problems.
+
+In Ubuntu 24.04, from the source tree, run the following with a current Rust toolchain.
 
 ```sh
 sudo apt install build-essential pkg-config libfreenect-dev libusb-1.0-0-dev libwayland-dev libegl-dev libxkbcommon-x11-0

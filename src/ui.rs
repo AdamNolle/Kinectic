@@ -209,6 +209,7 @@ struct App {
     library: crate::library::Library,
     camera_large: bool,
     color_window: bool,
+    photo_zoom: u8,
     pattern: Pattern,
     route: Vec<Vec2>,
     forward: Vec2,
@@ -255,6 +256,7 @@ struct App {
     delay: bool,
     reference: f32,
     closing: bool,
+    close_after_recording: bool,
     confirm: bool,
     format: usize,
 }
@@ -294,6 +296,7 @@ impl App {
             library: Default::default(),
             camera_large: false,
             color_window: false,
+            photo_zoom: 1,
             pattern: Pattern::new(&cc.egui_ctx),
             route: Vec::new(),
             forward: Vec2::new(0., -1.),
@@ -344,6 +347,7 @@ impl App {
             delay: false,
             reference: 100.,
             closing: false,
+            close_after_recording: false,
             confirm: false,
             format: 0,
         };
@@ -640,13 +644,19 @@ impl App {
         if let Some(rx) = &self.writing {
             ctx.request_repaint_after(Duration::from_millis(80));
             match rx.try_recv() {
-                Ok(res) => {
-                    self.notice = res.unwrap_or_else(|e| e);
+                Ok(result) => {
+                    let close = std::mem::take(&mut self.close_after_recording) && result.is_ok();
+                    self.notice = result.unwrap_or_else(|e| e);
                     self.writing = None;
+                    if close {
+                        self.mode = Mode::Live;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.notice = "Photo export ended unexpectedly. Please retry.".into();
                     self.writing = None;
+                    self.close_after_recording = false;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -1224,11 +1234,16 @@ impl App {
                 ui.collapsing("Set scale from a known length", |ui| {
                     note(ui,"Use a known length between A and B. Check a second length before trusting the new scale.");
                     ui.horizontal(|ui| {
+                        ui.label("Known length");
                         ui.add(
                             DragValue::new(&mut self.reference)
                                 .range(1.0..=20000.0)
                                 .suffix(" mm"),
                         );
+                    });
+                    let difference = delta.length() - self.reference;
+                    stat(ui, "Measured − known", format!("{difference:+.1} mm  ({:+.2}%)", 100. * difference / self.reference));
+                    ui.horizontal(|ui| {
                         let factor = self.reference / delta.length();
                         if ui
                             .add_enabled((0.5..=2.0).contains(&factor), Button::new("Apply scale"))
@@ -1256,8 +1271,6 @@ impl App {
                             );
                         }
                     });
-                    let observed=delta.length();
-                    note(ui, &format!("Difference {:+.1} mm   ({:+.2}%)",observed-self.reference,(observed/self.reference-1.)*100.));
                     note(ui,"A scale adjustment affects the whole mesh. Decimal places do not indicate accuracy.");
                 });
             }
@@ -1286,10 +1299,14 @@ impl App {
                     .text("Height"),
             );
             self.fraction = percent / 100.;
-            if changed || slide.changed() {
+            if slide.dragged() {
+                self.section = None;
+            } else if changed || slide.drag_stopped() || slide.changed() {
                 self.section = body::section(&self.model, self.fraction)
             }
-            if let Some(c) = &self.section {
+            if slide.dragged() {
+                note(ui, "Release to measure this section.");
+            } else if let Some(c) = &self.section {
                 stat(ui, "Plane Y", format!("{:.0} mm", c.y * 1000.));
                 stat(ui, "Visible width", format!("{:.1} mm", c.width_mm));
                 stat(ui, "Visible depth", format!("{:.1} mm", c.depth_mm));
@@ -1298,7 +1315,7 @@ impl App {
                     "Perimeter",
                     c.perimeter_mm
                         .map(|v| format!("~{v:.0} mm"))
-                        .unwrap_or_else(|| "Open contour".into()),
+                        .unwrap_or_else(|| "Unavailable".into()),
                 );
             } else {
                 note(ui, "No connected contour at this height.")
@@ -1331,6 +1348,10 @@ impl App {
                     });
                     let width = ui.available_width();
                     ui.image((texture.id(), vec2(width, width / texture.aspect_ratio())));
+                    if action(ui, "Full size", false) {
+                        self.photo_zoom = 1;
+                        self.color_window = true;
+                    }
                     note(
                         ui,
                         &format!(
@@ -1572,6 +1593,7 @@ impl App {
                     .clicked()
                 {
                     if ui.input(|i| i.pointer.interact_pos().is_some_and(|p| full.contains(p))) {
+                        self.photo_zoom = 1;
                         self.color_window = true;
                     } else {
                         self.camera_large = !self.camera_large;
@@ -1809,6 +1831,7 @@ impl eframe::App for App {
         }
         let review = self.mode == Mode::Review;
         TopBottomPanel::top("header")
+            .exact_height(62.)
             .frame(
                 Frame::new()
                     .fill(PANEL)
@@ -2019,11 +2042,19 @@ impl eframe::App for App {
                     .default_size(vec2(940., 700.))
                     .resizable(true)
                     .show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for factor in [1, 2, 4] {
+                                ui.selectable_value(
+                                    &mut self.photo_zoom,
+                                    factor,
+                                    format!("{factor}×"),
+                                );
+                            }
+                            note(ui, "Display zoom only. Drag to pan.");
+                        });
+                        let scale = f32::from(self.photo_zoom) / ui.ctx().pixels_per_point();
                         ScrollArea::both().show(ui, |ui| {
-                            ui.image((
-                                photo.id(),
-                                vec2(w as f32, h as f32) / ui.ctx().pixels_per_point(),
-                            ));
+                            ui.image((photo.id(), vec2(w as f32, h as f32) * scale));
                         });
                     });
             } else {
@@ -2058,8 +2089,17 @@ impl eframe::App for App {
                             .clicked()
                         {
                             if self.closing {
-                                self.mode = Mode::Live;
-                                ctx.send_viewport_cmd(ViewportCommand::Close)
+                                self.closing = false;
+                                self.confirm = false;
+                                self.finish_recording();
+                                if self.writing.is_some() {
+                                    self.close_after_recording = true;
+                                    self.notice =
+                                        "Finishing the RGB-D archive before closing…".into();
+                                } else {
+                                    self.mode = Mode::Live;
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                }
                             } else {
                                 self.reset();
                             }

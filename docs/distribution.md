@@ -19,7 +19,7 @@ The setup helper selects USB camera device **045e:02ae**. It leaves the motor an
 | `kinectic.ico` | Multi-resolution Windows icon |
 | `licenses/` and `source/` | Dependency notices and matching USB transport sources |
 
-The tested camera configuration is Windows 11 x64 and an Xbox 360 Kinect model 1473 with WinUSB. RGB and depth capture need an OpenGL 3.3 graphics driver and work without the Microsoft Kinect SDK. The included runtime DLL covers these app builds. If Windows reports a Visual C++ loader error, use the current Microsoft x64 redistributable. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+The tested camera configuration is Windows 11 x64 and an Xbox 360 Kinect model 1473 with WinUSB. The desktop viewer requires an OpenGL 3.3 graphics driver. Headless RGB-D capture can run without OpenGL or the Microsoft Kinect SDK. The included runtime DLL covers these app builds. If Windows reports a Visual C++ loader error, use the current Microsoft x64 redistributable. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 
 ### Tilt after power loss
 

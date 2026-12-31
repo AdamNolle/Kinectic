@@ -1,6 +1,7 @@
 //! Rebuild a room mesh from saved RGB-D observations and their camera poses.
 
 use crate::{export, fusion::Fusion, Frame};
+use glam::Vec3;
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
@@ -28,19 +29,51 @@ pub fn rebuild(folder: &Path, output: &Path, voxel_mm: f32) -> Result<(), String
         Err(error) => return Err(format!("Check replay output: {error}")),
     }
     let views = view_directories(folder)?;
+    let total = views.len();
+    eprintln!("Replaying {total} recorded RGB-D views.");
     let mut fusion = Fusion::new(voxel_mm);
-    for view in views {
-        let result = (|| {
-            let (frame, pose) = load_view(&view)?;
-            fusion.replay(&frame, pose.position, pose.forward, pose.up)
-        })();
-        result.map_err(|error| format!("Replay {}: {error}", view.display()))?;
+    let mut integrated = 0;
+    let mut skipped = 0;
+    let mut last_warning = None;
+    for (index, view) in views.into_iter().enumerate() {
+        match load_view(&view) {
+            Ok((frame, pose)) => {
+                fusion.replay(&frame, pose.position, pose.forward, pose.up).map_err(|error| {
+                    format!("Replay {} after integrating {integrated} views and skipping {skipped}: {error}", view.display())
+                })?;
+                integrated += 1;
+            }
+            Err(error) => {
+                skipped += 1;
+                let warning = format!("{}: {error}", view.display());
+                eprintln!("Warning: skipped {warning}");
+                last_warning = Some(warning);
+            }
+        }
+        let processed = index + 1;
+        if processed % 25 == 0 && processed < total {
+            eprintln!(
+                "Replayed {processed}/{total} views ({integrated} integrated, {skipped} skipped)."
+            );
+        }
+    }
+    if integrated == 0 {
+        return Err(format!(
+            "No usable RGB-D views. Skipped {skipped} of {total}. Last skipped view: {}",
+            last_warning.as_deref().unwrap_or("unknown")
+        ));
     }
     let model = fusion.model();
     if model.indices.is_empty() {
-        return Err("The replay produced no room surface between 0.7 and 4 meters.".into());
+        return Err(format!("The replay produced no room surface between 0.7 and 4 meters ({integrated} integrated, {skipped} skipped)."));
     }
-    export::save_new(output, &model).map_err(|error| format!("Save replay mesh: {error}"))
+    export::save_new(output, &model).map_err(|error| format!("Save replay mesh: {error}"))?;
+    eprintln!(
+        "Saved {} ({} triangles, {integrated} of {total} views integrated, {skipped} skipped).",
+        output.display(),
+        model.indices.len() / 3,
+    );
+    Ok(())
 }
 
 fn view_directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
@@ -54,16 +87,6 @@ fn view_directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
         };
         if number.len() != 6 || !number.bytes().all(|digit| digit.is_ascii_digit()) {
             continue;
-        }
-        if !entry
-            .file_type()
-            .map_err(|error| error.to_string())?
-            .is_dir()
-        {
-            return Err(format!(
-                "Expected a view directory at {}.",
-                entry.path().display()
-            ));
         }
         if views.len() == MAX_VIEW_COUNT {
             return Err("The archive contains too many views to replay.".into());
@@ -84,6 +107,11 @@ struct Pose {
 }
 
 fn load_view(folder: &Path) -> Result<(Frame, Pose), String> {
+    let metadata =
+        fs::symlink_metadata(folder).map_err(|error| format!("Read view directory: {error}"))?;
+    if !metadata.is_dir() {
+        return Err("Expected a regular view directory.".into());
+    }
     let mut json = Vec::new();
     regular_file(&folder.join("views.json"), MAX_METADATA_BYTES)?
         .take(MAX_METADATA_BYTES + 1)
@@ -122,6 +150,15 @@ fn load_view(folder: &Path) -> Result<(Frame, Pose), String> {
         forward: vector(view, "forward", 1.005)?,
         up: vector(view, "up", 1.005)?,
     };
+    let forward = Vec3::from(pose.forward);
+    let up = Vec3::from(pose.up);
+    if Vec3::from(pose.position).length() > 1000.
+        || (forward.length() - 1.).abs() > 0.005
+        || (up.length() - 1.).abs() > 0.005
+        || forward.dot(up).abs() > 0.005
+    {
+        return Err("Invalid recorded camera pose.".into());
+    }
     let depth_png = image(
         &folder.join("depth-01.png"),
         png::ColorType::Grayscale,
@@ -242,7 +279,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn rebuilds_a_ply_from_an_rgbd_archive_without_its_final_summary() {
+    fn rebuilds_completed_views_from_an_interrupted_archive() {
         let temp = tempfile::tempdir().unwrap();
         let archive_path = temp.path().join("archive");
         let output = temp.path().join("room.ply");
@@ -277,6 +314,13 @@ mod tests {
         });
         archive.finish().unwrap();
         fs::remove_file(archive_path.join("archive.json")).unwrap();
+        let valid = archive_path.join("view-000001");
+        let broken = archive_path.join("view-000002");
+        fs::create_dir(&broken).unwrap();
+        fs::copy(valid.join("views.json"), broken.join("views.json")).unwrap();
+        fs::write(broken.join("depth-01.png"), b"truncated").unwrap();
+        fs::write(archive_path.join("view-000003"), "").unwrap();
+        fs::create_dir(archive_path.join(".writing-unpublished")).unwrap();
 
         rebuild(&archive_path, &output, 16.).unwrap();
         let model = export::load(&output).unwrap();
@@ -296,9 +340,9 @@ mod tests {
         fs::create_dir(&view).unwrap();
         fs::write(view.join("views.json"), "[{}]").unwrap();
         let output = temp.path().join("room.ply");
-        assert!(rebuild(temp.path(), &output, 8.)
-            .unwrap_err()
-            .contains("view-000001"));
+        let error = rebuild(temp.path(), &output, 8.).unwrap_err();
+        assert!(error.contains("Skipped 1 of 1"));
+        assert!(error.contains("view-000001"));
         assert!(!output.exists());
     }
 }

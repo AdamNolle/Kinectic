@@ -19,6 +19,10 @@ if [[ -z ${KINECTIC_WINDOWS_EXE:-} ]]; then
         exit 1
     fi
 fi
+if [[ "$KINECTIC_WINDOWS_EXE" != /* || "${KINECTIC_WINDOWS_EXE,,}" != *.exe || ! -f "$KINECTIC_WINDOWS_EXE" ]]; then
+    printf 'KINECTIC_WINDOWS_EXE must be an absolute WSL path to an existing Windows executable.\n' >&2
+    exit 1
+fi
 export KINECTIC_WINDOWS_EXE
 
 # With a hybrid-GPU machine, opt in to WSLg X11 and Mesa's NVIDIA adapter.

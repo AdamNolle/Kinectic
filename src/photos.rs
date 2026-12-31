@@ -1,5 +1,6 @@
 //! Keep a small set of original camera photos for review, separate from mesh colors.
 use glam::Vec3;
+use std::io::ErrorKind;
 use std::{path::Path, sync::Arc};
 pub type Pixels = Arc<Vec<[u8; 3]>>;
 
@@ -70,8 +71,10 @@ fn write_png(
 }
 
 pub fn save_all(photos: &[Photo], dest: &Path) -> Result<(), String> {
-    if dest.exists() {
-        return Err("Choose a new folder for photos.".into());
+    match dest.symlink_metadata() {
+        Ok(_) => return Err("Choose a new folder for photos.".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
     let parent = dest
         .parent()
@@ -120,8 +123,34 @@ pub fn save_all(photos: &[Photo], dest: &Path) -> Result<(), String> {
         serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    std::fs::rename(folder, dest).map_err(|e| e.to_string())
+    crate::cad::publish_new_directory(folder, dest).map_err(|e| {
+        if e.kind() == ErrorKind::AlreadyExists {
+            "Choose a new folder for photos.".into()
+        } else {
+            e.to_string()
+        }
+    })
 }
+#[test]
+fn concurrent_saves_publish_only_one_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("photos");
+    let start = std::sync::Barrier::new(2);
+    let save = || {
+        start.wait();
+        save_all(&[], &dest)
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(save);
+        assert_ne!(save().is_ok(), other.join().unwrap().is_ok());
+    });
+    assert_eq!(
+        std::fs::read_to_string(dest.join("views.json")).unwrap(),
+        "[]"
+    );
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn groups_similar_poses_and_keeps_detail() {
     let mut p = vec![];

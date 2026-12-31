@@ -274,6 +274,10 @@ impl Server {
                 "scan":scan(), "height_m":{"type":"number"},
                 "height_fraction":{"type":"number","minimum":0,"maximum":1}
             }), &["scan"], true),
+            tool("section_profile", "Measure up to 12 horizontal sections in one saved scan. Heights follow the scan's Y axis.", json!({
+                "scan":scan(), "height_fractions":{"type":"array","minItems":1,"maxItems":12,
+                    "items":{"type":"number","minimum":0,"maximum":1}}
+            }), &["scan","height_fractions"], true),
             tool("preview_scan", "Render a PNG of the saved scan.", json!({"scan":scan()}), &["scan"], true),
             tool("export_scan", "Export to a new PLY, OBJ, or STL file. The filename extension selects the format.", json!({
                 "scan":scan(),"output":output()
@@ -357,6 +361,10 @@ impl Server {
             }
             "measure_distance" => distance(&self.load(scan)?, args)?,
             "section_at_height" => section(&self.load(scan)?, args)?,
+            "section_profile" => {
+                let fractions = profile_fractions(args)?;
+                section_profile(&self.load(scan)?, &fractions)?
+            }
             "preview_scan" => return preview(&self.load(scan)?),
             "export_scan" => {
                 let output = string(args, "output")?;
@@ -651,27 +659,12 @@ fn distance(model: &Model, args: &Value) -> Result<Value, String> {
 }
 
 fn section(model: &Model, args: &Value) -> Result<Value, String> {
-    let (min, max) = bounds(model).ok_or("The mesh is empty.")?;
-    if min.abs().max_element().max(max.abs().max_element()) > 10_000.0 {
-        return Err("Mesh coordinates are outside the range supported for sections.".into());
-    }
+    let range = validate_section_mesh(model)?;
+    let [bottom, top] = range.map(f64::from);
     let fraction = match (args.get("height_fraction"), args.get("height_m")) {
-        (Some(value), None) => value
-            .as_f64()
-            .filter(|value| (0.0..=1.0).contains(value))
-            .ok_or("height_fraction must be between 0 and 1.")?
-            as f32,
+        (Some(value), None) => height_fraction(value)?,
         (None, Some(value)) => {
             let height = value.as_f64().ok_or("height_m must be a number.")?;
-            let mut heights: Vec<_> = model
-                .vertices
-                .iter()
-                .map(|vertex| vertex.position[1])
-                .collect();
-            heights.sort_unstable_by(f32::total_cmp);
-            let trim = heights.len() / 200;
-            let bottom = f64::from(heights[trim]);
-            let top = f64::from(heights[heights.len() - 1 - trim]);
             if !(bottom..top).contains(&height) || height <= bottom {
                 return Err(format!(
                     "height_m must be inside the scan height range ({bottom} to {top} m)."
@@ -681,11 +674,59 @@ fn section(model: &Model, args: &Value) -> Result<Value, String> {
         }
         _ => return Err("Specify exactly one of height_fraction and height_m.".into()),
     };
-    let section =
-        body::section(model, fraction).ok_or("The section did not intersect usable triangles.")?;
-    Ok(json!({
+    let section = body::section_in_range(model, fraction, range)
+        .ok_or("The section did not intersect usable triangles.")?;
+    Ok(section_value(&section))
+}
+
+fn validate_section_mesh(model: &Model) -> Result<[f32; 2], String> {
+    let (min, max) = bounds(model).ok_or("The mesh is empty.")?;
+    if min.abs().max_element().max(max.abs().max_element()) > 10_000.0 {
+        return Err("Mesh coordinates are outside the range supported for sections.".into());
+    }
+    body::height_range(model)
+        .ok_or_else(|| "The mesh has insufficient vertical extent for sections.".into())
+}
+
+fn height_fraction(value: &Value) -> Result<f32, String> {
+    value
+        .as_f64()
+        .filter(|value| (0.0..=1.0).contains(value))
+        .map(|value| value as f32)
+        .ok_or_else(|| "Height fractions must be numbers between 0 and 1.".into())
+}
+
+fn profile_fractions(args: &Value) -> Result<Vec<f32>, String> {
+    let values = args["height_fractions"]
+        .as_array()
+        .filter(|values| (1..=12).contains(&values.len()))
+        .ok_or("Pass 1 to 12 height_fractions.")?;
+    values.iter().map(height_fraction).collect()
+}
+
+fn section_value(section: &body::Section) -> Value {
+    json!({
         "height_m":section.y, "width_mm":section.width_mm, "depth_mm":section.depth_mm,
         "perimeter_mm":section.perimeter_mm, "outline_points":section.outline.len()
+    })
+}
+
+fn section_profile(model: &Model, fractions: &[f32]) -> Result<Value, String> {
+    let range = validate_section_mesh(model)?;
+    let sections: Vec<_> = fractions
+        .iter()
+        .map(|&fraction| {
+            let section = body::section_in_range(model, fraction, range);
+            json!({
+                "height_fraction": fraction,
+                "section": section.as_ref().map(section_value)
+            })
+        })
+        .collect();
+    Ok(json!({
+        "height_range_m": range,
+        "sections": sections,
+        "notes": "Heights follow scan Y. Each section gives the visible spans of the dominant contour. A null section means no usable contour at that height. A null perimeter means closure or contour quality was insufficient. Verify dimensions on the physical subject."
     }))
 }
 
@@ -721,6 +762,41 @@ mod tests {
 
     fn request(id: u32, method: &str, params: Value) -> Value {
         json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+    }
+
+    #[test]
+    fn profile_reports_missing_slices_and_preserves_requested_order() {
+        let mesh = Model {
+            vertices: [[0., 0., 0.], [1., 0., 0.], [0., 1., 1.], [0., 2., 0.]]
+                .map(|position| Vertex {
+                    position,
+                    color: [255; 4],
+                })
+                .to_vec(),
+            indices: vec![0, 1, 2],
+        };
+        let rows = section_profile(&mesh, &[0.75, 0.25]).unwrap();
+        assert_eq!(rows["height_range_m"], json!([0., 2.]));
+        assert_eq!(
+            rows["sections"][0],
+            json!({"height_fraction":0.75,"section":null})
+        );
+        let observed = &rows["sections"][1]["section"];
+        assert_eq!(observed, &section(&mesh, &json!({"height_m":0.5})).unwrap());
+        assert!(observed["width_mm"].as_f64().unwrap() > 0.);
+        assert!(observed["perimeter_mm"].is_null());
+    }
+
+    #[test]
+    fn profile_rejects_unbounded_or_invalid_height_lists() {
+        for list in [
+            json!([]),
+            json!([1.1]),
+            json!(["0.5"]),
+            json!(vec![0.5; 13]),
+        ] {
+            assert!(profile_fractions(&json!({"height_fractions": list})).is_err());
+        }
     }
 
     #[test]

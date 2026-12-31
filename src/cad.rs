@@ -77,7 +77,7 @@ fn create_bundle(ply: &Path, dest: &Path) -> io::Result<()> {
     );
     fs::write(staging.0.join("scan.scad"), scad)?;
     fs::write(staging.0.join("README.md"), READ_ME)?;
-    publish(&staging.0, dest)?;
+    publish_new_directory(&staging.0, dest)?;
     staging.1 = true;
     Ok(())
 }
@@ -107,13 +107,37 @@ impl Drop for Staging {
 }
 
 #[cfg(windows)]
-fn publish(source: &Path, dest: &Path) -> io::Result<()> {
-    // Windows directory rename fails when the destination already exists.
-    fs::rename(source, dest)
+pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()> {
+    // std::fs::rename can replace an empty destination on Windows.
+    // MoveFileW refuses an existing path even if a directory race occurs.
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(source: *const u16, dest: *const u16) -> i32;
+    }
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut path: Vec<_> = path.as_os_str().encode_wide().collect();
+        if path.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Null character in path",
+            ));
+        }
+        path.push(0);
+        Ok(path)
+    }
+    let source = wide(source)?;
+    let dest = wide(dest)?;
+    // Both null-terminated buffers outlive the synchronous call.
+    if unsafe { MoveFileW(source.as_ptr(), dest.as_ptr()) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn publish(source: &Path, dest: &Path) -> io::Result<()> {
+pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()> {
     use std::ffi::{c_char, c_int, c_uint, CString};
     use std::os::unix::ffi::OsStrExt;
 
@@ -160,7 +184,7 @@ fn publish(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn publish(_: &Path, _: &Path) -> io::Result<()> {
+pub(crate) fn publish_new_directory(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "atomic directory publication is unavailable on this platform",
@@ -340,6 +364,19 @@ mod tests {
         let stl = fs::read(dest.join("scan.stl")).unwrap();
         assert_eq!(stl.len(), 84 + 4 * 50);
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 6);
+    }
+
+    #[test]
+    fn directory_publisher_preserves_an_empty_destination_created_after_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir_in(root.path()).unwrap();
+        fs::write(staged.path().join("staged"), b"ready").unwrap();
+        let dest = root.path().join("destination");
+        fs::create_dir(&dest).unwrap();
+
+        assert!(publish_new_directory(staged.path(), &dest).is_err());
+        assert!(staged.path().join("staged").is_file());
+        assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
     }
 
     #[test]

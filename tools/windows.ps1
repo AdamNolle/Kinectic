@@ -38,7 +38,7 @@ cmake -S target/libfreenect -B target/fn -G "Visual Studio 17 2022" -A x64 -DBUI
 Assert-ToolSuccess cmake
 cmake --build target/fn --config Release --target freenect
 Assert-ToolSuccess cmake
-cargo build --locked --release
+cargo build --locked --release --target-dir "$p/target"
 Assert-ToolSuccess cargo
 Copy-Item target/usb/VS2022/MS64/dll/libusb-1.0.dll,target/fn/lib/Release/freenect.dll target/release/
 if ($BindCamera) {
