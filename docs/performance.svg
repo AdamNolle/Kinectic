@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="224" viewBox="0 0 960 224" role="img" aria-labelledby="title desc">
+  <title id="title">HD scan throughput on a stationary Kinect v1</title>
+  <desc id="desc">Geometry frames accepted per second rose from 12.0 with paired photos to 29.5 using the intermediate depth frames as well. Both bars start at zero and the track ends at 30.</desc>
+  <defs>
+    <linearGradient id="ink">
+      <stop stop-color="#7735f5"/>
+      <stop offset="1" stop-color="#b69aff"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="224" rx="16" fill="#121117"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif" fill="#f9f8ff">
+    <text x="34" y="48" font-size="25" font-weight="600">HD scan throughput</text>
+    <text x="926" y="48" font-size="21" text-anchor="end" fill="#d0cadf">Geometry frames / second</text>
+    <path d="M34 70H926" stroke="#34313e"/>
+    <g fill="#2b2834">
+      <rect x="260" y="99" width="570" height="24" rx="4"/>
+      <rect x="260" y="159" width="570" height="24" rx="4"/>
+    </g>
+    <rect x="260" y="99" width="228" height="24" rx="4" fill="#aba5ba"/>
+    <rect x="260" y="159" width="560.5" height="24" rx="4" fill="url(#ink)"/>
+    <path d="M450 99v24m190 0V99M450 159v24m190 0v-24" stroke="#121117" stroke-opacity=".55" stroke-width="2"/>
+    <g font-size="23">
+      <text x="34" y="119" fill="#d0cadf">Photo pairs only</text>
+      <text x="34" y="179">With extra depth</text>
+    </g>
+    <g font-size="30" text-anchor="end" font-weight="600">
+      <text x="926" y="121" fill="#d0cadf">12.0</text>
+      <text x="926" y="181" fill="#c6adff">29.5</text>
+    </g>
+  </g>
+</svg>
