@@ -31,60 +31,163 @@ impl Packets {
 }
 
 pub(crate) fn demosaic(bayer: &[u8]) -> Vec<[u8; 3]> {
-    let rows = bayer.as_chunks::<WIDTH>().0;
+    let rows = &bayer.as_chunks::<WIDTH>().0[..HEIGHT];
+    let mut green = rows.as_flattened().to_vec();
+    for (y, green_row) in green.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+        let [up, down] = adjacent(y, HEIGHT);
+        let [up_two, down_two] = two_away(y, HEIGHT);
+        let center = &rows[y];
+        let (upper, lower) = (&rows[up], &rows[down]);
+        let (far_upper, far_lower) = (&rows[up_two], &rows[down_two]);
+        let interpolate = |x: usize, left, right, left_two, right_two| {
+            let value = i32::from(center[x]);
+            let horizontal = green_axis(
+                center[left],
+                center[right],
+                center[left_two],
+                center[right_two],
+                value,
+            );
+            let vertical = green_axis(upper[x], lower[x], far_upper[x], far_lower[x], value);
+            choose_axis(horizontal, vertical)
+        };
+        let first = 1 - y % 2;
+        let last = WIDTH - 2 + first;
+        let [left, right] = adjacent(first, WIDTH);
+        let [left_two, right_two] = two_away(first, WIDTH);
+        green_row[first] = interpolate(first, left, right, left_two, right_two);
+        for x in (first + 2..last).step_by(2) {
+            green_row[x] = interpolate(x, x - 1, x + 1, x - 2, x + 2);
+        }
+        let [left, right] = adjacent(last, WIDTH);
+        let [left_two, right_two] = two_away(last, WIDTH);
+        green_row[last] = interpolate(last, left, right, left_two, right_two);
+    }
+
+    let green = green.as_chunks::<WIDTH>().0;
     let mut rgb = Vec::with_capacity(PIXELS);
     for y in 0..HEIGHT {
-        let upper = if y == 0 { 1 } else { y - 1 };
-        let lower = if y == HEIGHT - 1 { y - 1 } else { y + 1 };
+        let [up, down] = adjacent(y, HEIGHT);
+        let raw_rows = [&rows[up], &rows[y], &rows[down]];
+        let green_rows = [&green[up], &green[y], &green[down]];
         if y % 2 == 0 {
-            interpolate_row::<true>(&rows[y], &rows[upper], &rows[lower], &mut rgb);
+            chroma_row::<true>(raw_rows, green_rows, &mut rgb);
         } else {
-            interpolate_row::<false>(&rows[y], &rows[upper], &rows[lower], &mut rgb);
+            chroma_row::<false>(raw_rows, green_rows, &mut rgb);
         }
     }
     rgb
 }
 
-fn interpolate_row<const RED_ROW: bool>(
-    center: &[u8; WIDTH],
-    upper: &[u8; WIDTH],
-    lower: &[u8; WIDTH],
+fn chroma_row<const RED_ROW: bool>(
+    [upper, center, lower]: [&[u8; WIDTH]; 3],
+    [green_up, green, green_down]: [&[u8; WIDTH]; 3],
     rgb: &mut Vec<[u8; 3]>,
 ) {
-    let sample = |left, x, right, even| {
-        let horizontal = u16::from(center[left]) + u16::from(center[right]);
-        let vertical = u16::from(upper[x]) + u16::from(lower[x]);
-        let current = center[x];
-        if even == RED_ROW {
-            let across = horizontal.div_ceil(2) as u8;
-            let nearby = vertical.div_ceil(2) as u8;
-            if RED_ROW {
-                [across, current, nearby]
-            } else {
-                [nearby, current, across]
-            }
+    let at_green = |x: usize, left: usize, right: usize| {
+        let g = green[x];
+        let horizontal = chroma_axis(
+            g,
+            (center[left], green[left]),
+            (center[right], green[right]),
+        )
+        .0;
+        let vertical = chroma_axis(g, (upper[x], green_up[x]), (lower[x], green_down[x])).0;
+        if RED_ROW {
+            [horizontal, g, vertical]
         } else {
-            let diagonal = u16::from(upper[left])
-                + u16::from(upper[right])
-                + u16::from(lower[left])
-                + u16::from(lower[right]);
-            let opposite = ((diagonal + 2) / 4) as u8;
-            let green = ((horizontal + vertical + 2) / 4) as u8;
-            if RED_ROW {
-                [current, green, opposite]
-            } else {
-                [opposite, green, current]
-            }
+            [vertical, g, horizontal]
         }
     };
-    // Mirror the outer columns and process interior pixels in opposite CFA
-    // phases so the channel choice stays fixed within each interpolation.
-    rgb.push(sample(1, 0, 1, true));
-    for x in (1..WIDTH - 1).step_by(2) {
-        rgb.push(sample(x - 1, x, x + 1, false));
-        rgb.push(sample(x, x + 1, x + 2, true));
+    let at_color = |x: usize, left: usize, right: usize| {
+        let g = green[x];
+        let a = chroma_axis(
+            g,
+            (upper[left], green_up[left]),
+            (lower[right], green_down[right]),
+        );
+        let b = chroma_axis(
+            g,
+            (upper[right], green_up[right]),
+            (lower[left], green_down[left]),
+        );
+        let opposite = choose_axis(a, b);
+        if RED_ROW {
+            [center[x], g, opposite]
+        } else {
+            [opposite, g, center[x]]
+        }
+    };
+    if RED_ROW {
+        rgb.push(at_green(0, 1, 1));
+        for x in (1..WIDTH - 1).step_by(2) {
+            rgb.push(at_color(x, x - 1, x + 1));
+            rgb.push(at_green(x + 1, x, x + 2));
+        }
+        rgb.push(at_color(WIDTH - 1, WIDTH - 2, WIDTH - 2));
+    } else {
+        rgb.push(at_color(0, 1, 1));
+        for x in (1..WIDTH - 1).step_by(2) {
+            rgb.push(at_green(x, x - 1, x + 1));
+            rgb.push(at_color(x + 1, x, x + 2));
+        }
+        rgb.push(at_green(WIDTH - 1, WIDTH - 2, WIDTH - 2));
     }
-    rgb.push(sample(WIDTH - 2, WIDTH - 1, WIDTH - 2, false));
+}
+
+fn adjacent(index: usize, limit: usize) -> [usize; 2] {
+    [
+        if index == 0 { 1 } else { index - 1 },
+        if index + 1 == limit {
+            index - 1
+        } else {
+            index + 1
+        },
+    ]
+}
+
+fn two_away(index: usize, limit: usize) -> [usize; 2] {
+    [
+        index.abs_diff(2),
+        if index + 2 >= limit {
+            2 * limit - 4 - index
+        } else {
+            index + 2
+        },
+    ]
+}
+
+// The same CFA channel two pixels away supplies a curvature correction.
+// Limit it to the neighboring greens to keep a sharp edge from overshooting.
+fn green_axis(a: u8, b: u8, far_a: u8, far_b: u8, center: i32) -> (u8, i32) {
+    let [a, b, far_a, far_b] = [a, b, far_a, far_b].map(i32::from);
+    let curvature = 2 * center - far_a - far_b;
+    let green = ((2 * (a + b) + curvature + 2) >> 2).clamp(a.min(b), a.max(b));
+    (green as u8, (a - b).abs() + curvature.abs())
+}
+
+// Interpolate color differences from the denser green channel. Samples on
+// the same side of a strong edge get preference over those across the edge.
+fn chroma_axis(g: u8, (a, green_a): (u8, u8), (b, green_b): (u8, u8)) -> (u8, i32) {
+    let [g, a, b, green_a, green_b] = [g, a, b, green_a, green_b].map(i32::from);
+    let near_a = (g - green_a).abs();
+    let near_b = (g - green_b).abs();
+    let delta_a = a - green_a;
+    let delta_b = b - green_b;
+    let delta = prefer_direction(delta_a, near_a, delta_b, near_b, 12);
+    let color = (g + delta).clamp(a.min(b), a.max(b)) as u8;
+    (color, near_a + near_b + (delta_a - delta_b).abs())
+}
+
+fn choose_axis((a, cost_a): (u8, i32), (b, cost_b): (u8, i32)) -> u8 {
+    prefer_direction(i32::from(a), cost_a, i32::from(b), cost_b, 8) as u8
+}
+
+fn prefer_direction(a: i32, cost_a: i32, b: i32, cost_b: i32, margin: i32) -> i32 {
+    let mean = (a + b + 1) >> 1;
+    let weight_a = i32::from(cost_a + margin < cost_b);
+    let weight_b = i32::from(cost_b + margin < cost_a);
+    mean + weight_a * (a - mean) + weight_b * (b - mean)
 }
 
 pub(crate) fn sample_registered(rgb: &[[u8; 3]], medium_x: usize, medium_y: usize) -> [u8; 3] {
@@ -141,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_reference_demosaic_output_for_nonuniform_native_frame() {
+    fn preserves_every_measured_bayer_sample() {
         let mut seed = 123_u32;
         let bayer: Vec<_> = (0..PIXELS)
             .map(|_| {
@@ -149,12 +252,58 @@ mod tests {
                 (seed >> 24) as u8
             })
             .collect();
-        let checksum = demosaic(&bayer)
-            .into_iter()
-            .flatten()
-            .fold(0xcbf29ce484222325_u64, |hash, value| {
-                (hash ^ u64::from(value)).wrapping_mul(0x100000001b3)
-            });
-        assert_eq!(checksum, 0x654f7745f84c56c0);
+        let rgb = demosaic(&bayer);
+        for (index, (&raw, pixel)) in bayer.iter().zip(rgb).enumerate() {
+            let x = index % WIDTH;
+            let y = index / WIDTH;
+            assert_eq!(pixel[cfa_channel(x, y)], raw);
+        }
+    }
+
+    fn cfa_channel(x: usize, y: usize) -> usize {
+        match (y % 2, x % 2) {
+            (0, 1) => 0,
+            (1, 0) => 2,
+            _ => 1,
+        }
+    }
+
+    #[test]
+    fn keeps_slanted_edges_sharp_without_color_overshoot() {
+        for (dark, light, slope) in [
+            ([24; 3], [221; 3], 0.27_f64),
+            ([15, 31, 154], [211, 178, 33], -0.37_f64),
+        ] {
+            let edge = |x, y| x as f64 - slope * y as f64 - 530.3;
+            let expected = |distance: f64, channel: usize| {
+                let weight = (distance + 0.5).clamp(0., 1.);
+                (f64::from(dark[channel]) * (1. - weight) + f64::from(light[channel]) * weight)
+                    .round() as u8
+            };
+            let bayer: Vec<_> = (0..PIXELS)
+                .map(|index| {
+                    let (x, y) = (index % WIDTH, index / WIDTH);
+                    expected(edge(x, y), cfa_channel(x, y))
+                })
+                .collect();
+            let mut count = 0;
+            let mut error = 0;
+            for (index, pixel) in demosaic(&bayer).into_iter().enumerate() {
+                let distance = edge(index % WIDTH, index / WIDTH);
+                if distance.abs() < 4. {
+                    for (channel, value) in pixel.into_iter().enumerate() {
+                        assert!(value >= dark[channel].min(light[channel]));
+                        assert!(value <= dark[channel].max(light[channel]));
+                        error += usize::from(value.abs_diff(expected(distance, channel)));
+                        count += 1;
+                    }
+                }
+            }
+            assert!(
+                error < 3 * count,
+                "mean edge error was {}",
+                error as f64 / count as f64
+            );
+        }
     }
 }

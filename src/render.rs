@@ -180,8 +180,9 @@ impl Scene {
         if let Some(p) = projection {
             let f = &p.observation;
             let upload = !Weak::ptr_eq(&r.observation, &Arc::downgrade(f));
+            let combined = p.pixels.len() == crate::burst::SIZE.iter().product::<usize>();
             let hd = f.color_uv.len() == 640 * 480
-                && p.pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT;
+                && (combined || p.pixels.len() == crate::hires::WIDTH * crate::hires::HEIGHT);
             gl.uniform_1_i32(loc("native_hd").as_ref(), i32::from(hd));
             gl.uniform_1_i32(loc("camera_uv").as_ref(), 2);
             gl.uniform_1_i32(loc("camera_original").as_ref(), 3);
@@ -219,7 +220,9 @@ impl Scene {
                             glow::LINEAR,
                         ),
                     };
-                    let (width, height) = if unit == 3 {
+                    let (width, height) = if unit == 3 && combined {
+                        (crate::burst::SIZE[0] as i32, crate::burst::SIZE[1] as i32)
+                    } else if unit == 3 {
                         (crate::hires::WIDTH as i32, crate::hires::HEIGHT as i32)
                     } else {
                         (640, 480)

@@ -19,6 +19,18 @@ Click **Full size** in the camera view or under **Original photos**. Use 1× to 
 
 The default preview samples the volume at twice the voxel spacing. **Full detail preview** uses the final spacing and may refresh more slowly. Both settings use the full selected resolution when you finish.
 
+### Get more from a photo
+
+Keep **Record color and depth** on in **Sharper color** mode. When you see a detail you want to inspect, slow down and hold it near the center for a second. A small natural shift between sharp photos helps. Fast swings, blank walls and moving subjects can leave too few matches.
+
+In **Browse recording**, choose **Original color** and **Combine HD frames**. The app checks up to five photos on either side of the selected view. It estimates motion in small patches and uses the measured red, green and blue samples from the camera’s Bayer pattern. Areas without two supporting neighbors use the center photo. Kinectic declines the combination if less than 7.5% of the image has support. The percentage describes contributing samples, not accuracy.
+
+Toggle **Combined detail** to compare with the original. **Save combined PNG…** writes a 2560 × 1918 reconstruction. **Project on mesh** can display the result when the selected photo has a matching pose and HD registration. These operations leave original photos, depth and measured dimensions unchanged. This approach draws on [Handheld Multi-Frame Super-Resolution](https://research.google/pubs/handheld-multi-frame-super-resolution/).
+
+```sh
+kinectic --stack-color "Recording-123456" 12 detail.png
+```
+
 ## Move through a room
 
 1. Start from a corner with several objects in view. The Room preset uses 0.7–4 m. Check the live depth map. Enable **Outline missing areas on mesh** to see the boundaries. The depth map shows weak or absent readings. Purple edges mark open boundaries, including real openings and the outer rim of the scan.
@@ -28,6 +40,14 @@ The default preview samples the volume at twice the voxel spacing. **Full detail
 5. Revisit gaps from a slightly different angle. Select **Finish scan**, then **Save mesh…**. Use a new PLY filename. Save the original photos separately before starting over.
 
 If a closer surface suddenly appears, Kinectic waits for four more consistent depth readings before integrating it. A fan or a pet can still appear in the mesh if it stays in view. Revisit the area when clear. Glass, water and glossy finishes may return invalid or misleading depth. Leave uncertain gaps visible for review.
+
+### Follow the coverage guide
+
+Start with the Kinect’s factory calibration. No calibration target is required. The tracker predicts camera motion from recent frames. It checks small alignment corrections against at least two earlier keyframes. A correction must improve the reverse depth match for each reference. **Alignment refinements** counts these corrections within the current section. The app keeps the factory depth scale. Check a known length if scale matters.
+
+The ring tracks 24 directions. In **Room**, turn gradually and return to your starting position. In **Person**, move around a stationary subject and keep their torso centered. **Full lap** requires a sweep of at least 348°, at least 20 measured sectors and a return near the starting position and heading. This turns on gap outlines. **Confirmed returns** counts separate geometric checks. A full lap alone cannot confirm that the surfaces line up.
+
+Use **Surface support** to find areas that need a second viewpoint. Step sideways and revisit them at a different height. **Preview small gaps** can reuse matching depth from two recent tracked views near a measured edge. Its estimates never enter tracking, measurements or saved meshes. The depth map reports missing samples and distances outside **Near** and **Far** before cropping or subject isolation.
 
 ## Use the tilt motor
 

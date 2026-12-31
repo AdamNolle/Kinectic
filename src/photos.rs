@@ -52,7 +52,7 @@ impl Photo {
     }
 }
 
-fn write_png(
+pub(crate) fn write_png(
     path: &Path,
     size: [usize; 2],
     color: png::ColorType,

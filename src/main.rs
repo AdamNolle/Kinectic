@@ -47,10 +47,13 @@ fn probe() -> Result<(), String> {
 
 mod archive;
 mod body;
+mod burst;
 mod cad;
 mod capture;
+mod circuit;
 mod coverage;
 mod detail;
+mod evidence;
 mod export;
 mod hires;
 mod library;
@@ -60,6 +63,7 @@ mod motion;
 mod motor;
 mod photos;
 mod pixels;
+mod predict;
 mod recording;
 mod registration;
 mod render;
@@ -379,6 +383,14 @@ fn main() -> Result<(), String> {
             println!("{}", scan_once(Path::new(&args[2]), &args[1])?);
             Ok(())
         }
+        Some("--stack-color") if args.len()==4 => {
+            let views=replay::view_directories(Path::new(&args[1]))?;
+            let index=args[2].parse::<usize>().ok().and_then(|n|n.checked_sub(1)).ok_or("Choose a starting view from 1.")?;
+            let result=burst::combine(&views,index)?;
+            result.save(Path::new(&args[3]))?;
+            println!("{}",result.summary());
+            Ok(())
+        }
         Some("--open") if args.len() >= 2 => ui::launch(),
         Some("--review-recording"|"--review-room") if args.len() >= 3 => ui::launch(),
         Some("--benchmark-scan") if args.len()==3 => ui::launch(),
@@ -386,7 +398,7 @@ fn main() -> Result<(), String> {
         None => ui::launch(),
         _ => Err(concat!(
             "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark-scan RECORDING START_VIEW | --benchmark FILE.ply | --open FILE.ply [MORE.ply ...] | --review-room FOLDER FILE.ply [MORE.ply ...] | --review-recording FOLDER FILE.ply [MORE.ply ...] | ",
-            "--recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
+            "--stack-color RECORDING VIEW NEW.png | --recover-sections RECORDING NEW_DIRECTORY VOXEL_MM | --rebuild-room RECORDING NEW.ply VOXEL_MM | --retrack-room RECORDING NEW.ply VOXEL_MM | --capture[-hd] close|object|room|body NEW.ply | --sweep[-hd] PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),
     }

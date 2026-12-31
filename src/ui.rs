@@ -240,6 +240,11 @@ struct App {
     surface_renderer: Arc<Mutex<Renderer>>,
     lost: usize,
     show_live: bool,
+    predictive: bool,
+    history: crate::predict::History,
+    circuit: crate::circuit::Circuit,
+    support: crate::evidence::Support,
+    filled: usize,
 
     map: Option<crate::coverage::Map>,
     show_gaps: bool,
@@ -304,6 +309,7 @@ struct App {
     rejected: usize,
     foreground: usize,
     revisits: usize,
+    refinements: usize,
     tracking: String,
     error: String,
     notice: String,
@@ -359,6 +365,11 @@ impl App {
             surface_id: 0,
             lost: 0,
             show_live: true,
+            predictive: true,
+            history: Default::default(),
+            circuit: Default::default(),
+            support: Default::default(),
+            filled: 0,
             surface_renderer: Arc::new(Mutex::new(unsafe { Renderer::new(gl)? })),
             map: None,
             show_gaps: false,
@@ -426,6 +437,7 @@ impl App {
             rejected: 0,
             foreground: 0,
             revisits: 0,
+            refinements: 0,
             tracking: String::new(),
             error: String::new(),
             notice: String::new(),
@@ -540,6 +552,10 @@ impl App {
         if matches!(m, Mode::Live | Mode::Burst | Mode::Fuse) {
             self.shown = 0;
             self.room_index = 0;
+            self.circuit = Default::default();
+            self.support = Default::default();
+            self.history.clear();
+            self.filled = 0;
             self.room_error = None;
             self.rates = Rates::new();
             if let Some(c) = &self.cam {
@@ -554,6 +570,7 @@ impl App {
             self.follow = true;
             self.auto_angle = true;
             self.revisits = 0;
+            self.refinements = 0;
             self.recent = None;
             self.gaps = None;
             self.map = None;
@@ -639,6 +656,7 @@ impl App {
         self.points.clear();
     }
     fn review(&mut self, m: Model) {
+        self.history.clear();
         self.finish_recording();
         self.surface = None;
         self.recent = None;
@@ -692,6 +710,8 @@ impl App {
             let mut fresh = None;
             if !self.show_live {
                 self.surface = None;
+                self.history.clear();
+                self.filled = 0;
             }
             let raw = c.picture.lock().unwrap().take();
             if let Some(raw) = raw {
@@ -706,6 +726,11 @@ impl App {
             let current_section = c.section.load(std::sync::atomic::Ordering::Acquire);
             if self.mode == Mode::Fuse && self.room_index != current_section {
                 self.room_index = current_section;
+                self.circuit = Default::default();
+                self.support = Default::default();
+                self.history.clear();
+                self.filled = 0;
+                self.last_turn = 0.;
                 self.model = Arc::default();
                 self.generation += 1;
                 self.orbit = Orbit::default();
@@ -738,6 +763,8 @@ impl App {
                         }
                     }
                     if self.mode == Mode::Fuse {
+                        self.support
+                            .observe(&p, self.settings.near, self.settings.far);
                         fresh = Some(p.clone());
                         self.recent = Some(p.clone());
                         self.lost = 0;
@@ -779,6 +806,22 @@ impl App {
                     return;
                 }
                 if u.mode == Mode::Fuse && u.good != self.good && u.good > 0 {
+                    if !self.paused
+                        && u.message.is_empty()
+                        && (self.profile == 1 || self.settings.body)
+                    {
+                        let detail_pass = self.circuit.complete();
+                        self.circuit.observe(
+                            u.position,
+                            u.forward,
+                            self.settings.body,
+                            u.center
+                                .filter(|z| (self.settings.near..=self.settings.far).contains(z)),
+                        );
+                        if !detail_pass && self.circuit.complete() {
+                            self.show_gaps = true;
+                        }
+                    }
                     self.route.push(vec2(u.position[0], u.position[2]));
                     self.forward = vec2(u.forward[0], u.forward[2]);
                     self.last_turn = self
@@ -793,6 +836,8 @@ impl App {
                     self.recent = u.live_color;
                 } else if u.mode == Mode::Fuse && !self.paused && !u.message.is_empty() {
                     self.lost += 1;
+                    self.history.clear();
+                    self.filled = 0;
                     fresh = u.live_color;
                     self.surface = None;
                 }
@@ -826,6 +871,7 @@ impl App {
                 self.rejected = u.rejected;
                 self.foreground = u.skipped_foreground;
                 self.revisits = u.revisits;
+                self.refinements = u.refinements;
                 self.center = u.center;
                 self.tracking = u.message;
                 if let Some(m) = u.model {
@@ -839,8 +885,16 @@ impl App {
             }
             if let Some(photo) = fresh.filter(|_| self.mode == Mode::Fuse && self.show_live) {
                 self.surface_id += 1;
+                let prediction = if self.predictive && self.lost == 0 && !self.paused {
+                    self.history.push(&photo)
+                } else {
+                    None
+                };
+                self.filled = prediction.as_ref().map_or(0, |(_, n)| *n);
                 let model = crate::fusion::live_surface(
-                    &photo.observation,
+                    prediction
+                        .as_ref()
+                        .map_or(&*photo.observation, |(frame, _)| frame),
                     self.settings.near,
                     self.settings.far,
                 );
@@ -1097,6 +1151,8 @@ impl App {
                 false,
             ) {
                 self.paused = !self.paused;
+                self.history.clear();
+                self.filled = 0;
                 if let Some(cam) = &self.cam {
                     cam.paused
                         .store(self.paused, std::sync::atomic::Ordering::Relaxed);
@@ -1112,8 +1168,20 @@ impl App {
             } else {
                 note(
                     ui,
-                    "Move slowly. Keep the same corners in view as you reveal new surfaces.",
+                    if self.circuit.complete() {
+                        "Detail pass. Aim at purple edges from a new angle. Real openings can stay open."
+                    } else if self.settings.body {
+                        "Keep the person still. Move the camera slowly around them with the torso centered."
+                    } else {
+                        "Move slowly. Keep the same corners in view as you reveal new surfaces."
+                    },
                 );
+            }
+            if self.profile == 1 || self.settings.body {
+                self.circuit.draw(ui);
+            }
+            if self.lost == 0 && self.good > 0 {
+                self.support.draw(ui);
             }
             ui.collapsing("Motor tilt", |ui| {
                 note(ui,"Keep the base fixed. Use small adjustments and check tracking before moving again.");
@@ -1121,6 +1189,16 @@ impl App {
             });
             if let Some(cam) = &self.cam {
                 ui.checkbox(&mut self.show_live,"Show live depth").on_hover_text("Updates between whole-mesh rebuilds. If tracking is lost, live depth is shown separately and is excluded from the saved mesh.");
+                if self.show_live {
+                    if ui.checkbox(&mut self.predictive,"Preview small gaps").on_hover_text("Reproject matching depth from two earlier views. Preview only. Measurements and saved geometry use captured samples.").changed(){
+                        self.history.clear();
+                        self.filled=0;
+                        self.surface=None;
+                    }
+                    if self.predictive && self.filled > 0 {
+                        stat(ui, "Preview estimates", self.filled);
+                    }
+                }
                 let mut full = cam.full_preview.load(std::sync::atomic::Ordering::Relaxed);
                 if ui.checkbox(&mut full,"Full detail preview").on_hover_text("Uses the final mesh resolution. Turn off for faster updates in large rooms.").changed(){
                     cam.full_preview.store(full,std::sync::atomic::Ordering::Relaxed);
@@ -1143,6 +1221,8 @@ impl App {
             stat(ui, "Frames fused", self.good);
             stat(ui, "Frames skipped", self.rejected);
             stat(ui, "Confirmed returns", self.revisits);
+            stat(ui, "Alignment refinements", self.refinements);
+            note(ui,"Revisit corners from a slightly different angle to refine this section. Factory scale stays fixed.");
             if self.foreground > 800 {
                 stat(ui, "Unconfirmed depth pixels", self.foreground);
                 note(ui,"Changing surfaces detected. Revisit once clear. Fans, moving pets and reflections can leave gaps.");

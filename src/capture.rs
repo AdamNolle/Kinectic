@@ -47,6 +47,7 @@ pub struct Update {
     pub section_error: Option<String>,
     pub live_color: Option<crate::photos::Photo>,
     pub revisits: usize,
+    pub refinements: usize,
     pub skipped_foreground: usize,
     pub live_edges: Option<Arc<Vec<u32>>>,
     pub map: Option<crate::coverage::Map>,
@@ -392,6 +393,7 @@ impl Camera {
                     }
                     staged.lock().unwrap().take();
                     let returns = fusion.revisits;
+                    let refinements = fusion.refinements;
                     let mut m = fusion.model();
                     let paths = room.finish(&mut m);
                     fusion = Fusion::new(s.voxel);
@@ -402,6 +404,7 @@ impl Camera {
                         sections: paths,
                         section_error: room.error.take(),
                         revisits: returns,
+                        refinements,
                         skipped_foreground: fusion.skipped_foreground,
                         live_edges: None,
                         map: None,
@@ -467,7 +470,8 @@ impl Camera {
                     / (f.depth.len() / 8) as f32;
                 let mut message = String::new();
 
-                let mut map = None;
+                let map = (interactive && matches!(mode, Mode::Live | Mode::Fuse))
+                    .then(|| crate::coverage::Map::from_frame(&f, s.near, s.far));
                 let mut observation = None;
                 let mut live_color = None;
                 let mut live_edges = None;
@@ -495,155 +499,150 @@ impl Camera {
                             None
                         }
                     }
-                    Ok(()) => {
-                        if interactive && matches!(mode, Mode::Live | Mode::Fuse) {
-                            map = Some(crate::coverage::Map::from_frame(&f, s.near, s.far));
-                        }
-                        match mode {
-                            Mode::Burst => {
-                                if interactive && burst.len() + 1 == s.samples() {
-                                    observation = Some(Arc::new(f.clone()));
-                                }
-                                burst.push(f);
-                                good = burst.len();
-                                if good == s.samples() {
-                                    let result = still(&burst, s);
-                                    burst.clear();
-                                    match result {
-                                        Ok(m) => {
-                                            mode = Mode::Review;
-                                            message = "Capture ready".into();
-                                            Some(m)
-                                        }
-                                        Err(e) => {
-                                            message = e;
-                                            mode = Mode::Live;
-                                            None
-                                        }
-                                    }
-                                } else {
-                                    None
-                                }
+                    Ok(()) => match mode {
+                        Mode::Burst => {
+                            if interactive && burst.len() + 1 == s.samples() {
+                                observation = Some(Arc::new(f.clone()));
                             }
-                            Mode::Fuse if hold.load(Ordering::Relaxed) => None,
-                            Mode::Fuse => {
-                                let mut result =
-                                    track(&mut fusion, previous.as_deref(), &f, s.near, s.far);
-                                if result.is_err()
-                                    && previous.is_some()
-                                    && room.resume(&mut fusion, &f, s)
-                                {
-                                    if let Some((cancel, _)) = &mesher {
-                                        cancel.store(true, Ordering::Release);
-                                    }
-                                    staged.lock().unwrap().take();
-                                    accepted_photo.lock().unwrap().take();
-                                    section_index.store(room.index, Ordering::Release);
-                                    result = Ok(());
-                                }
+                            burst.push(f);
+                            good = burst.len();
+                            if good == s.samples() {
+                                let result = still(&burst, s);
+                                burst.clear();
                                 match result {
-                                    Ok(()) => {
-                                        room.tracked();
-                                        good += 1;
-                                        observation = Some(Arc::new(f));
-                                        previous.clone_from(&observation);
-                                        if interactive
-                                            && last_snapshot.elapsed() >= Duration::from_millis(32)
-                                            && mesher
-                                                .as_ref()
-                                                .is_none_or(|(_, task)| task.is_finished())
-                                        {
-                                            let volume = fusion.snapshot();
-                                            let detailed = fine.load(Ordering::Relaxed);
-                                            let detail_setting = fine.clone();
-                                            let edges_requested = outline.load(Ordering::Relaxed);
-                                            let stage = staged.clone();
-                                            last_snapshot = Instant::now();
-                                            let cancel = Arc::new(AtomicBool::new(false));
-                                            let cancelled = cancel.clone();
-                                            let task = thread::spawn(move || {
-                                                let obsolete = || {
-                                                    cancelled.load(Ordering::Relaxed)
-                                                        || detail_setting.load(Ordering::Relaxed)
-                                                            != detailed
-                                                };
-                                                let Some(model) = volume.display_model(
-                                                    detailed,
-                                                    edges_requested,
-                                                    obsolete,
-                                                ) else {
-                                                    return;
-                                                };
-                                                if model.indices.is_empty() || obsolete() {
-                                                    return;
-                                                }
-                                                let edges = if edges_requested {
-                                                    Arc::new(crate::render::open_edges(&model))
-                                                } else {
-                                                    Arc::default()
-                                                };
-                                                let mut stage = stage.lock().unwrap();
-                                                if !obsolete() {
-                                                    *stage = Some(Preview {
-                                                        edges,
-                                                        sequence,
-                                                        accepted: good,
-                                                        model,
-                                                    });
-                                                }
-                                            });
-                                            mesher = Some((cancel, task));
-                                        }
+                                    Ok(m) => {
+                                        mode = Mode::Review;
+                                        message = "Capture ready".into();
+                                        Some(m)
                                     }
                                     Err(e) => {
-                                        let current = crate::photos::Photo {
-                                            frame: 0,
-                                            pixels: raw.clone(),
-                                            observation: Arc::new(f),
-                                            position: [0.; 3],
-                                            forward: [0., 0., -1.],
-                                            up: [0., 1., 0.],
-                                        };
-                                        if let Some(writer) = recorder.lock().unwrap().as_mut() {
-                                            writer.submit_untracked(current.clone(), e.clone());
-                                        }
-                                        if interactive {
-                                            live_color = Some(current);
-                                        }
-                                        rejected += 1;
                                         message = e;
+                                        mode = Mode::Live;
+                                        None
                                     }
                                 }
+                            } else {
                                 None
                             }
-                            Mode::Live => {
-                                if s.body {
-                                    message = body::framing(&f).unwrap_or_default().to_owned();
+                        }
+                        Mode::Fuse if hold.load(Ordering::Relaxed) => None,
+                        Mode::Fuse => {
+                            let mut result =
+                                track(&mut fusion, previous.as_deref(), &f, s.near, s.far);
+                            if result.is_err()
+                                && previous.is_some()
+                                && room.resume(&mut fusion, &f, s)
+                            {
+                                if let Some((cancel, _)) = &mesher {
+                                    cancel.store(true, Ordering::Release);
                                 }
-                                let mut edges = Vec::new();
-                                let model = fusion::preview_edges(
-                                    &f,
-                                    s.near,
-                                    s.far,
-                                    (interactive && outline.load(Ordering::Relaxed))
-                                        .then_some(&mut edges),
-                                );
-                                live_edges = interactive.then(|| Arc::new(edges));
-                                if interactive && hd {
-                                    live_color = Some(crate::photos::Photo {
-                                        observation: Arc::new(f),
-                                        pixels: raw.clone(),
+                                staged.lock().unwrap().take();
+                                accepted_photo.lock().unwrap().take();
+                                section_index.store(room.index, Ordering::Release);
+                                result = Ok(());
+                            }
+                            match result {
+                                Ok(()) => {
+                                    room.tracked();
+                                    good += 1;
+                                    observation = Some(Arc::new(f));
+                                    previous.clone_from(&observation);
+                                    if interactive
+                                        && last_snapshot.elapsed() >= Duration::from_millis(32)
+                                        && mesher
+                                            .as_ref()
+                                            .is_none_or(|(_, task)| task.is_finished())
+                                    {
+                                        let volume = fusion.snapshot();
+                                        let detailed = fine.load(Ordering::Relaxed);
+                                        let detail_setting = fine.clone();
+                                        let edges_requested = outline.load(Ordering::Relaxed);
+                                        let stage = staged.clone();
+                                        last_snapshot = Instant::now();
+                                        let cancel = Arc::new(AtomicBool::new(false));
+                                        let cancelled = cancel.clone();
+                                        let task = thread::spawn(move || {
+                                            let obsolete = || {
+                                                cancelled.load(Ordering::Relaxed)
+                                                    || detail_setting.load(Ordering::Relaxed)
+                                                        != detailed
+                                            };
+                                            let Some(model) = volume.display_model(
+                                                detailed,
+                                                edges_requested,
+                                                obsolete,
+                                            ) else {
+                                                return;
+                                            };
+                                            if model.indices.is_empty() || obsolete() {
+                                                return;
+                                            }
+                                            let edges = if edges_requested {
+                                                Arc::new(crate::render::open_edges(&model))
+                                            } else {
+                                                Arc::default()
+                                            };
+                                            let mut stage = stage.lock().unwrap();
+                                            if !obsolete() {
+                                                *stage = Some(Preview {
+                                                    edges,
+                                                    sequence,
+                                                    accepted: good,
+                                                    model,
+                                                });
+                                            }
+                                        });
+                                        mesher = Some((cancel, task));
+                                    }
+                                }
+                                Err(e) => {
+                                    let current = crate::photos::Photo {
                                         frame: 0,
+                                        pixels: raw.clone(),
+                                        observation: Arc::new(f),
                                         position: [0.; 3],
                                         forward: [0., 0., -1.],
                                         up: [0., 1., 0.],
-                                    });
+                                    };
+                                    if let Some(writer) = recorder.lock().unwrap().as_mut() {
+                                        writer.submit_untracked(current.clone(), e.clone());
+                                    }
+                                    if interactive {
+                                        live_color = Some(current);
+                                    }
+                                    rejected += 1;
+                                    message = e;
                                 }
-                                Some(model)
                             }
-                            _ => None,
+                            None
                         }
-                    }
+                        Mode::Live => {
+                            if s.body {
+                                message = body::framing(&f).unwrap_or_default().to_owned();
+                            }
+                            let mut edges = Vec::new();
+                            let model = fusion::preview_edges(
+                                &f,
+                                s.near,
+                                s.far,
+                                (interactive && outline.load(Ordering::Relaxed))
+                                    .then_some(&mut edges),
+                            );
+                            live_edges = interactive.then(|| Arc::new(edges));
+                            if interactive && hd {
+                                live_color = Some(crate::photos::Photo {
+                                    observation: Arc::new(f),
+                                    pixels: raw.clone(),
+                                    frame: 0,
+                                    position: [0.; 3],
+                                    forward: [0., 0., -1.],
+                                    up: [0., 1., 0.],
+                                });
+                            }
+                            Some(model)
+                        }
+                        _ => None,
+                    },
                 };
                 if let Some(observation) =
                     observation.filter(|_| matches!(mode, Mode::Review | Mode::Fuse))
@@ -668,6 +667,7 @@ impl Camera {
                     sections: Vec::new(),
                     section_error: room.error.clone(),
                     revisits: fusion.revisits,
+                    refinements: fusion.refinements,
                     skipped_foreground: fusion.skipped_foreground,
                     live_edges,
                     map,

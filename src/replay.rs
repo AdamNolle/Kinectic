@@ -226,6 +226,20 @@ pub fn playback_frame(folder: &Path) -> Result<Frame, String> {
     load_view(folder, true).map(|(frame, _)| frame)
 }
 
+pub fn hd_pixels(folder: &Path) -> Result<Vec<[u8; 3]>, String> {
+    if !folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err("Expected a recording view directory.".into());
+    }
+    let bytes = sized_image(
+        &folder.join("view-01.png"),
+        png::ColorType::Rgb,
+        png::BitDepth::Eight,
+        3,
+        [crate::hires::WIDTH, crate::hires::HEIGHT],
+    )?;
+    Ok(bytes.as_chunks::<3>().0.to_vec())
+}
+
 pub fn photo(folder: &Path, index: usize) -> Result<crate::photos::Photo, String> {
     let (mut frame, pose) = load_view(folder, false)?;
     let pose = pose.ok_or("Missing camera pose.")?;

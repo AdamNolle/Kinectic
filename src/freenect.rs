@@ -8,6 +8,8 @@ use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const WIDTH: usize = 640;
@@ -288,6 +290,125 @@ struct Timed<T> {
     pixels: Vec<T>,
 }
 
+struct HdPair<T> {
+    depth: Vec<u8>,
+    color: Timed<T>,
+}
+
+#[derive(Default)]
+struct DemosaicSlots {
+    // One replacement slot in each direction. The decoder never holds the
+    // mutex while processing a frame or tries to send to a full channel.
+    pending: Option<HdPair<u8>>,
+    ready: Option<HdPair<[u8; 3]>>,
+    stopping: bool,
+}
+
+struct DemosaicWorker {
+    shared: Arc<(Mutex<DemosaicSlots>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DemosaicWorker {
+    fn start(decode: impl Fn(&[u8]) -> Vec<[u8; 3]> + Send + 'static) -> Result<Self, String> {
+        let shared = Arc::new((Mutex::new(DemosaicSlots::default()), Condvar::new()));
+        let worker = shared.clone();
+        let thread = thread::Builder::new()
+            .name("kinect-demosaic".into())
+            .spawn(move || {
+                let (lock, changed) = &*worker;
+                loop {
+                    let pair = {
+                        let slots = lock.lock().unwrap();
+                        let mut slots = changed
+                            .wait_while(slots, |slots| !slots.stopping && slots.pending.is_none())
+                            .unwrap();
+                        if slots.stopping {
+                            return;
+                        }
+                        slots.pending.take().unwrap()
+                    };
+                    let pixels = decode(&pair.color.pixels);
+                    let mut slots = lock.lock().unwrap();
+                    if slots.stopping {
+                        return;
+                    }
+                    slots.ready = Some(HdPair {
+                        depth: pair.depth,
+                        color: Timed {
+                            time: pair.color.time,
+                            pixels,
+                        },
+                    });
+                }
+            })
+            .map_err(|error| format!("Could not start Kinect color processing: {error}"))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn submit(&self, pair: HdPair<u8>) {
+        let (lock, changed) = &*self.shared;
+        lock.lock().unwrap().pending = Some(pair);
+        changed.notify_one();
+    }
+
+    fn take_ready(&self) -> Result<Option<HdPair<[u8; 3]>>, String> {
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err("Kinect high-resolution color processing stopped unexpectedly.".into());
+        }
+        self.shared
+            .0
+            .lock()
+            .map(|mut slots| slots.ready.take())
+            .map_err(|_| "Kinect high-resolution color processing stopped unexpectedly.".into())
+    }
+}
+
+impl Drop for DemosaicWorker {
+    fn drop(&mut self) {
+        let (lock, changed) = &*self.shared;
+        {
+            let mut slots = lock.lock().unwrap_or_else(|error| error.into_inner());
+            slots.stopping = true;
+            slots.pending = None;
+        }
+        changed.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+enum DepthPair {
+    Ready(Vec<u8>),
+    Waiting,
+    StaleColor,
+}
+
+fn pair_depth(depth: &mut VecDeque<Timed<u8>>, color_time: Instant) -> DepthPair {
+    // At high resolution several depth frames can arrive for one photo.
+    // Use the nearest available observation, keeping later frames queued.
+    let skew = |t: Instant| t.max(color_time).duration_since(t.min(color_time));
+    loop {
+        while depth.len() > 1 && skew(depth[1].time) < skew(depth[0].time) {
+            depth.pop_front();
+        }
+        let Some(depth_time) = depth.front().map(|frame| frame.time) else {
+            return DepthPair::Waiting;
+        };
+        if depth_time > color_time + PAIR_TOLERANCE {
+            return DepthPair::StaleColor;
+        }
+        let frame = depth.pop_front().unwrap();
+        if color_time <= depth_time + PAIR_TOLERANCE {
+            return DepthPair::Ready(frame.pixels);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Capture {
     depth: VecDeque<Timed<u8>>,
@@ -313,22 +434,27 @@ fn push_frame<T: Copy>(queue: &mut VecDeque<Timed<T>>, data: *mut c_void, count:
 impl Capture {
     fn take_pair(&mut self) -> Option<(Vec<u8>, Vec<[u8; 3]>)> {
         loop {
-            let rgb_time = self.rgb.front()?.time;
-            // At high resolution several depth frames can arrive for one photo.
-            // Use the nearest available observation, keeping later frames queued.
-            let skew = |t: Instant| t.max(rgb_time).duration_since(t.min(rgb_time));
-            while self.depth.len() > 1 && skew(self.depth[1].time) < skew(self.depth[0].time) {
-                self.depth.pop_front();
+            match pair_depth(&mut self.depth, self.rgb.front()?.time) {
+                DepthPair::Ready(depth) => return Some((depth, self.rgb.pop_front()?.pixels)),
+                DepthPair::Waiting => return None,
+                DepthPair::StaleColor => {
+                    self.rgb.pop_front();
+                }
             }
-            let depth_time = self.depth.front()?.time;
-            // libusb delivers both streams from the event loop. Bound the
-            // difference in arrival time and discard unmatched old frames.
-            if depth_time > rgb_time + PAIR_TOLERANCE {
-                self.rgb.pop_front();
-            } else if rgb_time > depth_time + PAIR_TOLERANCE {
-                self.depth.pop_front();
-            } else {
-                return Some((self.depth.pop_front()?.pixels, self.rgb.pop_front()?.pixels));
+        }
+    }
+
+    fn take_hd_pair(&mut self) -> Option<HdPair<u8>> {
+        // Match at capture time so decode latency cannot evict the best depth.
+        match pair_depth(&mut self.depth, self.hd_ready.as_ref()?.time) {
+            DepthPair::Ready(depth) => Some(HdPair {
+                depth,
+                color: self.hd_ready.take()?,
+            }),
+            DepthPair::Waiting => None,
+            DepthPair::StaleColor => {
+                self.hd_ready = None;
+                None
             }
         }
     }
@@ -489,6 +615,9 @@ fn stream_session(
     hd: bool,
     observe: &mut impl FnMut(UsbPhase),
 ) -> Result<(), String> {
+    let demosaic = hd
+        .then(|| DemosaicWorker::start(crate::hires::demosaic))
+        .transpose()?;
     let api = session.api;
     let context = session.context;
     let (rgb_width, rgb_height, rgb_resolution) = if hd {
@@ -601,16 +730,16 @@ fn stream_session(
         if status != USB_INTERRUPTED {
             check(status, "read USB camera frames")?;
         }
-        if let Some(raw) = capture.hd_ready.take() {
-            if capture.rgb.len() >= 3 {
-                capture.rgb.pop_front();
+        let mut native_pair = None;
+        if let Some(demosaic) = &demosaic {
+            if let Some(pair) = capture.take_hd_pair() {
+                demosaic.submit(pair);
             }
-            capture.rgb.push_back(Timed {
-                time: raw.time,
-                pixels: crate::hires::demosaic(&raw.pixels),
-            });
+            native_pair = demosaic
+                .take_ready()?
+                .map(|pair| (pair.depth, pair.color.pixels));
         }
-        while let Some((packed, raw_rgb)) = capture.take_pair() {
+        while let Some((packed, raw_rgb)) = native_pair.take().or_else(|| capture.take_pair()) {
             let lut =
                 unsafe { std::slice::from_raw_parts(calibration.registration.raw_to_mm, 2048) };
             let mut depth = unpack(&packed, lut);
@@ -794,4 +923,121 @@ fn pairs_closest_depth_and_rejects_stale_observations() {
     });
     assert!(c.take_pair().is_none());
     assert!(c.depth.is_empty());
+}
+
+#[test]
+fn hd_pair_preserves_arrival_time_before_background_processing() {
+    let mut capture = Capture::default();
+    let now = Instant::now();
+    capture.hd_ready = Some(Timed {
+        time: now + Duration::from_millis(34),
+        pixels: vec![5],
+    });
+    assert!(capture.take_hd_pair().is_none());
+    for time in [0, 33, 66] {
+        capture.depth.push_back(Timed {
+            time: now + Duration::from_millis(time),
+            pixels: vec![time as u8],
+        });
+    }
+    let pair = capture.take_hd_pair().unwrap();
+    assert_eq!(pair.depth, [33]);
+    assert_eq!(pair.color.time, now + Duration::from_millis(34));
+    assert_eq!(pair.color.pixels, [5]);
+    assert_eq!(capture.depth.len(), 1);
+}
+
+#[test]
+fn demosaic_worker_keeps_latest_pending_and_ready_pairs() {
+    use std::sync::mpsc;
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (advance_tx, advance_rx) = mpsc::channel();
+    let timeout = Duration::from_secs(2);
+    let worker = DemosaicWorker::start(move |raw| {
+        started_tx.send(raw[0]).unwrap();
+        advance_rx.recv_timeout(timeout).unwrap();
+        vec![[raw[0]; 3]]
+    })
+    .unwrap();
+    let now = Instant::now();
+    let submit = |value| {
+        worker.submit(HdPair {
+            depth: vec![value + 4],
+            color: Timed {
+                time: now + Duration::from_millis(u64::from(value)),
+                pixels: vec![value],
+            },
+        });
+    };
+    submit(1);
+    assert_eq!(started_rx.recv_timeout(timeout).unwrap(), 1);
+    submit(2);
+    submit(3);
+    advance_tx.send(()).unwrap();
+    assert_eq!(started_rx.recv_timeout(timeout).unwrap(), 3);
+    submit(4);
+    advance_tx.send(()).unwrap();
+    assert_eq!(started_rx.recv_timeout(timeout).unwrap(), 4);
+    let output = worker.take_ready().unwrap().unwrap();
+    assert_eq!(output.depth, [7]);
+    assert_eq!(output.color.time, now + Duration::from_millis(3));
+    assert_eq!(output.color.pixels, [[3; 3]]);
+    assert!(worker.take_ready().unwrap().is_none());
+    advance_tx.send(()).unwrap();
+}
+
+#[test]
+fn demosaic_worker_reports_failed_decode() {
+    let worker = DemosaicWorker::start(|_| panic!("synthetic decode failure")).unwrap();
+    worker.submit(HdPair {
+        depth: Vec::new(),
+        color: Timed {
+            time: Instant::now(),
+            pixels: Vec::new(),
+        },
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while worker.take_ready().is_ok() {
+        assert!(Instant::now() < deadline, "worker failure was not reported");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn demosaic_worker_shutdown_discards_pending_pair() {
+    use std::sync::mpsc;
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (advance_tx, advance_rx) = mpsc::channel();
+    let timeout = Duration::from_secs(2);
+    let worker = DemosaicWorker::start(move |raw| {
+        started_tx.send(raw[0]).unwrap();
+        advance_rx.recv_timeout(timeout).unwrap();
+        vec![[raw[0]; 3]]
+    })
+    .unwrap();
+    let pair = |value| HdPair {
+        depth: Vec::new(),
+        color: Timed {
+            time: Instant::now(),
+            pixels: vec![value],
+        },
+    };
+    worker.submit(pair(1));
+    assert_eq!(started_rx.recv_timeout(timeout).unwrap(), 1);
+    worker.submit(pair(2));
+    let shared = worker.shared.clone();
+    let teardown = thread::spawn(move || drop(worker));
+    let deadline = Instant::now() + timeout;
+    while !shared.0.lock().unwrap().stopping {
+        assert!(Instant::now() < deadline, "worker shutdown did not start");
+        thread::sleep(Duration::from_millis(1));
+    }
+    advance_tx.send(()).unwrap();
+    assert_eq!(
+        started_rx.recv_timeout(timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    teardown.join().unwrap();
 }

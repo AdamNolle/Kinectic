@@ -71,6 +71,10 @@ fn decode(folder: &Path, layer: Layer) -> ImageResult {
 
 pub struct Browser {
     project: Option<Receiver<Result<crate::photos::Photo, String>>>,
+    combining: Option<(usize, Receiver<Result<crate::burst::Stack, String>>)>,
+    combined: Option<(crate::burst::Stack, TextureHandle)>,
+    show_combined: bool,
+    status: String,
     views: Vec<PathBuf>,
     index: usize,
     layer: Layer,
@@ -86,6 +90,10 @@ impl Browser {
     pub fn new(folder: &Path) -> Result<Self, String> {
         Ok(Self {
             project: None,
+            combining: None,
+            combined: None,
+            show_combined: false,
+            status: String::new(),
             views: crate::replay::view_directories(folder)?,
             index: 0,
             layer: Layer::Color,
@@ -121,6 +129,61 @@ impl Browser {
             }
         }
     }
+    fn burst_controls(&mut self, ui: &mut Ui) {
+        if let Some((index, rx)) = &self.combining {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Matching nearby HD photos…");
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
+                    return;
+                }
+                result => {
+                    if *index == self.index {
+                        match result.unwrap_or_else(|_| Err("Color processing stopped.".into())) {
+                            Ok(stack) => {
+                                let image = ColorImage::from_rgb(
+                                    crate::burst::SIZE,
+                                    bytemuck::cast_slice(&stack.pixels),
+                                );
+                                self.status = stack.summary();
+                                self.combined = Some((
+                                    stack,
+                                    ui.ctx()
+                                        .load_texture("burst", image, TextureOptions::LINEAR),
+                                ));
+                                self.show_combined = true;
+                            }
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    self.combining = None;
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui|{
+            if let Some((stack,_))=&self.combined{
+                ui.checkbox(&mut self.show_combined,"Combined detail");
+                if ui.button("Save combined PNG…").clicked(){
+                    if let Some(path)=rfd::FileDialog::new().add_filter("PNG",&["png"]).set_file_name(format!("detail-{:06}.png",self.index+1)).save_file(){
+                        self.status=stack.save(&path).map_or_else(|e|e,|_|format!("Saved {}",path.display()));
+                    }
+                }
+            }else if ui.button("Combine HD frames").on_hover_text("Align up to ten nearby photos. Areas without two supporting views use the center photo. Geometry is unchanged.").clicked(){
+                let index=self.index;
+                let start=index.saturating_sub(5);
+                let views=self.views[start..self.views.len().min(index+6)].to_vec();
+                let (tx,rx)=mpsc::channel();
+                self.combining=Some((index,rx));
+                std::thread::spawn(move||{let _=tx.send(crate::burst::combine(&views,index-start));});
+                ui.ctx().request_repaint();
+            }
+            ui.label(&self.status);
+        });
+    }
     pub fn panel(&mut self, ui: &mut Ui) {
         if ui
             .button(format!("Browse recording  ·  {} views", self.views.len()))
@@ -150,11 +213,16 @@ impl Browser {
                         let (tx,rx)=mpsc::channel();
                         self.project=Some(rx);
                         let frame=self.index+1;
+                        let detail=self.combined.as_ref().filter(|_|self.layer==Layer::Color && self.show_combined).map(|(stack,_)|stack.pixels.clone());
                         std::thread::spawn(move||{
-                            let _=tx.send(crate::replay::photo(&folder,frame));
+                            let _=tx.send(crate::replay::photo(&folder,frame).map(|mut photo|{
+                                if let Some(pixels)=detail {photo.pixels=pixels;}
+                                photo
+                            }));
                         });
                     }
                 });
+                let previous=self.index;
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(self.index > 0, Button::new("Previous"))
@@ -174,6 +242,12 @@ impl Browser {
                         self.index += 1;
                     }
                 });
+                if previous!=self.index {
+                    self.combined=None;
+                    self.show_combined=false;
+                    self.status.clear();
+                }
+                if self.layer==Layer::Color {self.burst_controls(ui);}
                 let key = (self.index, self.layer);
                 if let Some(rx) = &self.loading {
                     match rx.try_recv() {
@@ -218,7 +292,8 @@ impl Browser {
                     ui.spinner();
                     return;
                 }
-                if let Some(img) = &self.image {
+                let combined=self.combined.as_ref().filter(|_|self.layer==Layer::Color && self.show_combined);
+                if let Some(img) = combined.map(|(_,texture)|texture).or(self.image.as_ref()) {
                     let dims = img.size_vec2();
                     let scale = if self.zoom {
                         1. / ui.ctx().pixels_per_point()
@@ -228,6 +303,8 @@ impl Browser {
                     };
                     ui.label(if self.depth.is_some() {
                         "Hover for depth in mm. Purple means no reading."
+                    } else if combined.is_some() {
+                        "Combined color · Unsupported areas use the center photo. Full background may be visible."
                     } else {
                         "Original recording · Full background may be visible."
                     });

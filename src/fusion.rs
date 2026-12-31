@@ -514,6 +514,7 @@ pub struct Fusion {
     last_revisit: Option<usize>,
     /// Number of accepted returns to previously left, geometrically verified views.
     pub revisits: usize,
+    pub refinements: usize,
     pub skipped_foreground: usize,
     pending: Vec<u8>,
 }
@@ -536,6 +537,7 @@ impl Fusion {
             anchors: VecDeque::new(),
             last_revisit: None,
             revisits: 0,
+            refinements: 0,
             skipped_foreground: 0,
             pending: Vec::new(),
         }
@@ -567,6 +569,7 @@ impl Fusion {
             anchors: VecDeque::new(),
             last_revisit: None,
             revisits: self.revisits,
+            refinements: self.refinements,
             skipped_foreground: 0,
             pending: Vec::new(),
         }
@@ -795,6 +798,80 @@ impl Fusion {
         }
     }
 
+    // A small pose correction must also improve the reverse projection onto
+    // each older keyframe. Neither the depth scale nor the intrinsics change.
+    fn refine_alignment(&self, maps: &[DepthMap], pose: Pose) -> Option<Pose> {
+        if self.keyframes.len() < 2 || !self.accepted.is_multiple_of(3) {
+            return None;
+        }
+        let level = usize::from(maps.len() > 1);
+        let current = &maps[level];
+        let mut references = Vec::new();
+        let mut lhs = Matrix6::zeros();
+        let mut rhs = Vector6::zeros();
+        for key in self.keyframes.iter().rev() {
+            let Some(reference) = key.maps.get(level) else {
+                continue;
+            };
+            let relative = compose_pose(pose.inverse(), key.pose);
+            if relative.translation.vector.norm() > 0.58 || relative.rotation.angle() > 0.55 {
+                continue;
+            }
+            let fit = correspondences::<true>(reference, current, &relative, 0.030, 2);
+            if fit.count < 64
+                || fit.count * 4 * 100 < current.normal_count.max(reference.normal_count) * 35
+                || fit.squared_error > fit.count as f64 * 0.011_f64.powi(2)
+            {
+                continue;
+            }
+            lhs += fit.hessian;
+            rhs += fit.rhs;
+            references.push((reference, relative));
+            if references.len() == 3 {
+                break;
+            }
+        }
+        if references.len() < 2 || !observes_motion(lhs) {
+            return None;
+        }
+        let damping = lhs.trace() * 1.0e-5;
+        let delta = (lhs + Matrix6::identity() * damping)
+            .cholesky()?
+            .solve(&rhs)
+            .cast::<f32>();
+        let rotation = Vec3::new(delta[0], delta[1], delta[2]);
+        let translation = Vec3::new(delta[3], delta[4], delta[5]);
+        if !delta.iter().all(|v| v.is_finite())
+            || translation.norm() > 0.012
+            || rotation.norm() > 0.009
+            || translation.norm_squared() + rotation.norm_squared() < 1e-8
+        {
+            return None;
+        }
+        let correction = Pose::from_parts(
+            Translation3::from(translation),
+            UnitQuaternion::from_scaled_axis(rotation),
+        )
+        .inverse();
+        let mut total_before = 0.;
+        let mut total_after = 0.;
+        for (reference, rel) in references {
+            let score = |candidate: &Pose| {
+                let data = correspondences::<false>(current, reference, candidate, 0.030, 2);
+                let missing = current.normal_count.div_ceil(4).saturating_sub(data.count);
+                data.squared_error + missing as f64 * 0.016_f64.powi(2)
+            };
+            let before = score(&rel.inverse());
+            let after = score(&compose_pose(rel.inverse(), correction));
+            if after >= before {
+                return None;
+            }
+            total_before += before;
+            total_after += after;
+        }
+        (total_after < total_before * 0.99).then(|| compose_pose(pose, correction))
+    }
+
     pub fn integrate(&mut self, frame: &Frame, near_mm: u16, far_mm: u16) -> Result<(), String> {
         let maps = Self::tracking_maps(frame, near_mm, far_mm)?;
         let local = self.estimate(&maps);
@@ -803,7 +880,14 @@ impl Fusion {
             Some(pose) => pose,
             None => local?,
         };
-        self.integrate_tracked(frame, maps, pose, revisit.is_some())
+        let refined = if revisit.is_none() {
+            self.refine_alignment(&maps, pose)
+        } else {
+            None
+        };
+        self.integrate_tracked(frame, maps, refined.unwrap_or(pose), revisit.is_some())?;
+        self.refinements += usize::from(refined.is_some());
+        Ok(())
     }
 
     /// Recover after ordinary tracking fails. The seed maps the current camera
@@ -1538,6 +1622,30 @@ mod tests {
             fy: camera.fy,
             cx: camera.cx,
             cy: camera.cy,
+        }
+    }
+
+    #[test]
+    fn multiple_references_correct_drift_but_do_not_move_a_flat_wall() {
+        for corners in [true, false] {
+            let mut volume = Fusion::new(12.);
+            for x in [-0.09, 0.09] {
+                let pose = Pose::translation(x, 0., 0.);
+                let maps = Fusion::tracking_maps(&scene(pose, corners), 500, 4000).unwrap();
+                volume.keyframes.push_back(Reference { pose, maps });
+            }
+            let maps = Fusion::tracking_maps(&scene(Pose::identity(), corners), 500, 4000).unwrap();
+            let drift = Pose::translation(0.004, -0.004, 0.006);
+            let corrected = volume.refine_alignment(&maps, drift);
+            if corners {
+                let corrected = corrected.expect("two independent corner views");
+                assert!(
+                    corrected.translation.vector.norm() < drift.translation.vector.norm() * 0.5
+                );
+                assert!(corrected.rotation.angle() < 0.002);
+            } else {
+                assert!(corrected.is_none());
+            }
         }
     }
 
