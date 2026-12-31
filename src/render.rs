@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, Weak};
 mod capture;
 #[cfg(windows)]
 pub use capture::compare;
-pub use capture::slideshow;
+pub use capture::{photographic, slideshow};
 pub(crate) mod normals;
+mod projectors;
 pub(crate) mod room;
 mod shadow;
 
@@ -49,6 +50,7 @@ pub struct Renderer {
     shadow_unavailable: bool,
     ibo: glow::Buffer,
     gaps_ibo: glow::Buffer,
+    sources: projectors::Cache,
     rgbd: [glow::Texture; 4],
     observation: Weak<crate::Frame>,
     photo_pixels: Weak<Vec<[u8; 3]>>,
@@ -97,6 +99,7 @@ impl Renderer {
             shadow_unavailable: false,
             ibo,
             gaps_ibo,
+            sources: projectors::Cache::new(gl)?,
             rgbd: [
                 gl.create_texture()?,
                 gl.create_texture()?,
@@ -120,6 +123,7 @@ impl Renderer {
         }
         gl.delete_buffer(self.ibo);
         gl.delete_buffer(self.gaps_ibo);
+        self.sources.destroy(gl);
         for texture in self.rgbd {
             gl.delete_texture(texture);
         }
@@ -137,7 +141,9 @@ pub(crate) fn bounds(m: &Model) -> [Vec3; 2] {
 pub(crate) type Shading = Arc<Vec<[i8; 4]>>;
 #[derive(Clone)]
 pub struct Scene {
+    pub sources: Option<projectors::Photos>,
     pub shaded: Option<Shading>,
+    pub clip_up: Vec3,
     pub clip_y: f32,
     pub overlay: bool,
     pub detail: bool,
@@ -210,6 +216,18 @@ impl Scene {
         let loc = |n: &str| gl.get_uniform_location(program, n);
         let overlay = loc("gap_overlay");
         gl.uniform_1_f32(loc("clip_y").as_ref(), self.clip_y);
+        gl.uniform_3_f32(
+            loc("clip_up").as_ref(),
+            self.clip_up.x,
+            self.clip_up.y,
+            self.clip_up.z,
+        );
+        gl.uniform_1_i32(loc("enhance_detail").as_ref(), i32::from(self.detail));
+        let layers = r.sources.bind(
+            gl,
+            program,
+            self.sources.as_ref().filter(|_| matches!(self.mode, 0 | 5)),
+        );
         let projection = self.photo.as_ref().filter(|p| {
             matches!(self.mode, 0 | 5)
                 && p.observation.depth.len() == 640 * 480
@@ -226,7 +244,6 @@ impl Scene {
             let combined = p.pixels.len() == crate::burst::SIZE.iter().product::<usize>();
             let hd = f.color_uv.len() == 640 * 480
                 && (combined || crate::photos::hd_height(p.pixels.len()).is_some());
-            gl.uniform_1_i32(loc("enhance_detail").as_ref(), i32::from(self.detail));
             gl.uniform_1_i32(loc("native_hd").as_ref(), i32::from(hd));
             gl.uniform_1_i32(loc("camera_uv").as_ref(), 2);
             gl.uniform_1_i32(loc("camera_original").as_ref(), 3);
@@ -419,6 +436,9 @@ impl Scene {
             gl.bind_texture(glow::TEXTURE_2D, previous_depth);
             gl.active_texture(previous_unit);
         }
+        if let Some(previous) = layers {
+            projectors::Cache::restore(gl, previous);
+        }
         projection.is_some()
     }
 }
@@ -540,15 +560,22 @@ pub fn project(mat: Mat4, rect: Rect, v: Vec3) -> (Pos2, f32) {
         q.z,
     )
 }
-pub fn pick(model: &Model, mat: Mat4, rect: Rect, mouse: Pos2, clip_y: f32) -> Option<Vec3> {
+pub fn pick(
+    model: &Model,
+    mat: Mat4,
+    rect: Rect,
+    mouse: Pos2,
+    clip_y: f32,
+    up: Vec3,
+) -> Option<Vec3> {
     if mat.row(3).truncate().length_squared() > 0.1 {
-        return room::perspective_pick(model, mat, rect, mouse, clip_y);
+        return room::perspective_pick(model, mat, rect, mouse, clip_y, up);
     }
     let mut best = f32::INFINITY;
     let mut hit = None;
     for v in &model.vertices {
         let world = Vec3::from(v.position);
-        if world.y > clip_y {
+        if world.dot(up) > clip_y {
             continue;
         }
         let (p, z) = project(mat, rect, world);

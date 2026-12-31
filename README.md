@@ -1,18 +1,76 @@
-![Kinectic — 3D scanning for Kinect v1](docs/kinectic.png)
+![Kinectic • 3D scanning with Xbox 360 Kinect](docs/kinectic.png)
 
 <p align="center">
-  <a href="#connect-a-kinect"><strong>Get started</strong></a> &nbsp; · &nbsp;
+  <a href="#connect-your-kinect"><strong>Get started</strong></a> &nbsp; · &nbsp;
   <a href="docs/scanning.md">Scanning guide</a> &nbsp; · &nbsp;
-  <a href="docs/cad.md">CAD</a> &nbsp; · &nbsp;
+  <a href="docs/cad.md">Blender &amp; OpenSCAD</a> &nbsp; · &nbsp;
   <a href="docs/mcp.md">MCP</a> &nbsp; · &nbsp;
   <a href="docs/preservation.md">Preservation</a>
 </p>
 
-**Kinectic** turns a powered Xbox 360 Kinect into a desktop 3D scanner for Windows, macOS and Linux. Walk around a subject, watch the mesh grow, then pick two points to measure a distance or cut a cross-section for modeling.
+**Walk through a room and watch it take shape in 3D.** Kinectic turns your Xbox 360 Kinect into a desktop scanner for Windows, macOS and Linux. Follow a bookshelf around a corner, measure a doorway, or take a full turn in front of the sensor for a solo portrait.
+
+## Connect your Kinect
+
+Plug a **Kinect v1** into its powered USB adapter. Close other apps using the sensor. The viewer needs OpenGL 3.3 or newer.
+
+| Platform | Setup |
+| --- | --- |
+| **Windows x64** | Get the `Kinectic-Windows-x64` artifact from a [successful build](https://github.com/AdamNolle/Kinectic/actions/workflows/native.yml?query=branch%3Amain+is%3Asuccess). Extract both ZIPs and follow [Windows setup](docs/distribution.md). |
+| **macOS** | Install `libusb` with Homebrew. Check the [library paths](docs/freenect.md#macos) and build below. |
+| **Linux** | Install `libusb-1.0-0` on Debian or Ubuntu. Set [USB permissions](docs/freenect.md#linux) and build below. |
+| **WSL2** | Keep USB on Windows and use the [local bridge](docs/freenect.md#wsl2) with matching Windows and Linux builds. |
+
+Open Kinectic. Choose a subject, check the distance guide, then press **Space** to start a handheld scan. Press **Space** again to finish.
+
+<details>
+<summary><strong>Camera and motor setup tips</strong></summary>
+
+Run `kinectic --device-info` to check which USB functions are present. Close the viewer before running the [stream check](docs/freenect.md#check-capture). Xbox One and Azure Kinect use different hardware.
+
+The Windows helper binds WinUSB to the camera. Tilt control has a separate setup. Model 1473 may need the Kinect SDK v1.8 audio firmware again after power loss. See [motor setup](docs/motor.md) and [what to preserve offline](docs/preservation.md).
+
+</details>
+
+## What will you scan first?
+
+| Subject | Start here | Get more detail |
+| --- | --- | --- |
+| **Room** | Face a corner with furniture. Pan slowly with overlapping views. | Revisit gaps from another height. Use **New room** at a doorway. |
+| **Person** | Frame a consenting person from 2.5–3 m away. Keep head and feet visible. | In **Handheld**, walk around them with their torso centered. For **Solo**, follow the steps below. |
+| **Object** | Stand 0.8–1.2 m away with the whole object in view. | Move in a shallow arc. Keep part of the last view visible. |
+| **Close-up** | Center one matte object at 0.8–1.1 m. | Approach slowly. Back up if depth starts disappearing. |
+
+**Scanning yourself?** Choose **Person → Solo**. Set your motor-ready Kinect level at waist height on a stable surface. Clear space for the head, cable and your turn. Click **Start solo scan**. You have 12 seconds to face the sensor. Turn 45° right on two rising tones and hold on the high tone. Kinectic adjusts tilt as needed and saves individual views alongside any [verified reconstruction](docs/scanning.md#solo-body-scan).
+
+**Want clearer color?** Choose **Sharper color** for 1280 × 960 photos. Keep **Fuse between photos** enabled for intermediate depth samples. For quicker movement, **Smooth motion** captures 640 × 480 color at up to 30 fps. Both use 640 × 480 depth. [Keep original sensor samples](docs/scanning.md#keep-the-original-sensor-samples) to rebuild a room later.
+
+## Explore the scan
+
+**See the difference a photo makes.** Choose **Color** and switch **HD texture** on and off. Kinectic checks up to eight original photos against the depth map and projects them onto matching surfaces. Use [Save mesh with HD photos](docs/scanning.md#keep-hd-texture-on-the-mesh) to reopen the textured scan later.
+
+- **Look around.** Drag to orbit. Choose **Inside** to look around from the scanner or **Top** to cut through the ceiling. Press **F** to fit the whole model. [Auto level](docs/scanning.md#find-level) uses walls, floors and ceilings to find vertical.
+- **Check the surface.** Try **Studio** for shadows, **Color** for recorded color or **Clay** to see the shape. Click an edge to inspect the sharpest retained [HD photo](docs/scanning.md#inspect-print-and-surface-shading).
+- **Measure.** Click two points for a distance or slide a horizontal section through the model. Verify critical fits with a physical ruler. [Depth uncertainty increases with distance](https://www.mdpi.com/1424-8220/12/2/1437) and long sweeps can drift.
+- **Share a tour.** Choose **Export → 2D slideshow**. Open `index.html` in a browser. Share the whole folder to keep the images together. For a single still, render the current view at 3840 × 2160 with native rendering or the [optional Windows DLSS bridge](docs/dlss.md).
+
+### Bring it into your workflow
+
+Save a **PLY** to keep vertex colors and reopen the mesh. PLY and OBJ use meters. Import STL as millimeters.
+
+| Goal | Command |
+| --- | --- |
+| [Prepare a Blender and OpenSCAD project](docs/cad.md) | `kinectic --cad part.ply part-CAD` |
+| [Set up a local MCP client](docs/mcp.md) | `kinectic --mcp-config` |
+| Render a browser slideshow of several meshes | `kinectic --slideshow tour room-1.ply room-2.ply` |
+
+The default MCP server reads meshes in **Kinectic Scans**. You can ask an assistant to check open edges or compare cross-sections. Optional recordings in **Kinectic Sessions** can include people and full backgrounds. Review files before sharing them.
+
+## How fast is it?
 
 ![HD geometry throughput rose from 12.0 to 29.5 accepted frames per second](docs/performance.svg)
 
-**2.46× as many geometry frames per second.** The Rust driver can use depth samples that arrive between HD photos. On a stationary Kinect, Kinectic fused **3,095 frames in 105 seconds** while capturing 1280 × 960 color at 11.97 fps. The camera stayed connected throughout that run.
+**29.5 depth frames fused per second** with HD color on the tested Kinect. The Rust driver uses depth samples between photos. The stationary run kept 3,095 frames in 105 seconds while color streamed at 11.97 fps.
 
 <details>
 <summary><strong>See the measurements and repeat the tests</strong></summary>
@@ -31,6 +89,8 @@ The comparison used an Xbox 360 Kinect model 1473, firmware 5.1.4, on Windows 11
 | Five forced stream interruptions | Fresh pairs resumed in **613–856 ms** |
 | GPU viewport on a recorded room | **154 redraws/s** over 10 s of 12-pair/s playback |
 
+A separate replay of **1,864 saved room views** integrated 1,699 across three recordings. The doorway recovery step reduced the longest gap in the hardest recording from 120 frames to 79. On the RTX 5080, orbiting the 9.63-million-triangle composite with three HD photos loaded sustained **160 viewport updates/s** for six seconds. This measures display speed. The sensor and reconstruction run at their own rates.
+
 The 105-second run had zero tracking rejections, decoder overruns or camera restarts. The driver discarded eight incomplete depth frames and three incomplete color frames, including startup. The separate GPU replay fused 109 frames, rejected 10 and opened four sections. A redraw can show the same mesh more than once.
 
 Close the viewer, keep the sensor still and run these checks one at a time. The first three use memory only. For the last command, substitute a local recording with at least 120 paired views.
@@ -44,73 +104,14 @@ kinectic --benchmark-scan "Recording-folder" 1
 
 </details>
 
-## Try it without a camera
-
-![The mesh viewer showing a synthetic fluted vessel, with a color projection controls and measurement tools on the right](docs/review.png)
-
-With [stable Rust](https://rustup.rs/) and Python 3, run these commands from the repository root. Use `python3` if needed.
-
-```sh
-python tools/fixture.py target/vessel.ply
-cargo run --locked --release -- --open target/vessel.ply
-```
-
-Drag to orbit the 240 mm example. Switch to **Wireframe**, enable **Horizontal cross-section** and move the height slider. Press **F** to fit the model.
-
-## Connect a Kinect
-
-Use a **Kinect v1 with its powered USB adapter**. Close other apps using the sensor. The viewer needs OpenGL 3.3 or newer. Xbox One and Azure Kinect sensors use different hardware.
-
-| Platform | Setup |
-| --- | --- |
-| **Windows x64** | Download the `Kinectic-Windows-x64` artifact from a [successful build](https://github.com/AdamNolle/Kinectic/actions/workflows/native.yml?query=branch%3Amain+is%3Asuccess) while available. Extract both ZIPs and follow [Windows setup](docs/distribution.md). |
-| **macOS** | Install `libusb` through Homebrew. See [library paths](docs/freenect.md#macos). |
-| **Linux** | Install `libusb-1.0-0` on Debian or Ubuntu. Check [USB permissions](docs/freenect.md#linux). |
-| **WSL2** | Leave USB on Windows and use the [local bridge](docs/freenect.md#wsl2) with matching Windows and Linux builds. |
-
-Launch Kinectic to open the camera. If it stays unavailable, run `kinectic --device-info` to see which USB functions are present, then close the viewer and [check capture](docs/freenect.md#check-capture).
-
-**Motor tilt** has separate requirements. The Windows helper binds WinUSB to the camera only. Model 1473 may need Microsoft Kinect SDK v1.8 audio firmware again after power loss. See [motor setup](docs/motor.md) and [what you can preserve offline](docs/preservation.md).
-
-## Make your first scan
-
-Pick a subject. **Space** starts a moving scan immediately and finishes it on the next press. For one fixed view, open **Scanning alone · still capture**. The [distance guide](docs/scanning.md) shows when you move closer or farther away.
-
-| Subject | Starting position | How to move |
-| --- | --- | --- |
-| **Room** | Face a corner or furniture. | Pan slowly with overlapping views. Revisit purple boundaries from a new angle. |
-| **Person** | Get consent. Frame the head and feet from 2.5–3 m away. | Walk around the person with their torso centered. Ask them to hold a relaxed pose. |
-| **Object** | Keep the whole object inside the crop at 0.8–1.2 m. | Move around it in a shallow arc. Keep part of the last view visible. |
-| **Close-up** | Center one matte object at 0.8–1.1 m. | Approach gradually. Back up if the depth map starts to go blank. |
-
-**Sharper color** captures 1280 × 960 at about 12 fps on the tested sensor. **Smooth motion** captures 640 × 480 at up to 30 fps. Both use 640 × 480 depth. Leave **Fuse between photos** enabled for extra geometry in HD.
-
-For an offline rebuild, choose **Room → Quality → Sharper color**, then **Recording → Sensor originals**. Kinectic pauses the live preview, records Bayer images, packed depth, timestamps and factory calibration, then builds the room. Allow about 550 MB for 20 seconds. [Keep the original sensor samples](docs/scanning.md#keep-the-original-sensor-samples).
-
-**Inspect small print.** Click an edge on the finished scan to see its sharpest retained HD photo. [Compare the original with a learned 2× crop](docs/scanning.md#inspect-print-and-surface-shading). Use **Studio** to see shadows, **Color** to check the recorded colors and **Clay** to inspect the surface. Native 4K export works without the [optional Windows DLSS bridge](docs/dlss.md).
-
-## Check dimensions before modeling
-
-Place a ruler on the same plane as the feature. Pick two widely spaced marks, open **Set scale from known length** and check the error before applying a correction. Verify a second known length independently. Keep the original PLY.
-
-Use physical measurements for critical fits. [Depth uncertainty increases with distance](https://www.mdpi.com/1424-8220/12/2/1437), and long sweeps can accumulate tracking drift. A small voxel size or a magnified photo cannot guarantee millimeter accuracy.
-
-## Take the scan further
-
-- **Save a mesh.** PLY retains vertex colors and reopens in Kinectic. PLY and OBJ use meters. Import STL as millimeters.
-- **Work in CAD.** Run `kinectic --cad part.ply part-CAD` to create a folder with meshes, measurements, a Blender setup script and an OpenSCAD file. [Open the bundle](docs/cad.md).
-- **Connect an assistant.** Run `kinectic --mcp-config` for a local MCP client. Ask it to check open boundaries or measure up to 12 cross-sections with `section_profile`. [Configure access](docs/mcp.md).
-
-> **Privacy** · The default MCP server can read meshes in **Kinectic Scans**. Opt-in recordings in **Kinectic Sessions** can include full backgrounds, even in Person mode. Kinectic keeps them local and does not train a model automatically.
-
 <details>
 <summary><strong>How reconstruction works</strong></summary>
 
 The [Rust camera driver](src/native) uses libusb to start streams, read factory tables and assemble USB packets. It matches exposures on the device clock, decodes 11-bit disparity and projects color at subpixel coordinates. [OpenKinect](https://github.com/OpenKinect/libfreenect/tree/09a1f098040d00e6070c18174904547ec31d2774) supplies the protocol reference and optional fallback. Windows runs the camera reader in a separate process so a stalled reader can restart while the mesh stays in memory.
 
-The CPU aligns depth frames using point-to-plane tracking and fuses them into a sparse signed-distance volume. The approach draws on [KinectFusion](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/kinectfusion-uist-comp.pdf). The GPU renders the mesh and projects registered color onto visible surfaces. Verified revisits can improve local alignment. There is no global loop closure.
+The CPU aligns depth frames using point-to-plane tracking and fuses them into a sparse signed-distance volume. The approach draws on [KinectFusion](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/kinectfusion-uist-comp.pdf). The GPU renders the mesh and projects registered color onto visible surfaces. Check the fit where two paths meet. Revisits correct local alignment and a full turn can still leave a seam.
 
-If a fast turn breaks tracking, steady the camera. With **Keep sections after fast turns** on, Kinectic saves the previous room section and starts another. In Review, use **Next** to inspect each part or **Top view** to look through the ceiling. Recorded color and depth let you [retry tracking offline](docs/scanning.md#recover-more-of-a-room).
+If a fast turn breaks tracking, steady the camera. With **Keep sections after fast turns** on, Kinectic saves the previous room section and starts another. In Review, use **Next** to inspect each part or **Top** to look through the ceiling. Recorded color and depth let you [retry tracking offline](docs/scanning.md#recover-more-of-a-room).
 
 </details>
 

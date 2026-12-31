@@ -20,6 +20,59 @@ impl Default for Interior {
 }
 
 impl Interior {
+    /// Frame measured surfaces around the scanner. Use the closest sample in
+    /// each angular bin so a nearby obstacle cannot win on vertex count alone.
+    pub fn framed(model: &Model) -> Self {
+        Self::aligned(model, glam::Quat::IDENTITY)
+    }
+    pub fn aligned(model: &Model, r: glam::Quat) -> Self {
+        const WIDTH: usize = 72;
+        const HEIGHT: usize = 28;
+        let mut range = [[f32::INFINITY; WIDTH]; HEIGHT];
+        let units = WIDTH as f32 / std::f32::consts::TAU;
+        for v in model
+            .vertices
+            .iter()
+            .step_by((model.vertices.len() / 65000).max(1))
+        {
+            let p = r * Vec3::from(v.position);
+            let d = p.length();
+            if !(0.08..60.).contains(&d) {
+                continue;
+            }
+            let i = ((p.x.atan2(-p.z) * units).floor() as i32).rem_euclid(WIDTH as i32) as usize;
+            let j = ((p.y / d).asin() * units + HEIGHT as f32 * 0.5).floor() as i32;
+            if (0..HEIGHT as i32).contains(&j) {
+                range[j as usize][i] = range[j as usize][i].min(d);
+            }
+        }
+        let mut best = Self::default();
+        let mut score = 0.;
+        for yaw in -36_i32..36 {
+            for pitch in -6_i32..=6 {
+                let mut value = 0.;
+                for dy in -7_i32..=7 {
+                    for dx in -10_i32..=10 {
+                        let i = (yaw + dx).rem_euclid(WIDTH as i32) as usize;
+                        let j = (pitch + dy + HEIGHT as i32 / 2) as usize;
+                        let d = range[j][i];
+                        if d.is_finite() {
+                            let w = (11 - dx.abs()) * (8 - dy.abs());
+                            value += (d / 2.).clamp(0.05, 1.) * w as f32;
+                        }
+                    }
+                }
+                value *= 1. - (yaw.abs() as f32 * 0.001 + pitch.abs() as f32 * 0.012);
+                if value > score {
+                    score = value;
+                    best.yaw = yaw as f32 / units;
+                    best.pitch = -(pitch as f32) / units;
+                }
+            }
+        }
+        best
+    }
+
     pub fn transform(&self, rect: Rect) -> Mat4 {
         Mat4::perspective_rh_gl(self.fov.to_radians(), rect.aspect_ratio(), 0.04, 60.)
             * Mat4::from_rotation_x(self.pitch)
@@ -62,6 +115,7 @@ pub(super) fn perspective_pick(
     rect: Rect,
     mouse: eframe::egui::Pos2,
     clip_y: f32,
+    up: Vec3,
 ) -> Option<Vec3> {
     let inv = mat.inverse();
     let uv = (mouse - rect.center()) / rect.size();
@@ -91,7 +145,7 @@ pub(super) fn perspective_pick(
         }
         let t = f.dot(q) / det;
         let point = p + t * direction;
-        if t > 0. && t < best && point.y <= clip_y {
+        if t > 0. && t < best && point.dot(up) <= clip_y {
             hit = Some(point);
             best = t;
         }
@@ -126,7 +180,7 @@ mod tests {
         for (yaw, z) in [(0., -2.), (std::f32::consts::PI, 1.)] {
             camera.yaw = yaw;
             let mat = camera.transform(rect);
-            let p = perspective_pick(&model, mat, rect, rect.center(), 1.).unwrap();
+            let p = perspective_pick(&model, mat, rect, rect.center(), 1., Vec3::Y).unwrap();
             assert!((p.z - z).abs() < 1e-4);
             assert!(
                 super::super::project(mat, rect, p)
@@ -134,9 +188,28 @@ mod tests {
                     .distance(rect.center())
                     < 0.1
             );
-            assert!(perspective_pick(&model, mat, rect, rect.center(), -0.5).is_none());
+            assert!(perspective_pick(&model, mat, rect, rect.center(), -0.5, Vec3::Y).is_none());
         }
     }
+    #[test]
+    fn inside_finds_measured_surfaces_to_the_side() {
+        let mut model = Model::default();
+        for i in -10..=10 {
+            for j in -10..=10 {
+                model.vertices.push(Vertex {
+                    position: [2., j as f32 / 9., i as f32 / 9.],
+                    color: [0; 4],
+                });
+            }
+        }
+        let camera = Interior::framed(&model);
+        assert!((camera.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.17);
+        let p = camera
+            .transform(Rect::from_min_size(pos2(0., 0.), vec2(1600., 900.)))
+            .project_point3(Vec3::X * 2.);
+        assert!(p.x.abs() < 0.12 && p.y.abs() < 0.14 && p.z.abs() < 1.);
+    }
+
     #[test]
     fn only_a_wide_sweep_triggers_the_cutaway() {
         let mut m = Model::default();

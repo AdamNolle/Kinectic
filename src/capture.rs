@@ -47,6 +47,7 @@ pub enum Mode {
 pub struct Update {
     pub section: usize,
     pub sections: Vec<std::path::PathBuf>,
+    pub pending_sections: Vec<std::path::PathBuf>,
     pub section_error: Option<String>,
     pub live_color: Option<crate::photos::Photo>,
     pub revisits: usize,
@@ -648,12 +649,26 @@ impl Camera {
                     let refinements = fusion.refinements;
                     let mut m = fusion.model();
                     let paths = room.finish(&mut m);
+                    let abandoned = room.take_discarded();
+                    if let Some(writer) = recorder.lock().unwrap().as_mut() {
+                        for photo in abandoned {
+                            writer.submit_untracked(
+                                photo,
+                                "Scan finished during room handoff.".into(),
+                            );
+                        }
+                    }
                     fusion = Fusion::new(s.voxel);
                     let ok = !m.indices.is_empty();
                     mode = if ok { Mode::Review } else { Mode::Live };
                     *out.lock().unwrap() = Some(Update {
                         section: room.index,
                         live_color: None,
+                        pending_sections: if paths.is_empty() {
+                            room.saved.iter().map(|(_, p)| p.clone()).collect()
+                        } else {
+                            Vec::new()
+                        },
                         sections: paths,
                         section_error: room.error.take(),
                         revisits: returns,
@@ -812,6 +827,7 @@ impl Camera {
                             None
                         }
                         Mode::Fuse => {
+                            let mut held_photo = false;
                             let mut result = if requested_room {
                                 Err("Waiting for overlapping depth in the new room.".into())
                             } else if s.body || s.detail {
@@ -832,11 +848,14 @@ impl Camera {
                                 && result.is_err()
                                 && previous.is_some()
                             {
-                                let switched = if requested_room {
-                                    room.new_room(&mut fusion, &f, s)
-                                } else {
-                                    room.resume(&mut fusion, &f, s)
-                                };
+                                let switched = room.advance(
+                                    &mut fusion,
+                                    &f,
+                                    s,
+                                    requested_room,
+                                    Arc::clone(&raw),
+                                );
+                                held_photo = room.held_photo();
                                 if switched {
                                     if let Some((cancel, _)) = &mesher {
                                         cancel.store(true, Ordering::Release);
@@ -856,6 +875,18 @@ impl Camera {
                             }
                             match result {
                                 Ok(()) => {
+                                    let recovered = room.take_recovered();
+                                    if !recovered.is_empty() {
+                                        rejected -= recovered.len();
+                                        let mut writer = recorder.lock().unwrap();
+                                        for mut photo in recovered {
+                                            good += 1;
+                                            photo.frame = good;
+                                            if let Some(writer) = writer.as_mut() {
+                                                writer.submit_section(photo, room.index);
+                                            }
+                                        }
+                                    }
                                     good += 1;
                                     if auxiliary {
                                         if record_auxiliary.load(Ordering::Relaxed) {
@@ -876,6 +907,19 @@ impl Camera {
                                         }
                                     } else {
                                         room.tracked();
+                                        let abandoned = room.take_discarded();
+                                        if !abandoned.is_empty() {
+                                            if let Some(writer) = recorder.lock().unwrap().as_mut()
+                                            {
+                                                for photo in abandoned {
+                                                    writer.submit_untracked(
+                                                        photo,
+                                                        "Tracking returned to the previous room."
+                                                            .into(),
+                                                    );
+                                                }
+                                            }
+                                        }
                                         let frame = Arc::new(f);
                                         if !s.body && !s.detail {
                                             previous =
@@ -958,7 +1002,17 @@ impl Camera {
                                         up: [0., 1., 0.],
                                     };
                                     if let Some(writer) = recorder.lock().unwrap().as_mut() {
-                                        writer.submit_untracked(current.clone(), e.clone());
+                                        for photo in room.take_discarded() {
+                                            writer.submit_untracked(
+                                                photo,
+                                                "The new room did not hold tracking.".into(),
+                                            );
+                                        }
+                                        if !held_photo {
+                                            writer.submit_untracked(current.clone(), e.clone());
+                                        }
+                                    } else {
+                                        room.take_discarded();
                                     }
                                     if interactive {
                                         live_color = Some(current);
@@ -1027,6 +1081,7 @@ impl Camera {
                     section: room.index,
                     live_color,
                     sections: Vec::new(),
+                    pending_sections: Vec::new(),
                     section_error: room.error.clone(),
                     revisits: fusion.revisits,
                     refinements: fusion.refinements,

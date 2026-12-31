@@ -57,7 +57,7 @@ fn views(model: &Model, rect: egui::Rect) -> Vec<View> {
         let mut cut_bounds = bounds;
         cut_bounds[1].y = height;
         result.push(orbit(yaw, 1.0, cut_bounds, height, 5, "Horizontal cutaway"));
-        let inside = room::Interior::default().transform(rect);
+        let inside = room::Interior::framed(model).transform(rect);
         if has_sensor_view(model, inside) {
             result.push(View {
                 label: "From the scanner",
@@ -110,14 +110,31 @@ fn render(
             .ok_or("Choose a mesh file for each slideshow input.")?
             .to_string_lossy()
             .into_owned();
+        let mut model = model;
+        let folder = source.with_extension("ply.photos");
+        let mut sources = if folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            Some(crate::photo_set::load(&model, &folder, 1)?)
+        } else {
+            None
+        };
+        if let Some(m) = crate::level::estimate(&model) {
+            let r = glam::Quat::from_rotation_arc(m.up, Vec3::Y);
+            crate::upright::rotate(&mut model, r);
+            if let Some(p) = &mut sources {
+                crate::upright::rotate_photos(p, r);
+            }
+        }
+        let sources = sources.map(Arc::new);
         let model = Arc::new(model);
         for view in views(&model, rect) {
             let file = format!("{:04}.png", slides.len() + 1);
             let scene = Scene {
                 model: Arc::clone(&model),
+                sources: sources.clone(),
                 shaded: None,
                 id: index as u64,
                 clip_y: view.clip_y,
+                clip_up: Vec3::Y,
                 overlay: false,
                 detail: false,
                 photo: None,
@@ -361,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn room_adds_a_cutaway_and_an_interior_only_when_the_sensor_sees_the_surface() {
+    fn room_cutaway_and_interior_follow_measured_surfaces_in_either_direction() {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920., 1080.));
         let mut model = room_model();
         let room = views(&model, rect);
@@ -376,7 +393,7 @@ mod tests {
         }
         let away = views(&model, rect);
         assert!(away.iter().any(|view| view.label == "Horizontal cutaway"));
-        assert!(!away.iter().any(|view| view.label == "From the scanner"));
+        assert!(away.iter().any(|view| view.label == "From the scanner"));
     }
 
     #[test]

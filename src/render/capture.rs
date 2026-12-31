@@ -1,4 +1,8 @@
+#[cfg(test)]
+mod chart;
+mod photographic;
 mod slides;
+pub use photographic::photographic;
 #[cfg(windows)]
 mod temporal;
 use super::{egui, egui_glow, glow, Arc, HasContext, Mutex, Renderer, Scene};

@@ -106,10 +106,12 @@ fn run(gl: &glow::Context, source: &Path, folder: &Path) -> Result<(), String> {
     let mut orbit = Orbit::default();
     orbit.fit_scan(bounds, rect.aspect_ratio());
     let scene = Scene {
+        sources: None,
         shaded: None,
         model: Arc::new(model),
         id: 1,
         clip_y: f32::MAX,
+        clip_up: Vec3::Y,
         overlay: false,
         detail: true,
         photo: None,

@@ -16,6 +16,7 @@ impl App {
         let mut paths = self.scan_set.clone();
         let i = self.scan_index;
         let model = self.model.clone();
+        let photos = self.photos.active();
         let (tx, rx) = mpsc::channel();
         self.writing = Some(rx);
         self.notice = "Rendering 2D views…".into();
@@ -25,6 +26,9 @@ impl App {
                 let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let current = tmp.path().join("Current scan.ply");
                 export::save_new(&current, &model).map_err(|e| e.to_string())?;
+                if let Some(photos) = photos {
+                    crate::photo_set::save(&current.with_extension("ply.photos"), &photos)?;
+                }
                 if i < paths.len() {
                     paths[i] = current;
                 } else {

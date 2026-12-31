@@ -1,5 +1,5 @@
 use crate::pixels::*;
-use crate::render::bounds;
+
 use crate::studio;
 use crate::{
     body,
@@ -22,6 +22,8 @@ use std::{
 type CaptureAction = (&'static str, Mode);
 type SoloFit = std::thread::JoinHandle<Result<(Vec<PathBuf>, String), String>>;
 
+mod leveling;
+mod projection;
 mod range;
 mod slides;
 
@@ -292,6 +294,7 @@ struct App {
     record_views: bool,
     record_depth: bool,
     split_room: bool,
+    pending_sections: Vec<PathBuf>,
     room_index: usize,
     room_error: Option<String>,
     png: Option<PngExport>,
@@ -306,6 +309,7 @@ struct App {
     recovered: Vec<PathBuf>,
 
     recent: Option<crate::photos::Photo>,
+    photos: projection::Layer,
     originals: Vec<crate::photos::Photo>,
     selected_photo: usize,
     review_photo: Option<TextureHandle>,
@@ -339,6 +343,7 @@ struct App {
     review_page: usize,
     capture_page: usize,
     room_view: usize,
+    level: leveling::Level,
     inside: render::room::Interior,
     person_mode: usize,
     solo_clear: bool,
@@ -384,6 +389,8 @@ struct App {
     timer: Option<(Instant, Mode)>,
     delay: bool,
     reference: f32,
+    saving_project: Option<(u64, PathBuf)>,
+    close_after_solo: bool,
     closing: bool,
     close_after_recording: bool,
     confirm: bool,
@@ -439,6 +446,7 @@ impl App {
             record_views: false,
             record_depth: true,
             split_room: true,
+            pending_sections: Vec::new(),
             room_index: 0,
             room_error: None,
             png: None,
@@ -452,6 +460,7 @@ impl App {
             recovery: None,
             recovered: Vec::new(),
             recent: None,
+            photos: Default::default(),
             originals: vec![],
             selected_photo: 0,
             review_photo: None,
@@ -489,6 +498,7 @@ impl App {
             review_page: 0,
             capture_page: 0,
             room_view: 0,
+            level: Default::default(),
             inside: Default::default(),
             person_mode: 0,
             solo_clear: false,
@@ -534,6 +544,8 @@ impl App {
             timer: None,
             delay: false,
             reference: 100.,
+            saving_project: None,
+            close_after_solo: false,
             closing: false,
             close_after_recording: false,
             confirm: false,
@@ -633,6 +645,10 @@ impl App {
             self.shown = 0;
             self.distance = Default::default();
             self.print_preview = None;
+            self.level = Default::default();
+            self.photos = Default::default();
+            self.photos.reset_live(m == Mode::Fuse && self.hd);
+            self.pending_sections.clear();
             self.room_index = 0;
             self.capture_page = 0;
             self.inside = Default::default();
@@ -742,7 +758,12 @@ impl App {
         self.command(Mode::Live);
     }
     fn view_selector(&mut self, ui: &mut Ui) {
-        if segments(ui, &mut self.room_view, &["Orbit", "Inside", "Top"]) {
+        let camera_label = if (self.bounds[1] - self.bounds[0]).max_element() > 2. {
+            "Inside"
+        } else {
+            "Sensor"
+        };
+        if segments(ui, &mut self.room_view, &["Orbit", camera_label, "Top"]) {
             self.auto_angle = false;
             self.follow = true;
             self.clip = false;
@@ -750,7 +771,8 @@ impl App {
             self.focus_uv = None;
             match self.room_view {
                 1 => {
-                    self.inside = Default::default();
+                    self.inside =
+                        render::room::Interior::aligned(&self.model, self.display_rotation());
                 }
                 2 => {
                     self.clip_height = render::room::cut_height(self.bounds);
@@ -762,6 +784,14 @@ impl App {
             }
         }
         if self.room_view == 1 {
+            ui.columns(2, |cols| {
+                if action(&mut cols[0], "Look left", false) {
+                    self.inside.yaw -= std::f32::consts::FRAC_PI_3;
+                }
+                if action(&mut cols[1], "Look right", false) {
+                    self.inside.yaw += std::f32::consts::FRAC_PI_3;
+                }
+            });
             note(
                 ui,
                 "Drag to look around. Scroll to zoom. Double-click to reset.",
@@ -803,7 +833,9 @@ impl App {
         self.generation += 1;
         self.shaded = None;
         self.model = Arc::new(m);
-        self.bounds = bounds(&self.model);
+        self.prepare_photos();
+        self.level.review(&self.model);
+        self.bounds = crate::upright::extents(&self.model, self.display_rotation());
         self.clip = false;
         self.clip_height = self.bounds[0].y + (self.bounds[1].y - self.bounds[0].y) * 0.60;
         self.orbit
@@ -825,10 +857,11 @@ impl App {
         self.section = None;
         self.show_section = self.settings.body;
         if self.show_section {
-            self.section = body::section(&self.model, self.fraction)
+            self.section = self.horizontal_section()
         }
     }
     fn poll(&mut self, ctx: &Context) {
+        self.poll_photos(ctx);
         if self.mode == Mode::Live && self.recording.is_some() {
             self.finish_recording();
         }
@@ -871,6 +904,10 @@ impl App {
             }
             let current_section = c.section.load(std::sync::atomic::Ordering::Acquire);
             if self.mode == Mode::Fuse && self.room_index != current_section {
+                self.level = Default::default();
+                self.photos
+                    .retain_section(self.room_index + 1, &self.originals);
+                self.photos.reset_live(self.photos.enabled);
                 self.room_index = current_section;
                 self.circuit = Default::default();
                 self.support = Default::default();
@@ -925,6 +962,9 @@ impl App {
                         self.lost = 0;
                     }
                     p.retain(&mut self.originals);
+                    if self.mode == Mode::Fuse {
+                        self.photos.refresh_live(&self.originals, self.good);
+                    }
                 }
             }
             if self.mode == Mode::Fuse {
@@ -932,7 +972,10 @@ impl App {
                 if let Some(part) =
                     part.filter(|m| m.sequence == self.sequence && m.section == self.room_index)
                 {
-                    self.bounds = part.bounds;
+                    if self.profile == 1 {
+                        self.level.observe(&part.model, true);
+                    }
+                    self.bounds = self.level.frame(part.bounds);
                     self.shaded = part.shaded;
                     if self.profile == 1 {
                         self.clip_height = render::room::cut_height(self.bounds);
@@ -1021,10 +1064,17 @@ impl App {
                     self.notice = u.message.clone();
                 }
                 self.room_error = u.section_error;
+                if !u.pending_sections.is_empty() {
+                    self.pending_sections = u.pending_sections;
+                    self.path = None;
+                    self.notice=format!("{} earlier sections are saved. Save this section as a new PLY to compare them.",self.pending_sections.len());
+                }
                 if u.mode == Mode::Review && !u.sections.is_empty() {
                     self.path = u.sections.first().cloned();
                     self.scan_set = u.sections;
                     self.scan_index = 0;
+                    self.photos
+                        .retain_section(self.room_index + 1, &self.originals);
                     self.originals.clear();
                     self.notice = format!(
                         "{} separate meshes saved in Kinectic Sessions. Largest first.",
@@ -1053,6 +1103,9 @@ impl App {
                     if self.mode == Mode::Review {
                         self.review(m)
                     } else {
+                        if self.profile == 1 && self.mode == Mode::Live {
+                            self.level.observe(&m, false);
+                        }
                         self.shaded = None;
                         self.model = Arc::new(m);
                         self.generation += 1;
@@ -1147,6 +1200,11 @@ impl App {
             match rx.try_recv() {
                 Ok(result) => {
                     let close = std::mem::take(&mut self.close_after_recording) && result.is_ok();
+                    if let Some((generation, path)) = self.saving_project.take() {
+                        if result.is_ok() && generation == self.generation {
+                            self.saved_ply(path);
+                        }
+                    }
                     self.notice = result.unwrap_or_else(|e| e);
                     self.writing = None;
                     if close {
@@ -1155,6 +1213,7 @@ impl App {
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.saving_project = None;
                     self.notice = "Photo export ended unexpectedly. Please retry.".into();
                     self.writing = None;
                     self.close_after_recording = false;
@@ -1167,11 +1226,28 @@ impl App {
         use std::sync::atomic::Ordering;
         let closing = ctx.input(|i| i.viewport().close_requested());
         if closing {
+            self.close_after_solo = true;
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         ctx.request_repaint_after(Duration::from_millis(80));
         if self.solo.as_ref().is_some_and(|t| t.worker.is_finished()) {
             let t = self.solo.take().unwrap();
+            if self.close_after_solo {
+                let outcome = t.worker.join();
+                if let Ok(Err(message)) = outcome {
+                    if message.to_lowercase().contains("tilt")
+                        || message.to_lowercase().contains("motor")
+                        || message.contains("Could not confirm return")
+                    {
+                        self.close_after_solo = false;
+                        self.error = message;
+                        return;
+                    }
+                }
+                self.close_after_solo = false;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
             match t
                 .worker
                 .join()
@@ -1192,6 +1268,10 @@ impl App {
             let result = self.solo_fit.take().unwrap().join().unwrap_or_else(|_| {
                 Err("Body alignment stopped. Check Kinectic Sessions for saved views.".into())
             });
+            if std::mem::take(&mut self.close_after_solo) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
             match result {
                 Ok((paths, message)) if !paths.is_empty() => {
                     self.open_set(paths, 0);
@@ -1254,7 +1334,7 @@ impl App {
         if let Some(cam) = &self.cam {
             if let Some(reason) = cam.recovering.lock().unwrap().as_ref() {
                 ui.colored_label(LILAC, reason);
-                if self.mode == Mode::Fuse && self.good > 0 {
+                if self.mode == Mode::Fuse && (self.good > 0 || self.room_index > 0) {
                     note(ui, "Finish scan keeps the geometry already tracked.");
                 }
             }
@@ -1296,14 +1376,17 @@ impl App {
                 note(ui,"Check power and close other camera apps. On Windows, run Set up camera.cmd if needed.");
                 self.motor_panel(ui);
             }
-            if self.mode == Mode::Fuse && self.good > 0 && action(ui, "Finish partial scan", true) {
+            if self.mode == Mode::Fuse
+                && (self.good > 0 || self.room_index > 0)
+                && action(ui, "Finish partial scan", true)
+            {
                 self.command(Mode::Finish)
             }
             if self.mode == Mode::Finish {
                 ui.spinner();
                 return;
             }
-            if self.mode == Mode::Fuse && self.good > 0 {
+            if self.mode == Mode::Fuse && (self.good > 0 || self.room_index > 0) {
                 note(
                     ui,
                     "Finish the partial scan before reconnecting to preserve the mesh.",
@@ -1400,11 +1483,11 @@ impl App {
                 if let Some(cam) = &self.cam {
                     let pending = cam.new_room.load(std::sync::atomic::Ordering::Acquire);
                     if ui
-                        .add_enabled_ui(!pending && !self.paused && self.good > 0, |ui| {
+                        .add_enabled_ui(pending || (!self.paused && self.good > 0), |ui| {
                             action(
                                 ui,
                                 if pending {
-                                    "Looking for a stable view…"
+                                    "Cancel room change"
                                 } else {
                                     "New room"
                                 },
@@ -1413,8 +1496,12 @@ impl App {
                         })
                         .inner
                     {
-                        cam.new_room
-                            .store(true, std::sync::atomic::Ordering::Release);
+                        let _ = cam.new_room.compare_exchange(
+                            pending,
+                            !pending,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        );
                     }
                 }
             }
@@ -1424,6 +1511,7 @@ impl App {
                 }
                 if self.profile == 1 && self.shown > 0 {
                     self.view_selector(ui);
+                    self.level_control(ui);
                 }
                 if self.paused {
                     note(ui, "Match the last camera angle before resuming.")
@@ -1484,6 +1572,10 @@ impl App {
                         }
                     }
                     if self.hd {
+                        ui.checkbox(
+                            &mut self.photos.enabled,
+                            "Keep HD textures on earlier surfaces",
+                        );
                         detail_toggle(ui, &mut self.enhance_detail);
                     }
                     if self.hd {
@@ -1926,6 +2018,17 @@ impl App {
         }
         t
     }
+    fn saved_ply(&mut self, path: PathBuf) {
+        if !self.pending_sections.is_empty() {
+            self.scan_set = std::mem::take(&mut self.pending_sections);
+            self.scan_index = self.scan_set.len();
+            self.scan_set.push(path.clone());
+            self.room_error = None;
+        } else if let Some(slot) = self.scan_set.get_mut(self.scan_index) {
+            *slot = path.clone();
+        }
+        self.path = Some(path);
+    }
     fn save(&mut self, ext: &str) {
         let default = scan_dir();
         let dialog = rfd::FileDialog::new()
@@ -1936,14 +2039,17 @@ impl App {
             if path.extension().is_none() {
                 path.set_extension(ext);
             }
-            match export::save(&path, &self.model) {
+            match export::save(
+                &path,
+                &crate::upright::oriented(&self.model, self.display_rotation()),
+            ) {
                 Ok(()) => {
                     self.notice = format!("Saved {}", path.display());
                     if path
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("ply"))
                     {
-                        self.path = Some(path)
+                        self.saved_ply(path);
                     }
                 }
                 Err(e) => self.notice = e.to_string(),
@@ -1954,6 +2060,10 @@ impl App {
         let Some(path) = paths.get(index) else { return };
         match export::load(path) {
             Ok(m) if !m.vertices.is_empty() => {
+                self.source_views = self
+                    .source_views
+                    .as_ref()
+                    .and_then(|b| crate::recording::Browser::new(b.folder()).ok());
                 self.path = Some(path.clone());
                 self.scan_set = paths;
                 self.scan_index = index;
@@ -1964,9 +2074,7 @@ impl App {
                 let cross_section = self.show_section;
                 self.review(m);
                 self.show_section = cross_section;
-                self.section = cross_section
-                    .then(|| body::section(&self.model, self.fraction))
-                    .flatten();
+                self.section = cross_section.then(|| self.horizontal_section()).flatten();
             }
             Ok(_) => self.notice = "Empty mesh".into(),
             Err(e) => self.notice = e.to_string(),
@@ -1997,11 +2105,17 @@ impl App {
             }
         }
         if self.review_page == 2 {
+            self.photo_controls(ui);
             if let Some(browser) = self.source_views.as_mut() {
-                browser.panel(ui);
+                browser.panel(ui, self.photo_scale == 1., self.photos.section);
                 if let Some(result) = browser.projected(ui) {
                     match result {
+                        Ok(_) if self.photo_scale != 1. => {
+                            self.notice =
+                                "Reopen the original scale before projecting photos.".into()
+                        }
                         Ok(photo) => {
+                            self.photos.enabled = false;
                             self.material = 0;
                             self.notice = if photo.observation.color_uv.is_empty() {
                                 "Showing aligned color. HD registration unavailable.".into()
@@ -2078,7 +2192,7 @@ impl App {
         if self.scan_set.len() > 1 {
             let i = self.scan_index;
             let count = self.scan_set.len();
-            ui.add_enabled_ui(self.path.is_some(), |ui| {
+            ui.add_enabled_ui(self.path.is_some() && self.writing.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     if ui.add_enabled(i > 0, Button::new("Previous")).clicked() {
                         self.open_set(self.scan_set.clone(), i - 1);
@@ -2095,8 +2209,10 @@ impl App {
             rule(ui);
         }
         if self.review_page == 0 {
+            self.photo_switch(ui);
             let dims = (self.bounds[1] - self.bounds[0]) * 1000.;
             self.view_selector(ui);
+            self.level_control(ui);
 
             ui.checkbox(&mut self.clip, "Cut away above height");
             if self.clip {
@@ -2161,7 +2277,7 @@ impl App {
             });
             match self.points.len() {
                 2 => {
-                    let delta = (self.points[1] - self.points[0]) * 1000.;
+                    let delta = self.display_rotation() * (self.points[1] - self.points[0]) * 1000.;
                     ui.label(
                         RichText::new(format!("{:.1} mm", delta.length()))
                             .size(23.)
@@ -2192,7 +2308,7 @@ impl App {
                             .add_enabled((0.5..=2.0).contains(&factor), Button::new("Apply scale"))
                             .clicked()
                         {
-                            self.recent=None;
+                            self.recent=None; self.photos=Default::default();
                             self.photo_scale *= factor;
                             for v in &mut Arc::make_mut(&mut self.model).vertices {
                                 for x in &mut v.position {
@@ -2204,11 +2320,11 @@ impl App {
                             }
                             self.generation += 1;
                             if let Some(&point)=self.points.last(){self.surface_hint=crate::material::inspect(&self.model,point);}
-                            self.bounds = bounds(&self.model);
+                            self.bounds=crate::upright::extents(&self.model,self.display_rotation());self.clip_height*=factor;
                             self.orbit.center *= factor;
                             self.orbit.scale /= factor;
                             if self.show_section {
-                                self.section = body::section(&self.model, self.fraction)
+                                self.section = self.horizontal_section()
                             }
                             self.path = None;
                             self.notice = format!(
@@ -2308,7 +2424,7 @@ impl App {
                 if slide.dragged() {
                     self.section = None;
                 } else if changed || slide.drag_stopped() || slide.changed() {
-                    self.section = body::section(&self.model, self.fraction)
+                    self.section = self.horizontal_section()
                 }
                 if slide.dragged() {
                     note(ui, "Release to measure this section.");
@@ -2356,7 +2472,7 @@ impl App {
                         self.review_photo = None;
                     }
                     let sample = &self.originals[self.selected_photo];
-                    if ui.add_enabled(self.photo_scale == 1., Button::new("Project on mesh")).clicked(){ self.recent=Some(sample.clone());self.material=0;}
+                    if ui.add_enabled(self.photo_scale == 1., Button::new("Project on mesh")).clicked(){ self.photos.enabled=false; self.recent=Some(sample.clone());self.material=0;}
                     let size = crate::photos::size(&sample.pixels);
                     let texture = self.review_photo.get_or_insert_with(|| {
                         ui.ctx().load_texture(
@@ -2415,8 +2531,17 @@ impl App {
                     "Triangles in millimeters. Check for holes before printing.",
                 ][self.format],
             );
-            if action(ui, "Save mesh…", true) {
+            if self.writing.is_none() && action(ui, "Save mesh…", true) {
                 self.save(ext)
+            }
+            if self.photos.ready() && self.writing.is_none() {
+                if action(ui, "Save mesh with HD photos…", false) {
+                    self.save_photo_project();
+                }
+                note(
+                    ui,
+                    "Includes original camera images with backgrounds. Save privately.",
+                );
             }
             if self.writing.is_some() {
                 ui.spinner();
@@ -2495,7 +2620,7 @@ impl App {
         let inside = self.room_view == 1;
         if response.double_clicked() {
             if inside {
-                self.inside = Default::default();
+                self.inside = render::room::Interior::aligned(&self.model, self.display_rotation());
             } else {
                 self.fit();
             }
@@ -2538,16 +2663,17 @@ impl App {
                 }
             }
         }
-        let mat = if inside {
+        let rotation = self.display_rotation();
+        let clip_up = rotation.conjugate() * Vec3::Y;
+        let mat = (if inside {
             self.inside.transform(rect)
         } else {
             self.orbit.transform(rect)
-        };
+        }) * glam::Mat4::from_quat(rotation);
         let patch = self.surface.as_ref().filter(|v| {
             self.mode == Mode::Fuse
                 && self.show_live
                 && !self.paused
-                && !self.clip
                 && ((v.photo.frame > self.shown && self.lost == 0)
                     || (v.photo.frame == 0 && self.lost >= 2 && self.model.vertices.is_empty()))
         });
@@ -2560,7 +2686,9 @@ impl App {
                 f32::MAX
             };
             let scene = || render::Scene {
+                sources: self.photos.active(),
                 shaded: self.shaded.clone(),
+                clip_up,
                 clip_y,
                 overlay: false,
                 detail: self.enhance_detail,
@@ -2596,7 +2724,7 @@ impl App {
             if review && response.clicked() {
                 if let Some(hit) = response
                     .interact_pointer_pos()
-                    .and_then(|p| render::pick(&self.model, mat, rect, p, clip_y))
+                    .and_then(|p| render::pick(&self.model, mat, rect, p, clip_y, clip_up))
                 {
                     if self.points.len() == 2 {
                         self.points.clear()
@@ -2624,6 +2752,7 @@ impl App {
                                 TextureOptions::LINEAR,
                             ));
                             if matches!(self.material, 0 | 5) && self.photo_scale == 1. {
+                                self.photos.enabled = false;
                                 self.recent = Some(photo.clone());
                             }
                         }
@@ -2632,7 +2761,7 @@ impl App {
             }
             let screen = |v| render::project(mat, rect, v).0;
             let visible = |v: Vec3| {
-                v.y <= clip_y
+                v.dot(clip_up) <= clip_y
                     && (!inside || {
                         let q = mat * v.extend(1.);
                         q.w > 0. && q.z.abs() <= q.w
@@ -2682,14 +2811,23 @@ impl App {
                 )
                 .inverse()
             };
+            let axis = glam::Mat4::look_to_rh(Vec3::ZERO, photo.forward.into(), photo.up.into())
+                .transform_vector3(clip_up);
+            let local_clip = if self.clip && !detached {
+                self.clip_height - clip_up.dot(photo.position.into())
+            } else {
+                f32::MAX
+            };
             photo.position = [0.; 3];
             photo.forward = [0., 0., -1.];
             photo.up = [0., 1., 0.];
             render::Scene {
+                sources: None,
                 shaded: None,
                 overlay: base,
                 detail: self.enhance_detail,
-                clip_y: f32::MAX,
+                clip_y: local_clip,
+                clip_up: axis,
                 photo: Some(photo),
                 gaps: None,
                 model: surface.model.clone(),
@@ -2762,6 +2900,20 @@ impl App {
                 };
                 painter.rect_filled(frame.expand(2.), 0, border);
                 texture(&painter, frame, photo);
+                if self.profile == 1
+                    && (self.mode == Mode::Live
+                        || (self.mode == Mode::Fuse && self.lost == 0 && self.recent.is_some()))
+                {
+                    self.level.camera_guide(
+                        &painter,
+                        frame,
+                        if self.mode == Mode::Fuse {
+                            self.recent.as_ref()
+                        } else {
+                            None
+                        },
+                    );
+                }
                 let full =
                     Rect::from_min_size(frame.right_bottom() - vec2(93., 32.), vec2(87., 26.));
                 painter.rect_filled(full, 4., Color32::from_black_alpha(210));
@@ -3230,6 +3382,7 @@ impl eframe::App for App {
                                 matches!(self.mode, Mode::Live | Mode::Review)
                                     && self.timer.is_none()
                                     && self.recovery.is_none()
+                                    && self.writing.is_none()
                                     && (!review || self.path.is_some()),
                                 Button::new("Library"),
                             )
@@ -3237,7 +3390,10 @@ impl eframe::App for App {
                         {
                             self.library.refresh();
                         }
-                        if review && ui.add(Button::new("+  New scan").fill(ROYAL)).clicked() {
+                        if review
+                            && self.writing.is_none()
+                            && ui.add(Button::new("+  New scan").fill(ROYAL)).clicked()
+                        {
                             self.closing = false;
                             if self.path.is_some() {
                                 self.reset()
@@ -3249,6 +3405,7 @@ impl eframe::App for App {
                             .add_enabled(
                                 matches!(self.mode, Mode::Live | Mode::Review)
                                     && self.recovery.is_none()
+                                    && self.writing.is_none()
                                     && (!review || self.path.is_some()),
                                 Button::new("Open PLY…"),
                             )
@@ -3266,6 +3423,7 @@ impl eframe::App for App {
                                 .pick_files()
                             {
                                 self.source_views = None;
+                                self.photos = Default::default();
                                 self.recovered.clear();
                                 self.finished_folder = None;
                                 self.open_set(paths, 0)
@@ -3414,6 +3572,7 @@ impl eframe::App for App {
         if let Some((path, model)) = self.library.show(ctx) {
             self.scan_set.clear();
             self.source_views = None;
+            self.photos = Default::default();
             self.recovered.clear();
             self.finished_folder = None;
             self.path = Some(path);

@@ -75,6 +75,7 @@ fn decode(folder: &Path, layer: Layer) -> ImageResult {
 }
 
 pub struct Browser {
+    project_section: usize,
     project: Option<Receiver<Result<crate::photos::Photo, String>>>,
     combining: Option<(usize, Receiver<Result<crate::burst::Stack, String>>)>,
     combined: Option<(crate::burst::Stack, TextureHandle)>,
@@ -94,6 +95,7 @@ pub struct Browser {
 impl Browser {
     pub fn new(folder: &Path) -> Result<Self, String> {
         Ok(Self {
+            project_section: 1,
             project: None,
             combining: None,
             combined: None,
@@ -189,7 +191,11 @@ impl Browser {
             ui.label(&self.status);
         });
     }
-    pub fn panel(&mut self, ui: &mut Ui) {
+    pub fn panel(&mut self, ui: &mut Ui, can_project: bool, section: usize) {
+        if self.project_section != section || !can_project {
+            self.project = None;
+            self.project_section = section;
+        }
         if ui
             .button(format!("Browse recording  ·  {} views", self.views.len()))
             .clicked()
@@ -213,14 +219,14 @@ impl Browser {
                         ui.selectable_value(&mut self.layer, layer, label);
                     }
                     ui.checkbox(&mut self.zoom, "Actual pixels");
-                    if ui.add_enabled(self.project.is_none(),Button::new("Project on mesh")).on_hover_text("Use only with the matching mesh. Requires a recorded pose. This changes the view and PNG export only.").clicked(){
+                    if ui.add_enabled(can_project && self.project.is_none(),Button::new("Project on mesh")).on_hover_text("Use only with the matching mesh. Requires a recorded pose. This changes the view and PNG export only.").clicked(){
                         let folder=self.views[self.index].clone();
                         let (tx,rx)=mpsc::channel();
                         self.project=Some(rx);
                         let frame=self.index+1;
                         let detail=self.combined.as_ref().filter(|_|self.layer==Layer::Color && self.show_combined).map(|(stack,_)|stack.pixels.clone());
                         std::thread::spawn(move||{
-                            let _=tx.send(crate::replay::photo(&folder,frame).map(|mut photo|{
+                            let _=tx.send(crate::replay::photo_in_section(&folder,frame,section).map(|mut photo|{
                                 if let Some(pixels)=detail {
                             // Anchor pixel (x,y) maps to (2x,2y) in a stack on the common 959-row crop.
                             let height=crate::photos::size(&photo.pixels)[1];

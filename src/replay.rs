@@ -312,8 +312,26 @@ pub fn hd_pixels(folder: &Path) -> Result<Vec<[u8; 3]>, String> {
     Ok(bytes.as_chunks::<3>().0[..crate::hires::HEIGHT * crate::hires::WIDTH].to_vec())
 }
 
+#[cfg(test)]
 pub fn photo(folder: &Path, index: usize) -> Result<crate::photos::Photo, String> {
-    let (mut frame, pose) = load_view(folder, false)?;
+    read_photo(folder, index, load_view(folder, false)?)
+}
+
+pub(crate) fn photo_in_section(
+    folder: &Path,
+    index: usize,
+    section: usize,
+) -> Result<crate::photos::Photo, String> {
+    let metadata = load_selected_metadata(folder, false, false, false, Some(section))?;
+    let frame = load_observation(folder, metadata.intrinsics, false)?;
+    read_photo(folder, index, (frame, metadata.pose))
+}
+
+fn read_photo(
+    folder: &Path,
+    index: usize,
+    (mut frame, pose): (Frame, Option<Pose>),
+) -> Result<crate::photos::Photo, String> {
     let pose = pose.ok_or("Missing camera pose.")?;
     let path = folder.join("view-01.png");
     let raw = sized_image(
@@ -366,6 +384,16 @@ fn load_metadata(
     depth_only: bool,
     ordered: bool,
 ) -> Result<ViewMetadata, String> {
+    load_selected_metadata(folder, retrack, depth_only, ordered, None)
+}
+
+fn load_selected_metadata(
+    folder: &Path,
+    retrack: bool,
+    depth_only: bool,
+    ordered: bool,
+    wanted_section: Option<usize>,
+) -> Result<ViewMetadata, String> {
     let metadata =
         fs::symlink_metadata(folder).map_err(|error| format!("Read view directory: {error}"))?;
     if !metadata.is_dir() {
@@ -413,7 +441,16 @@ fn load_metadata(
         None
     } else {
         let section = view["room_section"].as_u64();
-        if section.is_some_and(|n| n > 1) {
+        if let Some(wanted) = wanted_section {
+            let actual = if view.get("room_section").is_some() {
+                section
+            } else {
+                Some(1)
+            };
+            if wanted == 0 || actual != Some(wanted as u64) {
+                return Err("This view belongs to a different room section.".into());
+            }
+        } else if section.is_some_and(|n| n > 1) {
             return Err(
                 "This view belongs to a separate room section. Use --recover-sections.".into(),
             );

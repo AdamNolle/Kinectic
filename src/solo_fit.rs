@@ -338,9 +338,16 @@ mod tests {
             })
             .collect();
         let (mesh, directions, views_used) = assemble(&views).unwrap();
-        assert!(directions >= 5, "Only joined {directions} directions");
+        assert_eq!(directions, DIRECTIONS);
         assert_eq!(directions, views_used);
         assert!(mesh.indices.len() > 20_000);
+        let height = mesh
+            .vertices
+            .iter()
+            .fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], vertex| {
+                [low.min(vertex.position[1]), high.max(vertex.position[1])]
+            });
+        assert!((1.61..1.71).contains(&(height[1] - height[0])));
         let mut bad = observation(3, 0., 0.);
         for z in &mut bad.frame.depth {
             if *z > 0 {
@@ -349,7 +356,7 @@ mod tests {
         }
         views[3] = bad;
         let (_, directions, _) = assemble(&views).unwrap();
-        assert!((4..8).contains(&directions));
+        assert_eq!(directions, DIRECTIONS - 1);
     }
 
     #[test]

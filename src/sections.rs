@@ -1,12 +1,14 @@
 //! Keep independent coordinate systems when a pan breaks room tracking.
 use crate::{
-    capture::Settings,
+    capture::{self, Settings},
     export,
     fusion::{Fusion, Model},
+    photos::{Photo, Pixels},
     Frame,
 };
 use glam::Vec3;
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -15,9 +17,13 @@ use std::{
     thread::JoinHandle,
 };
 
-const MIN_ROOM_VIEWS: usize = 8;
-const AUTO_LOSSES: usize = 6;
-const VERIFIED_VIEWS: usize = 4;
+const SHORT_ROOM_VIEWS: usize = 5;
+const AUTO_LOSSES: usize = 3;
+const SHORT_ROOM_LOSSES: usize = 6;
+const VERIFIED_VIEWS: usize = 3;
+const LONG_GAP: usize = 8;
+const FALLBACK_VIEWS: usize = 4;
+const MAX_PENDING_PHOTOS: usize = 12;
 
 struct Staged {
     triangles: usize,
@@ -38,6 +44,9 @@ impl Drop for SaveJob {
 struct Probe {
     fusion: Fusion,
     views: usize,
+    previous: Arc<Frame>,
+    photos: VecDeque<Photo>,
+    fallback: bool,
 }
 
 #[derive(Default)]
@@ -52,6 +61,9 @@ pub struct Room {
     failures: usize,
     probe: Option<Probe>,
     manual: bool,
+    held_photo: bool,
+    recovered: VecDeque<Photo>,
+    discarded: VecDeque<Photo>,
 }
 
 fn section_path(folder: &Path, number: usize) -> PathBuf {
@@ -81,12 +93,12 @@ fn stage(folder: &Path, volume: &Fusion, cancel: &AtomicBool) -> Result<Option<S
     }))
 }
 
-fn enough_depth(frame: &Frame, s: Settings) -> bool {
+fn depth_support(frame: &Frame, s: Settings) -> (bool, bool) {
     if frame.width < 12
         || frame.height < 8
         || frame.width.checked_mul(frame.height) != Some(frame.depth.len())
     {
-        return false;
+        return (false, false);
     }
     let mut quadrants = [0; 4];
     let mut middle = 0;
@@ -101,29 +113,78 @@ fn enough_depth(frame: &Frame, s: Settings) -> bool {
             }
         }
     }
-    quadrants.into_iter().sum::<usize>() >= 38
-        && quadrants.into_iter().filter(|&count| count >= 8).count() >= 3
-        && middle >= 8
+    let broad = quadrants.into_iter().sum::<usize>() >= 28
+        && quadrants.into_iter().filter(|&count| count >= 6).count() >= 3
+        && middle >= 6;
+    if broad {
+        return (true, true);
+    }
+
+    // A doorway can leave most of the valid depth down one side of the
+    // frame. Permit that view after a longer loss, but still require actual
+    // support spread over the image and verified motion in the candidate.
+    let mut tiles = [[0; 8]; 6];
+    for y in (0..frame.height).step_by(12) {
+        for x in (0..frame.width).step_by(12) {
+            let depth = frame.depth[y * frame.width + x];
+            if depth != 0 && (s.near..=s.far).contains(&depth) {
+                tiles[y * tiles.len() / frame.height][x * 8 / frame.width] += 1;
+            }
+        }
+    }
+    let samples = frame.width.div_ceil(12) * frame.height.div_ceil(12);
+    let occupied = tiles
+        .iter()
+        .filter(|row| row.iter().any(|&samples| samples >= 2))
+        .count();
+    let columns = (0..8)
+        .filter(|&column| tiles.iter().map(|row| row[column]).sum::<usize>() >= 4)
+        .count();
+    let total = tiles.into_iter().flatten().sum::<usize>();
+    let partial = total >= samples.div_ceil(11) && occupied >= 3 && columns >= 3;
+    (broad, partial)
 }
 
 impl Probe {
-    fn seed(frame: &Frame, s: Settings) -> Option<Self> {
-        let mut fusion = Fusion::scene_tracker();
+    fn seed(frame: &Frame, s: Settings, fallback: bool) -> Option<Self> {
+        let mut fusion = Fusion::new(s.voxel);
         fusion.integrate(frame, s.near, s.far).ok()?;
-        Some(Self { fusion, views: 1 })
+        Some(Self {
+            fusion,
+            views: 1,
+            previous: Arc::new(frame.clone()),
+            photos: VecDeque::new(),
+            fallback,
+        })
     }
 
     fn follow(&mut self, frame: &Frame, s: Settings) -> bool {
         let from = Vec3::from(self.fusion.position());
         let heading = Vec3::from(self.fusion.orientation());
-        if self.fusion.integrate(frame, s.near, s.far).is_err()
+        if capture::track(&mut self.fusion, Some(&self.previous), frame, s.near, s.far).is_err()
             || from.distance_squared(Vec3::from(self.fusion.position())) > 0.35_f32.powi(2)
             || heading.dot(Vec3::from(self.fusion.orientation())) < 0.93
         {
             return false;
         }
         self.views += 1;
+        self.previous = Arc::new(frame.clone());
         true
+    }
+
+    fn hold(&mut self, pixels: Pixels) -> Option<Photo> {
+        let discarded = (self.photos.len() >= MAX_PENDING_PHOTOS)
+            .then(|| self.photos.pop_front())
+            .flatten();
+        self.photos.push_back(Photo {
+            frame: 0,
+            pixels,
+            observation: Arc::clone(&self.previous),
+            position: self.fusion.position(),
+            forward: self.fusion.orientation(),
+            up: self.fusion.up(),
+        });
+        discarded
     }
 }
 impl Room {
@@ -137,13 +198,19 @@ impl Room {
         self.views += 1;
         self.failures = 0;
         self.manual = false;
-        self.probe = None;
+        self.discard_probe();
         // Another accepted old-room pose invalidates the snapshot in flight.
         self.staged = None;
         if let Some(job) = &self.pending {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.collect();
+    }
+
+    fn discard_probe(&mut self) {
+        if let Some(mut probe) = self.probe.take() {
+            self.discarded.append(&mut probe.photos);
+        }
     }
     fn collect(&mut self) {
         if self
@@ -167,11 +234,30 @@ impl Room {
     }
 
     pub fn resume(&mut self, volume: &mut Fusion, frame: &Frame, s: Settings) -> bool {
-        self.handoff(volume, frame, s, false)
+        self.handoff(volume, frame, s, false, None)
     }
 
-    pub fn new_room(&mut self, volume: &mut Fusion, frame: &Frame, s: Settings) -> bool {
-        self.handoff(volume, frame, s, true)
+    pub fn advance(
+        &mut self,
+        volume: &mut Fusion,
+        frame: &Frame,
+        s: Settings,
+        manual: bool,
+        photo: Pixels,
+    ) -> bool {
+        self.handoff(volume, frame, s, manual, Some(photo))
+    }
+
+    pub fn held_photo(&self) -> bool {
+        self.held_photo
+    }
+
+    pub fn take_recovered(&mut self) -> VecDeque<Photo> {
+        std::mem::take(&mut self.recovered)
+    }
+
+    pub fn take_discarded(&mut self) -> VecDeque<Photo> {
+        std::mem::take(&mut self.discarded)
     }
 
     pub fn saving(&self) -> bool {
@@ -181,7 +267,15 @@ impl Room {
             || self.staged.is_some()
     }
 
-    fn handoff(&mut self, volume: &mut Fusion, frame: &Frame, s: Settings, manual: bool) -> bool {
+    fn handoff(
+        &mut self,
+        volume: &mut Fusion,
+        frame: &Frame,
+        s: Settings,
+        manual: bool,
+        photo: Option<Pixels>,
+    ) -> bool {
+        self.held_photo = false;
         self.collect();
         let Some(folder) = self.folder.clone() else {
             return false;
@@ -189,17 +283,20 @@ impl Room {
         if manual != self.manual {
             self.manual = manual;
             self.failures = 0;
-            self.probe = None;
+            self.discard_probe();
             if manual {
                 self.error = None;
             }
         }
-        if self.error.is_some() || self.views < if manual { 1 } else { MIN_ROOM_VIEWS } {
+        if self.error.is_some() || self.views == 0 {
+            self.discard_probe();
             return false;
         }
         self.failures += 1;
-        if !enough_depth(frame, s) {
-            self.probe = None;
+        let (broad, partial) = depth_support(frame, s);
+        let fallback = !broad && !manual;
+        if !broad && !(fallback && partial && self.failures >= LONG_GAP) {
+            self.discard_probe();
             return false;
         }
         if !self
@@ -207,26 +304,26 @@ impl Room {
             .as_mut()
             .is_some_and(|probe| probe.follow(frame, s))
         {
-            self.probe = Probe::seed(frame, s);
+            self.discard_probe();
+            self.probe = Probe::seed(frame, s, fallback);
         }
-        if (!manual && self.failures < AUTO_LOSSES)
-            || self
-                .probe
-                .as_ref()
-                .is_none_or(|probe| probe.views < VERIFIED_VIEWS)
-        {
+        let Some(probe) = &mut self.probe else {
             return false;
-        }
-        if self.pending.is_some() {
-            return false;
-        }
-        if self.staged.is_none() {
+        };
+        probe.fallback |= fallback;
+        let losses = if self.views < SHORT_ROOM_VIEWS {
+            SHORT_ROOM_LOSSES
+        } else {
+            AUTO_LOSSES
+        };
+        if self.staged.is_none() && self.pending.is_none() && probe.views >= 2 {
             let snapshot = volume.snapshot();
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = Arc::clone(&cancel);
+            let save_folder = folder.clone();
             match std::thread::Builder::new()
                 .name("room-mesh-save".into())
-                .spawn(move || stage(&folder, &snapshot, &stop))
+                .spawn(move || stage(&save_folder, &snapshot, &stop))
             {
                 Ok(thread) => {
                     self.pending = Some(SaveJob {
@@ -238,10 +335,21 @@ impl Room {
                     self.error = Some(format!("Could not start saving the room. {error}"))
                 }
             }
+        }
+        if self.error.is_some() {
+            self.discard_probe();
             return false;
         }
-        let mut next = Fusion::new(s.voxel);
-        if next.integrate(frame, s.near, s.far).is_err() {
+        let required = if probe.fallback {
+            FALLBACK_VIEWS
+        } else {
+            VERIFIED_VIEWS
+        };
+        if probe.views < required || (!manual && self.failures < losses) || self.staged.is_none() {
+            if let Some(pixels) = photo {
+                self.discarded.extend(probe.hold(pixels));
+                self.held_photo = true;
+            }
             return false;
         }
         // Keep the active tracking volume until both the new anchor and the
@@ -250,19 +358,22 @@ impl Room {
         let staged = self.staged.take().unwrap();
         if let Err(error) = staged.mesh.persist_noclobber(&path) {
             self.error = Some(format!("Could not publish {}. {error}", path.display()));
+            self.discard_probe();
             return false;
         }
+        let mut probe = self.probe.take().unwrap();
+        self.recovered.append(&mut probe.photos);
         self.saved.push((staged.triangles, path));
-        *volume = next;
+        *volume = probe.fusion;
         self.index += 1;
-        self.views = 0;
+        self.views = probe.views - 1;
         self.failures = 0;
-        self.probe = None;
         true
     }
     pub fn finish(&mut self, last: &mut Model) -> Vec<PathBuf> {
         self.pending.take();
         self.staged.take();
+        self.discard_probe();
         if self.index == 0 {
             return vec![];
         }
@@ -356,7 +467,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             let finished = if manual {
-                room.new_room(volume, frame, settings)
+                room.handoff(volume, frame, settings, true, None)
             } else {
                 room.resume(volume, frame, settings)
             };
@@ -372,7 +483,7 @@ mod tests {
     fn doorway_requires_overlapping_views_before_saving_independent_rooms() {
         let temp = tempfile::tempdir().unwrap();
         let s = crate::preset("room").unwrap();
-        let (mut room, mut volume) = tracked_room(temp.path(), s, MIN_ROOM_VIEWS);
+        let (mut room, mut volume) = tracked_room(temp.path(), s, SHORT_ROOM_VIEWS);
         let mut narrow = view(2.2, 0.);
         for row in narrow.depth.as_chunks_mut::<160>().0 {
             row[..66].fill(0);
@@ -400,14 +511,15 @@ mod tests {
         ));
         assert_eq!(room.index, 1);
         room.tracked();
-        // A newly seeded room cannot immediately split again.
-        for _ in 0..AUTO_LOSSES + VERIFIED_VIEWS {
+        // A short section can recover after a sustained loss, but a brief
+        // interruption does not immediately split it again.
+        for _ in 0..SHORT_ROOM_LOSSES - 1 {
             assert!(!room.resume(&mut volume, &view(3.1, 0.), s));
         }
         let mut m = volume.model();
         let paths = room.finish(&mut m);
         assert_eq!(paths.len(), 2);
-        for (i, expected) in [(1, 1.4), (2, 2.25)] {
+        for (i, expected) in [(1, 1.4), (2, 2.30)] {
             let part = export::load(&section_path(temp.path(), i)).unwrap();
             assert!(part
                 .vertices
@@ -459,8 +571,8 @@ mod tests {
     fn recovering_the_old_pose_cancels_the_unpublished_handoff() {
         let temp = tempfile::tempdir().unwrap();
         let s = crate::preset("room").unwrap();
-        let (mut room, mut volume) = tracked_room(temp.path(), s, MIN_ROOM_VIEWS);
-        for _ in 0..AUTO_LOSSES {
+        let (mut room, mut volume) = tracked_room(temp.path(), s, SHORT_ROOM_VIEWS);
+        for _ in 0..VERIFIED_VIEWS - 1 {
             assert!(!room.resume(&mut volume, &view(2.3, 0.), s));
         }
         assert!(room.saving());
@@ -471,5 +583,82 @@ mod tests {
         assert_eq!(room.index, 0);
         assert!(room.finish(&mut volume.model()).is_empty());
         assert!(!section_path(temp.path(), 1).exists());
+    }
+
+    #[test]
+    fn short_room_can_recover_and_keeps_the_verified_photos() {
+        let temp = tempfile::tempdir().unwrap();
+        let s = crate::preset("room").unwrap();
+        let (mut room, mut volume) = tracked_room(temp.path(), s, 1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut attempts = 0;
+        while Instant::now() < deadline {
+            let photo = Arc::new(vec![[attempts as u8, 0, 0]; 1]);
+            attempts += 1;
+            if room.advance(&mut volume, &view(2.3, 0.), s, false, photo) {
+                break;
+            }
+            assert!(room.held_photo());
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert_eq!(room.index, 1);
+        assert!(attempts >= SHORT_ROOM_LOSSES);
+        let recovered = room.take_recovered();
+        assert!(recovered.len() >= VERIFIED_VIEWS - 1);
+        let values: Vec<_> = recovered
+            .into_iter()
+            .map(|photo| photo.pixels[0][0])
+            .collect();
+        assert!(values.windows(2).all(|pair| pair[0] + 1 == pair[1]));
+        assert_eq!(values.last(), Some(&((attempts - 2) as u8)));
+    }
+
+    #[test]
+    fn partial_doorway_requires_a_long_gap_and_multiple_verified_views() {
+        let temp = tempfile::tempdir().unwrap();
+        let s = crate::preset("room").unwrap();
+        let (mut room, mut volume) = tracked_room(temp.path(), s, SHORT_ROOM_VIEWS);
+        let partial = |z| {
+            let mut frame = view(2.3, z);
+            for row in frame.depth.as_chunks_mut::<160>().0 {
+                row[54..].fill(0);
+            }
+            frame
+        };
+        assert_eq!(depth_support(&partial(0.), s), (false, true));
+        for _ in 0..LONG_GAP - 1 {
+            assert!(!room.resume(&mut volume, &partial(0.), s));
+            assert!(room.probe.is_none());
+        }
+        // Four-frame verification also applies after support improves.
+        for step in 0..FALLBACK_VIEWS - 1 {
+            assert!(!room.resume(&mut volume, &partial(-0.008 * step as f32), s));
+        }
+        assert!(await_handoff(
+            &mut room,
+            &mut volume,
+            &partial(-0.024),
+            s,
+            false
+        ));
+        assert_eq!(room.index, 1);
+    }
+    #[test]
+    fn last_section_collision_keeps_the_mesh_and_earlier_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut room, volume) = tracked_room(dir.path(), crate::preset("room").unwrap(), 2);
+        let earlier = section_path(dir.path(), 1);
+        room.saved.push((3, earlier.clone()));
+        room.index = 1;
+        let mut mesh = volume.model();
+        let before = mesh.indices.len();
+        assert!(before > 0);
+        let last = section_path(dir.path(), 2);
+        std::fs::write(&last, b"existing").unwrap();
+        assert!(room.finish(&mut mesh).is_empty());
+        assert!(room.error.is_some());
+        assert_eq!(room.saved[0].1, earlier);
+        assert_eq!(std::fs::read(&last).unwrap(), b"existing");
+        assert_eq!(mesh.indices.len(), before);
     }
 }

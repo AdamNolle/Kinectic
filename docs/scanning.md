@@ -1,6 +1,6 @@
 # Scanning with Kinectic
 
-Choose **Room**, **Person**, **Object** or **Close-up**. Press **Space** or the purple start button for continuous capture. Move around a stationary subject, pause if necessary and press **Space** again to finish. To take a single view, expand **Scanning alone · still capture**. Only stills use a timer.
+Choose **Room**, **Person**, **Object** or **Close-up**. Press **Space** or the purple start button for continuous capture. Move around a stationary subject, pause if necessary and press **Space** again to finish. To take a single view, choose **Person → Still** or expand **Timed still** for other subjects. Use **Person → Solo** for a guided turn.
 
 **Quality** groups color mode, depth limits and mesh detail. **Motor tilt** shows the measured angle and movement controls. **Recording** lets you save the full color and depth sequence. Recording is optional.
 
@@ -15,7 +15,7 @@ Watch the distance bar as you approach or pull back. Its label follows the centr
 
 The native driver reads the last 48 Bayer samples from the final USB packet. Older recordings and the OpenKinect fallback use 959 complete rows. Color and depth exposures can fall several milliseconds apart, so moving quickly can still shift color across edges.
 
-During capture, open **Preview and coverage**. **Fuse between photos** adds real intermediate depth observations after a color view has established tracking. On the tested 1473, the driver receives about 30 depth frames/s in either color mode. Clear this option to fuse paired views alone.
+During capture, open **Preview**. **Fuse between photos** adds real intermediate depth observations after a color view has established tracking. On the tested 1473, the driver receives about 30 depth frames/s in either color mode. Clear this option to fuse paired views alone.
 
 Choose **Record color and depth** and keep **Save depth between photos** checked to retain additional tracked geometry. Each `depth-NNNNNN` folder contains a 16-bit depth map, camera pose, intrinsics, section and accepted frame number. Rebuilding with saved poses merges the two streams in accepted order. The photo browser and tracking from scratch still use RGB-D pairs. Photo writes have priority. The archive summary counts saved and skipped extra frames separately, and all observations share the 4 GB recording limit.
 
@@ -81,9 +81,55 @@ If a closer surface suddenly appears, Kinectic waits for four more consistent de
 
 Start with the Kinect’s factory calibration. No calibration target is required. The tracker predicts camera motion from recent frames. It checks small alignment corrections against at least two earlier keyframes. A correction must improve the reverse depth match for each reference. **Alignment refinements** counts these corrections within the current section. The app keeps the factory depth scale. Check a known length if scale matters.
 
-The ring tracks 24 directions. In **Room**, turn gradually and return to your starting position. In **Person**, move around a stationary subject and keep their torso centered. **Full lap** requires a sweep of at least 348°, at least 20 measured sectors and a return near the starting position and heading. This turns on gap outlines. **Confirmed returns** counts separate geometric checks. A full lap alone cannot confirm that the surfaces line up.
+The ring tracks 24 directions. In **Room**, turn gradually and return to your starting position. In **Person**, move around a stationary subject and keep their torso centered. **Full lap** requires a sweep of at least 348°, at least 20 measured sectors and a return near the starting position and heading. Choose **Preview → Outline missing areas on mesh** to see boundaries. **Confirmed returns** counts separate geometric checks. A full lap alone cannot confirm that the surfaces line up.
 
 Use **Surface support** to find areas that need a second viewpoint. Step sideways and revisit them at a different height. **Preview small gaps** can reuse matching depth from two recent tracked views near a measured edge. Its estimates never enter tracking, measurements or saved meshes. The depth map reports missing samples and distances outside **Near** and **Far** before cropping or subject isolation.
+
+## Keep HD texture on the mesh
+
+During an HD scan, **Preview → Keep HD textures on earlier surfaces** retains up to three views on the GPU while new geometry arrives. After capture Kinectic checks up to eight complementary photos against the selected mesh. Choose **Color** and toggle **HD texture** in **View** to compare them with vertex color. **Studio** adds shading.
+
+A normal PLY stores a color at each vertex. **Export → Save mesh with HD photos** saves a new PLY next to a `.ply.photos` directory containing original photos, depth, registration and poses. Keep both together when moving the scan. A photo can show people and backgrounds outside the mesh. A 4K PNG or a slideshow shares the rendered view.
+
+For an older recording, open the matching PLY. Under **Photos**, browse to its recording folder and choose **Match HD photos to mesh**. Use the original section number. Kinectic checks registration and measured depth. When no photo supports a surface, that surface keeps the PLY color. Use an unscaled mesh in the same coordinates as the recording.
+
+```sh
+kinectic --photo-4k room.ply Recording-123 1 Comparison
+```
+
+The comparison folder includes paired vertex-color and HD renders at 3840 × 2160, a mesh copy and the matching photo directory. Close, steady views with even light matter most for fine print. A larger render cannot recover lettering blurred in every exposure.
+
+### Check projection quality
+
+Build the release executable, set `KINECTIC_GPU_BIN` to its full path and run `cargo test --release --locked hd_stripes -- --ignored --nocapture`. This renders a calibrated stripe target with a closer occluder. It compares 153,720 intensity samples with the known pattern and checks that hidden surfaces retain their vertex colors. This checks projection math independently of the optical limits of the sensor.
+
+## Find level
+
+The room preview uses broad, compatible planes to estimate vertical. Frame two walls and include the floor or ceiling. Watch the camera's roll and tilt guide. A small roll means the sensor is close to level side to side. A tilted head can still capture the floor or ceiling. There is no need to move the motor to level the model.
+
+In **View**, toggle **Auto level** to compare against the capture axes. The estimate rotates the view, cutaway, dimensions, cross-sections and saved copy together. Distances stay the same. A single wall, sloped surface or small object may leave level unknown. Confirm the estimate against a physical reference before using it for construction.
+
+```sh
+kinectic --level room.ply upright.ply
+```
+
+## Solo body scan
+
+Set a motor-ready Kinect level at waist height on a stable surface. Give the head room to tilt and leave slack in the cable. Choose a clear spot 2.5–3 m away where you can turn in place. Check that your head and feet fit. On Linux install an audio player such as `pw-play`, `paplay` or `aplay`. macOS uses `afplay`.
+
+1. Choose **Person → Solo**. Confirm the setup and click **Start solo scan**. Face the camera within 12 seconds with arms a little away from your sides.
+2. Hold your pose on a single high tone while the camera captures and adjusts tilt. When two rising tones sound, turn 45° to your right. You have four seconds to settle. Three low tones signal a retry.
+3. After eight directions Kinectic attempts to restore the starting tilt. **Stop and return** cancels the pass. Check the measured tilt before another scan if there was an interruption.
+
+Solo saves independent colored meshes and a session record in **Kinectic Sessions**. Direction names describe the requested turn. Kinectic checks the visible surfaces in both directions before joining views. Slight changes in stance or clothing can leave seams. Use **Next** to inspect individual meshes and keep the original files.
+
+## Share a slideshow
+
+In Review choose **Export → 2D slideshow** and select a parent folder. Open the new folder’s `index.html` in a browser. Use the arrow keys to move between views and Space to pause or play. To share it, copy the entire folder with its numbered 1920 × 1080 PNGs and manifest. Each mesh gets its own angles. Room views can include a cutaway and a view from the sensor.
+
+```sh
+kinectic --slideshow NewTour Room-001.ply Room-002.ply
+```
 
 ## Use the tilt motor
 
@@ -97,9 +143,9 @@ Ask for consent and explain where you will keep the photos. Place the level Kine
 
 Choose **Person → Start body scan**. Hold the Kinect by the base, keep the cable slack and move slowly around the person. They should stay in the same pose. Keep some stationary furniture in view. The tracker uses the surrounding scene to estimate the camera path, then integrates depth from the isolated person. The mask uses shape and depth, so nearby objects can still confuse it.
 
-Follow the angle ring. Revisit the sides and underarms from a different height. Move back if the head or feet leave the picture. Use **Pause scan** to take a break, return to the last tracked view and choose **Resume here**. Set the base down before any tilt adjustment. Choose **Finish scan** and check the head, feet, hands and gaps between limbs. A closed outline can still include clothing or an arm.
+Follow the angle ring. Revisit the sides and underarms from a different height. Move back if the head or feet leave the picture. Use **Pause** to take a break, return to the last tracked view and choose **Resume**. Set the base down before any tilt adjustment. Choose **Finish scan** and check the head, feet, hands and gaps between limbs. A closed outline can still include clothing or an arm.
 
-For a self portrait, expand **Scanning alone · still capture**, keep the **15-second timer** checked and select **Capture still**. On Windows a tone marks the start and two tones mark the end. Only the visible side can be measured.
+For one timed portrait, choose **Person → Still**, keep the **15-second timer** checked and select **Capture still**. On Windows a tone marks the start and two tones mark the end. Only the visible side can be measured.
 
 ## Inspect print and surface shading
 
@@ -115,7 +161,7 @@ After finishing, click print or a high-contrast edge on the mesh. **HD detail** 
 
 ## Inspect and measure
 
-Choose **Top view** to look down through the ceiling. **Cut away above height** hides everything above the slider, measured from the lowest vertex. Use **Show whole model** to restore the full view. A cutaway changes which surfaces you can click. Saved meshes retain all vertices.
+Choose **View → Top** to look down through the ceiling. **Cut away above height** hides everything above the slider, measured from the lowest vertex. Use **F** to restore the full view. A cutaway changes which surfaces you can click. Saved meshes retain all vertices.
 
 **Export 4K view…** saves a 3840 × 2160 PNG of the viewport, including the cutaway and projected photo. The export resolution controls the number of rendered pixels. The camera still supplies at most 1280 × 960 color samples per exposure.
 
@@ -171,11 +217,11 @@ The tilt command without an angle reads feedback. The benchmark rotates a saved 
 
 ## Recover more of a room
 
-**Keep sections after fast turns** is on by default for rooms. If tracking fails at least four times and recent depth readings agree, Kinectic begins a separate mesh. When a split occurs, it writes the sections to `Kinectic Sessions/Room-…/Room-001.ply` and subsequent files. Finish the scan to save the last section. Review opens the largest mesh first. Use **Previous** and **Next** to compare them. **Save mesh…** exports only the selected section.
+**Keep sections after fast turns** is on by default for rooms. If tracking stays lost and recent views agree, Kinectic begins a separate mesh. At a doorway choose **New room** and hold a stable view while it saves. The previous section stays available until the handoff succeeds. When a split occurs, it writes the sections to `Kinectic Sessions/Room-…/Room-001.ply` and subsequent files. Finish the scan to save the last section. Review opens the largest mesh first. Use **Previous** and **Next** to compare them. **Save mesh…** exports only the selected section.
 
 Each section has a local origin. A break in tracking can leave missing surfaces, even if the room appears in a photo. Keep the camera steady after a fast turn. Use **Record color and depth** to retain the source frames for another attempt. The `--rebuild-room` command uses only poses from the first section. Use `--recover-sections` to retry the entire recording.
 
-When a pan leaves too little overlap, keep **Record color and depth** on. Finish the scan and save the current PLY. In Review, choose **Recover room sections**. The app uses the saved depth and aligned color to retry tracking and starts another mesh at a persistent break. Choose **Compare** to see the largest section first. Each PLY has its own origin. Measure within a section until you have verified a common reference.
+When a pan leaves too little overlap, keep **Record color and depth** on. Finish the scan and save the current PLY. In Review, choose **Photos → Recover room sections**. The app uses the saved depth and aligned color to retry tracking and starts another mesh at a persistent break. Choose **Compare** to see the largest section first. Each PLY has its own origin. Measure within a section until you have verified a common reference.
 
 The same operation is available from the command line. Use a new directory and enter the voxel spacing in millimeters.
 
