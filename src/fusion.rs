@@ -873,6 +873,20 @@ impl MeshBuilder {
 }
 
 pub fn preview(frame: &Frame, near_mm: u16, far_mm: u16) -> Model {
+    preview_edges(frame, near_mm, far_mm, None)
+}
+
+/// The two triangles of a grid cell can share an edge at most twice.
+/// Toggle a bit for each incident triangle, leaving only boundary edges.
+pub fn preview_edges(
+    frame: &Frame,
+    near_mm: u16,
+    far_mm: u16,
+    mut edges: Option<&mut Vec<u32>>,
+) -> Model {
+    if let Some(out) = edges.as_mut() {
+        out.clear();
+    }
     let mut model = Model::default();
     let camera = Camera {
         width: frame.width,
@@ -899,6 +913,7 @@ pub fn preview(frame: &Frame, near_mm: u16, far_mm: u16) -> Model {
     let width = camera.width.div_ceil(step);
     let height = camera.height.div_ceil(step);
     let mut lookup = vec![u32::MAX; width * height];
+    let mut boundary = edges.as_ref().map(|_| vec![0u8; lookup.len()]);
     let rgb = (frame.rgb.len() == frame.depth.len()).then_some(frame.rgb.as_slice());
     model.vertices.reserve(lookup.len());
     model.indices.reserve(lookup.len() * 6);
@@ -931,7 +946,7 @@ pub fn preview(frame: &Frame, near_mm: u16, far_mm: u16) -> Model {
                 lookup[i + width],
                 lookup[i + width + 1],
             ];
-            for triangle in [[a, c, b], [b, c, d]] {
+            for (half, triangle) in [[a, c, b], [b, c, d]].into_iter().enumerate() {
                 if triangle.contains(&u32::MAX) {
                     continue;
                 }
@@ -940,7 +955,29 @@ pub fn preview(frame: &Frame, near_mm: u16, far_mm: u16) -> Model {
                 let max = a.max(b).max(c);
                 if max - min <= 0.025 - 0.018 * max {
                     model.indices.extend(triangle);
+                    if let Some(flags) = &mut boundary {
+                        if half == 0 {
+                            flags[i] ^= 1 | 2 | 4;
+                        } else {
+                            flags[i] ^= 4;
+                            flags[i + 1] ^= 2;
+                            flags[i + width] ^= 1;
+                        }
+                    }
                 }
+            }
+        }
+    }
+    if let (Some(flags), Some(out)) = (boundary, edges) {
+        for (i, bits) in flags.into_iter().enumerate() {
+            if bits & 1 != 0 {
+                out.extend([lookup[i], lookup[i + 1]]);
+            }
+            if bits & 2 != 0 {
+                out.extend([lookup[i], lookup[i + width]]);
+            }
+            if bits & 4 != 0 {
+                out.extend([lookup[i + 1], lookup[i + width]]);
             }
         }
     }
@@ -991,6 +1028,25 @@ mod tests {
             cx: camera.cx,
             cy: camera.cy,
         }
+    }
+
+    #[test]
+    fn live_boundaries_match_saved_mesh_including_holes_and_depth_jumps() {
+        let mut frame = scene(Pose::identity(), true);
+        for (i, z) in frame.depth.iter_mut().enumerate() {
+            if i % 19 == 0 {
+                *z = 0;
+            } else if i % 43 == 0 {
+                *z = 800;
+            }
+        }
+        let mut edges = vec![u32::MAX];
+        let model = preview_edges(&frame, 500, 5000, Some(&mut edges));
+        let mut pairs: Vec<_> = edges.as_chunks::<2>().0.to_vec();
+        pairs.sort_unstable();
+        assert!(!pairs.is_empty());
+        assert_eq!(pairs.as_flattened(), crate::render::open_edges(&model));
+        assert_eq!(model.indices, preview(&frame, 500, 5000).indices);
     }
 
     #[test]

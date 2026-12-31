@@ -43,6 +43,7 @@ pub enum Mode {
     Review,
 }
 pub struct Update {
+    pub live_edges: Option<Arc<Vec<u32>>>,
     pub map: Option<crate::coverage::Map>,
     pub coverage: f32,
     pub position: [f32; 3],
@@ -234,6 +235,7 @@ impl Camera {
                     let ok = !m.indices.is_empty();
                     mode = if ok { Mode::Review } else { Mode::Live };
                     *out.lock().unwrap() = Some(Update {
+                        live_edges: None,
                         map: None,
                         position: fusion.position(),
                         forward: fusion.orientation(),
@@ -300,6 +302,7 @@ impl Camera {
 
                 let mut map = None;
                 let mut observation = None;
+                let mut live_edges = None;
                 let model = match if s.detail && mode == Mode::Burst {
                     Ok(())
                 } else {
@@ -395,7 +398,15 @@ impl Camera {
                                 if s.body {
                                     message = body::framing(&f).unwrap_or_default().to_owned();
                                 }
-                                Some(fusion::preview(&f, s.near, s.far))
+                                let mut edges = Vec::new();
+                                let model = fusion::preview_edges(
+                                    &f,
+                                    s.near,
+                                    s.far,
+                                    interactive.then_some(&mut edges),
+                                );
+                                live_edges = interactive.then(|| Arc::new(edges));
+                                Some(model)
                             }
                             _ => None,
                         }
@@ -417,6 +428,7 @@ impl Camera {
                     ));
                 }
                 *out.lock().unwrap() = Some(Update {
+                    live_edges,
                     map,
                     position: fusion.position(),
                     forward: fusion.orientation(),

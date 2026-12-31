@@ -189,6 +189,8 @@ type Reply = Receiver<Result<String, String>>;
 struct App {
     map: Option<crate::coverage::Map>,
     show_gaps: bool,
+    inspect_gaps: bool,
+    edge_job: Option<Receiver<Arc<Vec<u32>>>>,
     gaps: Option<Arc<Vec<u32>>>,
     benchmark: Option<(Instant, usize)>,
     hd: bool,
@@ -265,6 +267,8 @@ impl App {
         let mut app = Self {
             map: None,
             show_gaps: true,
+            inspect_gaps: false,
+            edge_job: None,
             gaps: None,
             benchmark: None,
             hd: false,
@@ -377,6 +381,7 @@ impl App {
     }
     fn reset(&mut self) {
         self.scan_set.clear();
+        self.edge_job = None;
         self.confirm = false;
         self.points.clear();
         self.path = None;
@@ -400,6 +405,7 @@ impl App {
         self.command(Mode::Live);
     }
     fn review(&mut self, m: Model) {
+        self.edge_job = None;
         self.mode = Mode::Review;
         self.motor_msg.clear();
         self.measured = None;
@@ -503,6 +509,9 @@ impl App {
                     if self.route.len() > 3000 {
                         self.route = self.route.iter().step_by(2).copied().collect();
                     }
+                }
+                if u.mode == Mode::Live {
+                    self.gaps = u.live_edges;
                 }
                 if matches!(u.mode, Mode::Live | Mode::Fuse) {
                     self.valid_fraction = u.coverage;
@@ -705,16 +714,9 @@ impl App {
                 note(ui,"Keep the base fixed. Use small adjustments and check tracking before moving again.");
                 self.motor_panel(ui);
             });
-            ui.checkbox(&mut self.show_gaps, "Highlight open edges");
+            ui.checkbox(&mut self.show_gaps, "Show missing areas");
             if self.show_gaps {
-                note(
-                    ui,
-                    if self.material == 3 {
-                        "Switch from Points to Color to see open edges."
-                    } else {
-                        "Purple edges mark holes and the outer rim. Approach gaps from another angle."
-                    },
-                );
+                self.gap_hint(ui);
                 if let Some(map) = &self.map {
                     map.draw(ui);
                 }
@@ -743,6 +745,10 @@ impl App {
             return;
         }
         rule(ui);
+        ui.checkbox(&mut self.show_gaps, "Show missing areas");
+        if self.show_gaps {
+            self.gap_hint(ui);
+        }
         let room = self.profile == 1;
         let enabled = self.motor.is_none()
             && !self.model.indices.is_empty()
@@ -814,11 +820,11 @@ impl App {
             _ => "Center in range.",
         };
         note(ui, guidance);
-        ui.collapsing("Find depth gaps", |ui| {
+        if self.show_gaps {
             if let Some(map) = &self.map {
                 map.draw(ui);
             }
-        });
+        }
         rule(ui);
         ui.label(label("Color resolution"));
         let mut profile = usize::from(self.hd);
@@ -990,6 +996,19 @@ impl App {
         }
     }
 
+    fn gap_hint(&self, ui: &mut Ui) {
+        note(
+            ui,
+            if self.material == 3 {
+                "Choose Color or Solid to see boundaries."
+            } else if self.settings.body {
+                "Purple outlines gaps and the silhouette. Check the head, hands and feet. A front view cannot cover the back."
+            } else {
+                "Purple outlines holes and the outer rim. Move sideways to see behind edges."
+            },
+        );
+    }
+
     fn inspect(&mut self, ui: &mut Ui) {
         if self.mode != Mode::Review {
             note(ui,"Capture a still, finish a multi-view scan or open a saved PLY to measure a fixed surface.");
@@ -1017,6 +1036,43 @@ impl App {
         let dims = (self.bounds[1] - self.bounds[0]) * 1000.;
         ui.label(label("Dimensions   /   mm"));
         studio::dimension_readout(ui, dims);
+        ui.checkbox(&mut self.inspect_gaps, "Show missing areas");
+        if self.inspect_gaps {
+            if self.gaps.is_none() && self.edge_job.is_none() {
+                let (tx, rx) = mpsc::channel();
+                self.edge_job = Some(rx);
+                let mesh = self.model.clone();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Arc::new(render::open_edges(&mesh)));
+                    ctx.request_repaint();
+                });
+            }
+            if let Some(job) = &self.edge_job {
+                match job.try_recv() {
+                    Ok(edges) => {
+                        self.gaps = Some(edges);
+                        self.edge_job = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ui.spinner();
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.inspect_gaps = false;
+                        self.edge_job = None;
+                        self.notice = "Could not check mesh boundaries.".into();
+                    }
+                }
+            }
+            if self.gaps.as_ref().is_some_and(|g| g.is_empty()) {
+                note(
+                    ui,
+                    "No open edges detected. Check that the subject is complete.",
+                );
+            } else {
+                self.gap_hint(ui);
+            }
+        }
         rule(ui);
         ui.horizontal(|ui| {
             ui.label(label("Distance"));
@@ -1040,10 +1096,7 @@ impl App {
                     ),
                 );
                 ui.collapsing("Set scale from a known length", |ui| {
-                    note(
-                        ui,
-                        "Enter the true distance between A and B. This rescales the whole mesh.",
-                    );
+                    note(ui,"Use a known length between A and B. Check a second length before trusting the new scale.");
                     ui.horizontal(|ui| {
                         ui.add(
                             DragValue::new(&mut self.reference)
@@ -1076,6 +1129,9 @@ impl App {
                             );
                         }
                     });
+                    let observed=delta.length();
+                    note(ui, &format!("Difference {:+.1} mm   ({:+.2}%)",observed-self.reference,(observed/self.reference-1.)*100.));
+                    note(ui,"A scale adjustment affects the whole mesh. Decimal places do not indicate accuracy.");
                 });
             }
             1 => note(ui, "Click a second point on the surface."),
@@ -1221,7 +1277,7 @@ impl App {
         let mat = self.orbit.transform(rect);
         if !self.model.vertices.is_empty() {
             render::Scene {
-                gaps: if self.mode == Mode::Fuse && self.show_gaps {
+                gaps: if (review && self.inspect_gaps) || (!review && self.show_gaps) {
                     self.gaps.clone()
                 } else {
                     None
