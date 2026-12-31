@@ -7,10 +7,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-2022, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --release
       - run: cargo build --locked --release
@@ -18,3 +18,23 @@ jobs:
         run: python3 tools/check_mcp.py target/release/kinectic
       - if: runner.os == 'Windows'
         run: python tools/check_mcp.py target/release/kinectic.exe
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libfreenect-dev
+          bash tools/check_linux.sh target/release/kinectic
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./tools/windows.ps1
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cl.exe /EHsc /MT /O2 tools/winusb.cpp /Fo:target/winusb.obj /Fe:target/winusb.exe
+          if ($LASTEXITCODE) { throw "Camera helper compilation failed" }
+          ./tools/package.ps1
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Kinectic-Windows-x64
+          path: dist/Kinectic-Windows-x64.zip
+          if-no-files-found: error

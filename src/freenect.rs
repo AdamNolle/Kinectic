@@ -157,9 +157,11 @@ impl Api {
             let file = std::env::current_exe()
                 .map_err(|e| e.to_string())?
                 .with_file_name(path);
+            #[cfg(windows)]
+            let file = file.as_path();
             #[cfg(not(windows))]
             let file = Path::new(path);
-            match unsafe { Self::load(file.as_ref()) } {
+            match unsafe { Self::load(file) } {
                 Ok(api) => return Ok(api),
                 Err(error) => errors.push(format!("{path}: {error}")),
             }
@@ -409,12 +411,20 @@ pub fn stream_photos(
     stop: &AtomicBool,
     emit: impl FnMut(Frame, Vec<[u8; 3]>),
 ) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if crate::bridge::enabled() {
+        return crate::bridge::stream(stop, false, emit);
+    }
     stream_mode(stop, emit, false)
 }
 
 /// Capture 640×480 depth with registered color and a native high-resolution photo.
 /// The photo has the dimensions in `crate::hires`.
 pub fn stream_hd(stop: &AtomicBool, emit: impl FnMut(Frame, Vec<[u8; 3]>)) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if crate::bridge::enabled() {
+        return crate::bridge::stream(stop, true, emit);
+    }
     stream_mode(stop, emit, true)
 }
 

@@ -1,6 +1,7 @@
 use crate::pixels::*;
+use crate::studio;
 use crate::{
-    advisor, body,
+    body,
     capture::{Camera, Mode, Settings},
     export,
     fusion::Model,
@@ -19,8 +20,8 @@ use std::{
 };
 fn label(text: &str) -> RichText {
     RichText::new(text.to_uppercase())
-        .font(FontId::monospace(12.))
-        .extra_letter_spacing(1.1)
+        .font(title(11.))
+        .extra_letter_spacing(1.15)
         .color(MUTED)
 }
 fn note(ui: &mut Ui, t: &str) {
@@ -30,27 +31,27 @@ fn stat(ui: &mut Ui, t: &str, v: impl ToString) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(t).color(MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(v.to_string()).monospace());
+            ui.label(RichText::new(v.to_string()).font(title(14.)));
         });
     });
 }
 fn action(ui: &mut Ui, t: &str, primary: bool) -> bool {
-    let button = Button::new(RichText::new(t).size(15.).color(PALE))
-        .corner_radius(2.)
+    let button = Button::new(RichText::new(t).font(title(15.)).color(PALE))
+        .corner_radius(7.)
         .stroke(Stroke::new(1_f32, if primary { VIOLET } else { LINE }))
         .fill(if primary {
             ROYAL
         } else {
-            Color32::from_gray(38)
+            Color32::from_rgb(37, 36, 43)
         });
     let response = ui.add_sized(
-        [ui.available_width(), if primary { 44. } else { 36. }],
+        [ui.available_width(), if primary { 46. } else { 38. }],
         button,
     );
     if response.hovered() {
         ui.painter().rect_stroke(
             response.rect,
-            2.,
+            7.,
             Stroke::new(1_f32, LILAC),
             StrokeKind::Inside,
         );
@@ -58,31 +59,40 @@ fn action(ui: &mut Ui, t: &str, primary: bool) -> bool {
     response.clicked()
 }
 fn rule(ui: &mut Ui) {
-    ui.add_space(4.);
+    let gap = if ui.ctx().screen_rect().height() < 760. {
+        1.
+    } else {
+        5.
+    };
+    ui.add_space(gap);
     ui.separator();
-    ui.add_space(4.);
+    ui.add_space(gap);
 }
 fn segments(ui: &mut Ui, choice: &mut usize, labels: &[&str]) -> bool {
     let was = *choice;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.;
-        let w = (ui.available_width() + 3.) / labels.len() as f32 - 3.;
+        ui.spacing_mut().item_spacing.x = 4.;
+        let w = (ui.available_width() + 4.) / labels.len() as f32 - 4.;
         for (i, &name) in labels.iter().enumerate() {
             let active = i == *choice;
             if ui
                 .add_sized(
-                    [w, 30.],
+                    [w, 34.],
                     Button::new(RichText::new(name).size(13.).color(if active {
                         LILAC
                     } else {
                         MUTED
                     }))
                     .fill(if active {
-                        Color32::from_rgb(54, 31, 90)
+                        Color32::from_rgb(55, 38, 90)
                     } else {
-                        INK
+                        Color32::from_rgb(34, 33, 40)
                     })
-                    .corner_radius(1.),
+                    .stroke(Stroke::new(
+                        1_f32,
+                        if active { VIOLET } else { Color32::TRANSPARENT },
+                    ))
+                    .corner_radius(6.),
                 )
                 .clicked()
             {
@@ -97,13 +107,13 @@ fn style(ctx: &Context) {
     for (name, data, family) in [
         (
             "Archivo",
-            include_bytes!("../assets/Archivo.ttf").as_slice(),
+            include_bytes!("../assets/ArchivoText.ttf").as_slice(),
             FontFamily::Proportional,
         ),
         (
-            "Pixel",
-            include_bytes!("../assets/Silkscreen.ttf").as_slice(),
-            FontFamily::Name("Pixel".into()),
+            "Title",
+            include_bytes!("../assets/ArchivoTitle.ttf").as_slice(),
+            FontFamily::Name("Title".into()),
         ),
     ] {
         f.font_data
@@ -128,7 +138,7 @@ fn style(ctx: &Context) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(2);
+        w.corner_radius = CornerRadius::same(5);
     }
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(64, 41, 98);
     v.widgets.hovered.bg_stroke = Stroke::new(1_f32, VIOLET);
@@ -162,7 +172,11 @@ pub fn launch() -> Result<(), String> {
         viewport: ViewportBuilder::default()
             .with_title("Kinectic")
             .with_icon(icon())
-            .with_inner_size([1340., 850.])
+            .with_inner_size(if std::env::var_os("KINECTIC_COMPACT").is_some() {
+                [1000., 660.]
+            } else {
+                [1340., 850.]
+            })
             .with_min_inner_size([1000., 660.]),
         depth_buffer: 24,
         vsync: true,
@@ -202,7 +216,6 @@ struct App {
     mode: Mode,
     settings: Settings,
     profile: usize,
-    tab: usize,
     material: usize,
     model: Arc<Model>,
     generation: u64,
@@ -222,14 +235,8 @@ struct App {
     section: Option<body::Section>,
     points: Vec<Vec3>,
     path: Option<PathBuf>,
-    service: usize,
-    model_name: String,
-    key: String,
-    prompt: String,
-    attach: bool,
-    answer: String,
-    request: Option<Reply>,
     tilt: i32,
+    measured: Option<i32>,
     motor: Option<Receiver<Result<f32, String>>>,
     motor_msg: String,
     timer: Option<(Instant, Mode)>,
@@ -286,7 +293,6 @@ impl App {
             mode: Mode::Live,
             settings,
             profile: 1,
-            tab: 0,
             material: 0,
             model: Arc::default(),
             generation: 0,
@@ -306,14 +312,8 @@ impl App {
             section: None,
             points: vec![],
             path: None,
-            service: 0,
-            model_name: advisor::OPENAI_MODEL.into(),
-            key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
-            prompt: String::new(),
-            attach: false,
-            answer: String::new(),
-            request: None,
             tilt: 0,
+            measured: None,
             motor: None,
             motor_msg: String::new(),
             timer: None,
@@ -371,14 +371,10 @@ impl App {
     }
     fn reset(&mut self) {
         self.confirm = false;
-        self.tab = 0;
         self.points.clear();
         self.path = None;
         self.section = None;
         self.show_section = false;
-        self.answer.clear();
-        self.request = None;
-        self.attach = false;
         self.orbit = Orbit::default();
         if self.profile == 0 || self.profile == 3 {
             self.orbit.scale = 1.75;
@@ -390,6 +386,7 @@ impl App {
         self.center = None;
         self.cam.take();
         self.motor_msg.clear();
+        self.measured = None;
         self.photo = None;
         self.cam = Some(Camera::interactive(self.settings, self.hd));
         self.sequence = 0;
@@ -397,6 +394,8 @@ impl App {
     }
     fn review(&mut self, m: Model) {
         self.mode = Mode::Review;
+        self.motor_msg.clear();
+        self.measured = None;
         self.gaps = None;
         self.map = None;
         self.photo = None;
@@ -409,7 +408,6 @@ impl App {
         self.model = Arc::new(m);
         self.bounds = bounds(&self.model);
         self.orbit.fit(self.bounds, self.viewport.aspect_ratio());
-        self.tab = 1;
         self.points.clear();
         self.section = None;
         self.show_section = self.settings.body;
@@ -532,6 +530,7 @@ impl App {
                 self.motor_msg = match reply {
                     Ok(d) => {
                         self.tilt = (d.round() as i32).clamp(-25, 25);
+                        self.measured = Some(self.tilt);
                         format!("Measured {d:.1}°")
                     }
                     Err(e) => e,
@@ -553,13 +552,6 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.request {
-            ctx.request_repaint_after(Duration::from_millis(100));
-            if let Ok(answer) = rx.try_recv() {
-                self.answer = answer.unwrap_or_else(|e| e);
-                self.request = None;
-            }
-        }
     }
     fn profile_name(&self) -> &'static str {
         ["object", "room", "body", "close"][self.profile]
@@ -572,20 +564,9 @@ impl App {
         }
     }
     fn capture(&mut self, ui: &mut Ui) {
-        if self.mode == Mode::Review {
-            ui.label(label("Scan complete"));
-            note(
-                ui,
-                "Camera released. Open Inspect to measure and save this mesh.",
-            );
-            if action(ui, "Inspect scan", true) {
-                self.tab = 1
-            }
-            return;
-        }
         let ready = self.mode == Mode::Live && self.timer.is_none();
         if ready {
-            ui.label(label("What are you scanning?"));
+            ui.label(label("Subject"));
             if segments(
                 ui,
                 &mut self.profile,
@@ -608,7 +589,7 @@ impl App {
         if !self.error.is_empty() {
             ui.colored_label(LILAC, &self.error);
             if self.mode == Mode::Live {
-                note(ui,"Check the power adapter and close other Kinect apps. On Windows, use Set up camera.cmd from the extracted folder.");
+                note(ui,"Check power and close other camera apps. On Windows, run Set up camera.cmd if needed.");
                 self.motor_panel(ui);
             }
             if self.mode == Mode::Fuse && self.good > 0 && action(ui, "Finish partial scan", true) {
@@ -643,7 +624,7 @@ impl App {
             return;
         }
         if self.mode == Mode::Burst {
-            ui.label(RichText::new("Hold still").font(pixel(18.)));
+            ui.label(RichText::new("Hold still").font(title(18.)));
             meter(ui, self.good as f32 / self.settings.samples() as f32);
             stat(
                 ui,
@@ -798,7 +779,7 @@ impl App {
             }
         });
         rule(ui);
-        ui.label(label("Camera quality"));
+        ui.label(label("Color resolution"));
         let mut profile = usize::from(self.hd);
         if segments(ui, &mut profile, &["Fast color", "High resolution"]) {
             self.hd = profile == 1;
@@ -836,11 +817,15 @@ impl App {
         });
     }
     fn tilt_command(&mut self, target: Option<i32>) {
-        if self.motor.is_some() || self.mode != Mode::Live || self.timer.is_some() {
+        if self.motor.is_some()
+            || !matches!(self.mode, Mode::Live | Mode::Review)
+            || self.timer.is_some()
+        {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.motor = Some(rx);
+        self.measured = None;
         self.motor_msg = match target {
             Some(d) => format!("Moving to {d}°…"),
             None => "Checking angle…".into(),
@@ -865,19 +850,37 @@ impl App {
                 ui.label(RichText::new(&self.motor_msg).color(LILAC).size(13.));
             }
         });
-        if self.motor_msg.len() >= 38 {
+        if self.motor_msg.len() >= 38 && self.motor_msg != self.error {
             note(ui, &self.motor_msg);
         }
         ui.add_enabled_ui(self.motor.is_none(), |ui| {
+            let current = self.measured;
+            ui.columns(3, |cols| {
+                for (i, (name, change)) in [("Down 5°", -5), ("Level", 0), ("Up 5°", 5)]
+                    .iter()
+                    .enumerate()
+                {
+                    let target = if *change == 0 {
+                        Some(0)
+                    } else {
+                        current.map(|v| (v + change).clamp(-25, 25))
+                    };
+                    let width = cols[i].available_width();
+                    let enabled = target.is_some() && (*change == 0 || target != current);
+                    if cols[i]
+                        .add_enabled(enabled, Button::new(*name).min_size(vec2(width, 32.)))
+                        .clicked()
+                    {
+                        self.tilt_command(target)
+                    }
+                }
+            });
             ui.horizontal(|ui| {
-                ui.spacing_mut().slider_width = 96.;
+                ui.spacing_mut().slider_width = (ui.available_width() - 189.).clamp(84., 151.);
                 ui.add(Slider::new(&mut self.tilt, -25..=25).suffix("°"))
-                    .on_hover_text("Target angle. Choose Move when the sensor is clear.");
+                    .on_hover_text("Choose a target, then press Move.");
                 if ui.button("Move").clicked() {
                     self.tilt_command(Some(self.tilt));
-                }
-                if ui.button("Level").on_hover_text("Move to 0°").clicked() {
-                    self.tilt_command(Some(0));
                 }
                 if ui.button("Read").clicked() {
                     self.tilt_command(None);
@@ -930,18 +933,10 @@ impl App {
         }
         let dims = (self.bounds[1] - self.bounds[0]) * 1000.;
         ui.label(label("Dimensions   /   mm"));
-        ui.columns(3, |cols| {
-            for (col, (name, x)) in
-                cols.iter_mut()
-                    .zip([("Width", dims.x), ("Height", dims.y), ("Depth", dims.z)])
-            {
-                note(col, name);
-                col.label(RichText::new(format!("{x:.0}")).size(25.));
-            }
-        });
+        studio::dimension_readout(ui, dims);
         rule(ui);
         ui.horizontal(|ui| {
-            ui.label(label("Ruler"));
+            ui.label(label("Distance"));
             if !self.points.is_empty() && ui.small_button("Clear").clicked() {
                 self.points.clear();
             }
@@ -1066,13 +1061,13 @@ impl App {
                     note(
                         ui,
                         &format!(
-                            "{} × {}   /   Frame {}. Photos include the full background.",
+                            "{} × {}   /   Frame {}. Includes the full background, 16-bit depth, aligned color and camera poses.",
                             size[0], size[1], sample.frame
                         ),
                     );
                     if self.writing.is_some() {
                         ui.spinner();
-                    } else if action(ui, "Save original photos…", false) {
+                    } else if action(ui, "Save photos + depth…", false) {
                         if let Some(root) = rfd::FileDialog::new().pick_folder() {
                             let dest = root.join(format!(
                                 "Kinectic-photos-{}",
@@ -1086,7 +1081,7 @@ impl App {
                             let photos = self.originals.clone();
                             std::thread::spawn(move || {
                                 let r = crate::photos::save_all(&photos, &dest)
-                                    .map(|_| format!("Photos saved to {}", dest.display()));
+                                    .map(|_| format!("Photos and depth saved to {}", dest.display()));
                                 let _ = tx.send(r);
                             });
                         }
@@ -1109,127 +1104,11 @@ impl App {
         if action(ui, "Save mesh…", true) {
             self.save(ext)
         }
-        if action(ui, "Blender + OpenSCAD…", false) {
-            if self.path.is_none() {
-                self.save("ply")
-            }
-            if let Some(p) = &self.path {
-                let mut dest = p.clone();
-                dest.set_file_name(format!("{}-CAD", p.file_stem().unwrap().to_string_lossy()));
-                self.notice = crate::cad::bundle(p, &dest)
-                    .map(|_| format!("CAD files ready in {}", dest.display()))
-                    .unwrap_or_else(|e| e);
-            }
-        }
-        if ui.button("Copy measurements").clicked() {
+        if action(ui, "Copy measurements", false) {
             ui.ctx().copy_text(self.metrics())
         }
-    }
-    fn assistant(&mut self, ui: &mut Ui) {
-        if self.mode != Mode::Review {
-            note(
-                ui,
-                "Capture or open a scan to ask about its shape, dimensions or CAD workflow.",
-            );
-            return;
-        }
-        ui.label(label("Connection"));
-        if segments(ui, &mut self.service, &["OpenAI", "Local Ollama"]) {
-            self.model_name = if self.service == 0 {
-                advisor::OPENAI_MODEL
-            } else {
-                advisor::OLLAMA_MODEL
-            }
-            .into();
-        }
-        ui.label("Model");
-        ui.add(TextEdit::singleline(&mut self.model_name).desired_width(f32::INFINITY));
-        if self.service == 0 {
-            ui.add(
-                TextEdit::singleline(&mut self.key)
-                    .password(true)
-                    .hint_text("OpenAI API key")
-                    .desired_width(f32::INFINITY),
-            );
-            note(ui, "Key stays in memory. API usage is billed separately.");
-        } else {
-            note(
-                ui,
-                "Uses localhost:11434. Choose an installed vision model for attachments.",
-            )
-        }
         rule(ui);
-        ui.label(label("Question"));
-        ui.add(
-            TextEdit::multiline(&mut self.prompt)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY)
-                .hint_text("What should I rescan before modeling this part?"),
-        );
-        ui.checkbox(&mut self.attach, "Include a color view of this scan");
-        note(ui,"Send includes your question and measurements. Attach a view only with the subject’s consent.");
-        ui.add_enabled_ui(
-            self.request.is_none()
-                && !self.prompt.trim().is_empty()
-                && (self.service == 1 || !self.key.is_empty()),
-            |ui| {
-                if action(
-                    ui,
-                    if self.service == 0 {
-                        "Send to OpenAI"
-                    } else {
-                        "Send to Ollama"
-                    },
-                    true,
-                ) {
-                    let png = if self.attach {
-                        match render::image(
-                            &self.model,
-                            self.orbit.transform(self.viewport),
-                            self.viewport.aspect_ratio(),
-                        ) {
-                            Ok(v) => Some(v),
-                            Err(e) => {
-                                self.answer = e;
-                                return;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let (tx, rx) = mpsc::channel();
-                    self.request = Some(rx);
-                    let (local, model, key, context, q) = (
-                        self.service == 1,
-                        self.model_name.clone(),
-                        self.key.clone(),
-                        self.metrics(),
-                        self.prompt.clone(),
-                    );
-                    self.attach = false;
-                    self.answer.clear();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(advisor::ask(
-                            local,
-                            &model,
-                            &key,
-                            &context,
-                            &q,
-                            png.as_deref(),
-                        ));
-                    });
-                }
-            },
-        );
-        if self.request.is_some() {
-            ui.spinner();
-        }
-        if !self.answer.is_empty() {
-            ui.label(&self.answer);
-            if ui.button("Copy answer").clicked() {
-                ui.ctx().copy_text(self.answer.clone())
-            }
-        }
+        ui.collapsing("Kinect controls", |ui| self.motor_panel(ui));
     }
     fn viewport(&mut self, ui: &mut Ui) {
         let review = self.mode == Mode::Review;
@@ -1237,6 +1116,7 @@ impl App {
         self.viewport = rect;
         let painter = ui.painter_at(rect);
         let center = rect.center();
+        studio::canvas(&painter, rect);
         if response.double_clicked() {
             self.fit()
         }
@@ -1274,7 +1154,10 @@ impl App {
                 rect,
             }
             .draw(&painter, self.renderer.clone());
-            if review && response.clicked() && self.tab == 1 {
+            if review {
+                studio::axes(&painter, rect, self.orbit.yaw, self.orbit.pitch);
+            }
+            if review && response.clicked() {
                 if let Some(hit) = response
                     .interact_pointer_pos()
                     .and_then(|p| render::pick(&self.model, mat, rect, p))
@@ -1321,7 +1204,7 @@ impl App {
                 } else {
                     "No surface in range"
                 },
-                pixel(21.),
+                title(21.),
                 MUTED,
             );
         }
@@ -1343,7 +1226,7 @@ impl App {
                     "{}",
                     when.saturating_duration_since(Instant::now()).as_secs() + 1
                 ),
-                pixel(68.),
+                title(68.),
                 LILAC,
             );
         }
@@ -1373,11 +1256,11 @@ impl App {
                     caption.left_center() + vec2(8., 0.),
                     Align2::LEFT_CENTER,
                     if self.camera_large {
-                        "CAMERA  [-]"
+                        "Camera    /    Reduce"
                     } else {
-                        "CAMERA  [+]"
+                        "Camera    /    Enlarge"
                     },
-                    FontId::monospace(12.),
+                    FontId::proportional(12.),
                     PALE,
                 );
                 let q = frame.center();
@@ -1399,13 +1282,13 @@ impl App {
             }
             if self.mode == Mode::Fuse {
                 let text = if self.paused {
-                    "[ II ]  PAUSED"
+                    "Paused"
                 } else if !self.tracking.is_empty() {
-                    "[ ! ]  RETURN TO LAST VIEW"
+                    "Return to the last view"
                 } else if self.shown == 0 {
-                    "[ + ]  STARTING MESH"
+                    "Starting mesh"
                 } else {
-                    "[ + ]  LIVE MESH"
+                    "Live mesh"
                 };
                 let r = Rect::from_min_size(
                     rect.min + vec2(15., 14.),
@@ -1424,19 +1307,19 @@ impl App {
                     r.center(),
                     Align2::CENTER_CENTER,
                     text,
-                    FontId::monospace(13.),
+                    FontId::proportional(13.),
                     if self.tracking.is_empty() { PALE } else { INK },
                 );
             }
         }
-        if rect.width() > 600. {
+        if rect.width() > 760. && rect.height() > 580. && self.error.is_empty() {
             let hint = if review {
                 "Drag to orbit  ·  Scroll to zoom  ·  Right-drag to pan"
             } else {
                 "Space to capture  ·  Click camera to enlarge"
             };
-            let tag = Rect::from_min_size(rect.right_bottom() - vec2(341., 45.), vec2(326., 30.));
-            painter.rect_filled(tag, 3., Color32::from_black_alpha(205));
+            let tag = Rect::from_min_size(rect.right_bottom() - vec2(361., 57.), vec2(326., 30.));
+            painter.rect_filled(tag, 3., Color32::from_black_alpha(60));
             painter.text(
                 tag.center(),
                 Align2::CENTER_CENTER,
@@ -1452,12 +1335,12 @@ impl App {
         .into_iter()
         .find(|n| n * ppm / 1000. >= 58.)
         .unwrap_or(5000.);
-        let a = rect.left_bottom() + vec2(23., -25.);
+        let a = rect.left_bottom() + vec2(37., -37.);
         let b = a + vec2(mm * ppm / 1000., 0.);
         painter.rect_filled(
             Rect::from_min_max(a - vec2(10., 29.), b + vec2(10., 10.)),
             5.,
-            Color32::from_black_alpha(170),
+            Color32::from_black_alpha(60),
         );
         painter.line_segment([a, b], Stroke::new(1_f32, PALE));
         for q in [a, b] {
@@ -1536,7 +1419,7 @@ impl eframe::App for App {
                 self.fit();
             }
             if ctx.input(|i| i.key_pressed(Key::Space))
-                && self.tab == 0
+                && self.mode != Mode::Review
                 && self.timer.is_none()
                 && self.motor.is_none()
             {
@@ -1576,23 +1459,33 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let origin = ui.cursor().min - vec2(19., 10.);
-                    texture(
-                        ui.painter(),
-                        Rect::from_min_size(origin, vec2(312., 60.)),
-                        &self.pattern.header,
-                    );
-                    let (word, _) = ui.allocate_exact_size(vec2(302., 40.), Sense::hover());
+                    let (brand, _) = ui.allocate_exact_size(vec2(176., 42.), Sense::hover());
+                    let tile = Rect::from_min_size(brand.min, Vec2::splat(42.));
+                    ui.painter().rect_filled(tile, 9, ROYAL);
                     ui.scope_builder(
-                        UiBuilder::new()
-                            .max_rect(word)
-                            .layout(Layout::left_to_right(Align::Center)),
+                        UiBuilder::new().max_rect(tile.shrink2(vec2(3., 8.))),
                         |ui| {
                             sensor(ui);
-                            ui.label(RichText::new("Kinectic").font(pixel(27.)).color(PALE));
                         },
                     );
-                    ui.add_space((word.right() - ui.cursor().left()).max(0.));
+                    ui.painter().text(
+                        brand.left_center() + vec2(55., -1.),
+                        Align2::LEFT_CENTER,
+                        "Kinectic",
+                        title(25.),
+                        PALE,
+                    );
+                    let taper =
+                        Rect::from_min_size(brand.left_center() + vec2(56., 16.), vec2(92., 2.));
+                    ui.painter().image(
+                        self.pattern.header.id(),
+                        taper,
+                        Rect::from_min_max(pos2(0.59, 0.), pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                    ui.add_space((brand.right() - ui.cursor().left()).max(0.));
+                    ui.separator();
+                    ui.add_space(5.);
                     let (status, tint) = if !self.error.is_empty() {
                         ("OFFLINE", LILAC)
                     } else {
@@ -1606,20 +1499,23 @@ impl eframe::App for App {
                     };
                     let (r, _) = ui.allocate_exact_size(vec2(9., 10.), Sense::hover());
                     ui.painter().rect_filled(
-                        Rect::from_center_size(r.center(), Vec2::splat(8.)),
-                        0,
+                        Rect::from_center_size(r.center(), Vec2::splat(7.)),
+                        4,
                         tint,
                     );
                     ui.label(label(status).color(tint));
                     if !review {
-                        ui.label(RichText::new("Kinect 360").monospace());
+                        ui.label(RichText::new("Kinect 360").font(title(14.)));
                         if self.fps > 0. {
                             note(ui, &format!("{:.0} fps", self.fps))
                         }
                     } else if let Some(p) = &self.path {
                         ui.add_sized(
-                            [(ui.available_width() - 316.).clamp(62., 238.), 26.],
-                            Label::new(p.file_name().unwrap().to_string_lossy()).truncate(),
+                            [(ui.available_width() - 328.).clamp(64., 290.), 26.],
+                            Label::new(
+                                RichText::new(p.file_name().unwrap().to_string_lossy()).size(15.),
+                            )
+                            .truncate(),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1634,7 +1530,7 @@ impl eframe::App for App {
                         {
                             self.library.refresh();
                         }
-                        if review && ui.button("New scan").clicked() {
+                        if review && ui.add(Button::new("+  New scan").fill(ROYAL)).clicked() {
                             self.closing = false;
                             if self.path.is_some() {
                                 self.reset()
@@ -1662,9 +1558,6 @@ impl eframe::App for App {
                                         self.review_photo = None;
                                         self.selected_photo = 0;
                                         self.notice.clear();
-                                        self.answer.clear();
-                                        self.request = None;
-                                        self.attach = false;
                                         self.review(m)
                                     }
                                     Ok(_) => self.notice = "Empty mesh".into(),
@@ -1703,26 +1596,31 @@ impl eframe::App for App {
                 });
             });
         SidePanel::right("controls")
-            .exact_width(354.)
+            .exact_width(368.)
             .resizable(false)
-            .frame(Frame::new().fill(PANEL).inner_margin(18))
-            .show(ctx, |ui| {
-                if review {
-                    let mut choice = self.tab.saturating_sub(1);
-                    segments(ui, &mut choice, &["Inspect", "Ask AI"]);
-                    self.tab = choice + 1;
+            .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(
+                21,
+                if ctx.screen_rect().height() < 760. {
+                    14
                 } else {
-                    self.tab = 0;
-                    ui.label(
-                        RichText::new(match self.mode {
-                            Mode::Live => "Scan setup",
-                            Mode::Fuse => "Live capture",
-                            _ => "Capture",
-                        })
-                        .size(21.)
-                        .color(PALE),
-                    );
+                    20
+                },
+            )))
+            .show(ctx, |ui| {
+                if ctx.screen_rect().height() < 760. {
+                    ui.spacing_mut().item_spacing.y = 6.;
+                    ui.spacing_mut().button_padding.y = 5.;
                 }
+                ui.label(
+                    RichText::new(match self.mode {
+                        Mode::Review => "Inspect scan",
+                        Mode::Live => "Scan setup",
+                        Mode::Fuse => "Live capture",
+                        _ => "Capture",
+                    })
+                    .font(title(23.))
+                    .color(PALE),
+                );
                 rule(ui);
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1733,40 +1631,23 @@ impl eframe::App for App {
                                 self.notice.clear();
                             }
                         }
-                        match self.tab {
-                            0 => self.capture(ui),
-                            1 => self.inspect(ui),
-                            _ => self.assistant(ui),
+                        if review {
+                            self.inspect(ui);
+                        } else {
+                            self.capture(ui);
                         }
                     });
             });
         CentralPanel::default()
-            .frame(Frame::new().fill(INK))
+            .frame(Frame::new().fill(Color32::from_rgb(18, 17, 22)))
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
                 Frame::new()
                     .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (i, t) in ["Color", "Clay", "Depth", "Points", "Wireframe"]
-                                .iter()
-                                .enumerate()
-                            {
-                                if ui
-                                    .selectable_label(
-                                        self.material == i,
-                                        RichText::new(*t).size(13.),
-                                    )
-                                    .clicked()
-                                {
-                                    self.material = i;
-                                }
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Fit view").clicked() {
-                                    self.fit()
-                                }
-                            });
-                        });
+                        if studio::toolbar(ui, &mut self.material) {
+                            self.fit();
+                        }
                     });
                 ui.separator();
 
@@ -1777,9 +1658,6 @@ impl eframe::App for App {
             self.originals.clear();
             self.review_photo = None;
             self.notice.clear();
-            self.answer.clear();
-            self.request = None;
-            self.attach = false;
             self.review(model);
         }
         if self.confirm {

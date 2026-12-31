@@ -181,7 +181,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                     "serverInfo": {"name": "Kinectic", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Scan paths are single filenames relative to the configured scan directory. Vertex IDs are zero-based."
+                    "instructions": "Start with list_scans. Use inspect_scan for bounds, preview_scan for color, nearest_vertex for zero-based measurement IDs and scan_boundaries for open edges. Paths are single filenames relative to the configured scan directory. Only create exports on request."
                 }));
             }
             _ => {}
@@ -264,6 +264,10 @@ impl Server {
         let mut tools = vec![
             tool("list_scans", "List local Kinectic PLY files.", json!({ "cursor": { "type": "string" } }), &[], true),
             tool("inspect_scan", "Get mesh counts, world-space bounds and dimensions.", json!({"scan":scan()}), &["scan"], true),
+            tool("nearest_vertex","Find the closest observed vertex to a point in model meters. Use its ID to measure distances.",json!({
+                "scan":scan(),"point_m":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}
+            }),&["scan","point_m"],true),
+            tool("scan_boundaries","Count open edges and measure their total length, including outer rims and real openings.",json!({"scan":scan()}),&["scan"],true),
             tool("measure_distance", "Measure the straight-line distance between two vertex IDs.", json!({"scan":scan(),"vertex_a":vertex(),"vertex_b":vertex()}), &["scan","vertex_a","vertex_b"], true),
             tool("section_at_height", "Measure a horizontal mesh section. Specify exactly one world-space height or relative height.", json!({
                 "scan":scan(), "height_m":{"type":"number"},
@@ -314,6 +318,38 @@ impl Server {
         let scan = string(args, "scan")?;
         let data = match name {
             "inspect_scan" => describe(scan, &self.load(scan)?),
+            "nearest_vertex" => {
+                let xyz: [f64; 3] = serde_json::from_value(args["point_m"].clone())
+                    .map_err(|_| "Expected three coordinates in meters.")?;
+                let query = glam::DVec3::from(xyz);
+                if !query.is_finite() || query.abs().max_element() > 10000. {
+                    return Err("Point outside supported measurement range.".into());
+                }
+                let model = self.load(scan)?;
+                let (id, pos, dist) = model
+                    .vertices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let pos = Vec3::from(v.position).as_dvec3();
+                        (i, pos, pos.distance_squared(query))
+                    })
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                    .ok_or("Empty model")?;
+                json!({"vertex_id":id,"point_m":pos.to_array(),"offset_mm":dist.sqrt()*1000.})
+            }
+            "scan_boundaries" => {
+                let model = self.load(scan)?;
+                let edges = render::open_edges(&model);
+                let at = |id: u32| Vec3::from(model.vertices[id as usize].position).as_dvec3();
+                let length: f64 = edges
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[a, b]| at(*a).distance(at(*b)))
+                    .sum();
+                json!({"open_edges":edges.len()/2,"length_mm":length*1000.,"includes_outer_rim":true,"triangles":model.indices.len()/3})
+            }
             "measure_distance" => distance(&self.load(scan)?, args)?,
             "section_at_height" => section(&self.load(scan)?, args)?,
             "preview_scan" => return preview(&self.load(scan)?),

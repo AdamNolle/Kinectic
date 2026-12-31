@@ -454,6 +454,10 @@ impl Fusion {
         self.pose.translation.vector.into()
     }
 
+    pub fn up(&self) -> [f32; 3] {
+        (self.pose.rotation * Vec3::y()).into()
+    }
+
     pub fn orientation(&self) -> [f32; 3] {
         (self.pose.rotation * -Vec3::z()).into()
     }

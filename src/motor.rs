@@ -380,6 +380,10 @@ pub fn read() -> Result<f32, String> {
     let _lock = MOTOR_LOCK
         .lock()
         .map_err(|_| "Kinect tilt controller lock failed.")?;
+    #[cfg(target_os = "linux")]
+    if crate::bridge::enabled() {
+        return crate::bridge::tilt(None);
+    }
     Ok(Connection::open()?.feedback()?.angle)
 }
 
@@ -388,6 +392,10 @@ pub fn set(degrees: i32) -> Result<f32, String> {
         .lock()
         .map_err(|_| "Kinect tilt controller lock failed.")?;
     let degrees = degrees.clamp(MIN_TILT, MAX_TILT);
+    #[cfg(target_os = "linux")]
+    if crate::bridge::enabled() {
+        return crate::bridge::tilt(Some(degrees));
+    }
     let mut controller = Connection::open()?;
     let initial = controller.feedback()?;
     if initial.matches(degrees) {

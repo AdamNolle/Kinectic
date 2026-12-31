@@ -98,7 +98,7 @@ try {
     foreach ($doc in @('distribution.md', 'freenect.md', 'motor.md', 'cad.md', 'mcp.md')) {
         Copy-Item -LiteralPath (Join-Path $root "docs/$doc") -Destination $docs
     }
-    foreach ($license in @('archivo-OFL.txt', 'instrumentserif-OFL.txt', 'silkscreen-OFL.txt')) {
+    foreach ($license in @('archivo-OFL.txt', 'instrumentserif-OFL.txt')) {
         Copy-Item -LiteralPath (Join-Path $root "assets/$license") -Destination $licenses
     }
     Copy-Item -LiteralPath $sourceArchive -Destination $sources

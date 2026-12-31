@@ -6,6 +6,8 @@ pub type Pixels = Arc<Vec<[u8; 3]>>;
 #[derive(Clone)]
 pub struct Photo {
     pub pixels: Pixels,
+    pub observation: Arc<crate::Frame>,
+    pub up: [f32; 3],
     pub position: [f32; 3],
     pub forward: [f32; 3],
     pub frame: usize,
@@ -47,22 +49,26 @@ impl Photo {
         }
         photos.push(self);
     }
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let [width, height] = size(&self.pixels);
-        let mut png = png::Encoder::new(
-            std::io::BufWriter::new(std::fs::File::create_new(path).map_err(|e| e.to_string())?),
-            width as u32,
-            height as u32,
-        );
-        png.set_color(png::ColorType::Rgb);
-        png.set_depth(png::BitDepth::Eight);
-        let mut writer = png.write_header().map_err(|e| e.to_string())?;
-        writer
-            .write_image_data(bytemuck::cast_slice(&self.pixels))
-            .map_err(|e| e.to_string())?;
-        writer.finish().map_err(|e| e.to_string())
-    }
 }
+
+fn write_png(
+    path: &Path,
+    size: [usize; 2],
+    color: png::ColorType,
+    bits: png::BitDepth,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let mut file = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(&mut file, size[0] as u32, size[1] as u32);
+    encoder.set_color(color);
+    encoder.set_depth(bits);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(bytes).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
+}
+
 pub fn save_all(photos: &[Photo], dest: &Path) -> Result<(), String> {
     if dest.exists() {
         return Err("Choose a new folder for photos.".into());
@@ -76,8 +82,38 @@ pub fn save_all(photos: &[Photo], dest: &Path) -> Result<(), String> {
     let mut manifest = Vec::new();
     for (i, photo) in photos.iter().enumerate() {
         let name = format!("view-{:02}.png", i + 1);
-        photo.save(&folder.join(&name))?;
-        manifest.push(serde_json::json!({"image":name,"size":size(&photo.pixels),"accepted_frame":photo.frame,"camera_position_m":photo.position,"forward":photo.forward}));
+        let depth_name = format!("depth-{:02}.png", i + 1);
+        let aligned_name = format!("aligned-{:02}.png", i + 1);
+        let f = &photo.observation;
+        let dims = [f.width, f.height];
+        write_png(
+            &folder.join(&name),
+            size(&photo.pixels),
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            bytemuck::cast_slice(&photo.pixels),
+        )?;
+        let depth: Vec<_> = f.depth.iter().flat_map(|d| d.to_be_bytes()).collect();
+        write_png(
+            &folder.join(&depth_name),
+            dims,
+            png::ColorType::Grayscale,
+            png::BitDepth::Sixteen,
+            &depth,
+        )?;
+        write_png(
+            &folder.join(&aligned_name),
+            dims,
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            bytemuck::cast_slice(&f.rgb),
+        )?;
+        manifest.push(serde_json::json!({
+            "image":name,"size":size(&photo.pixels),"accepted_frame":photo.frame,
+            "depth_mm":depth_name,"invalid_depth":0,"aligned_color":aligned_name,
+            "depth_intrinsics":{"size":dims,"fx":f.fx,"fy":f.fy,"cx":f.cx,"cy":f.cy},
+            "camera_position_m":photo.position,"forward":photo.forward,"up":photo.up
+        }));
     }
     std::fs::write(
         folder.join("views.json"),
@@ -91,6 +127,17 @@ fn groups_similar_poses_and_keeps_detail() {
     let mut p = vec![];
     let mut photo = Photo {
         pixels: Arc::new(vec![[0; 3]; 640 * 480]),
+        up: [0., 1., 0.],
+        observation: Arc::new(crate::Frame {
+            width: 2,
+            height: 1,
+            fx: 2.,
+            fy: 2.,
+            cx: 1.,
+            cy: 0.5,
+            depth: vec![0, 1250],
+            rgb: vec![[1, 2, 3]; 2],
+        }),
         position: [0.; 3],
         forward: [0., 0., -1.],
         frame: 1,
@@ -104,4 +151,15 @@ fn groups_similar_poses_and_keeps_detail() {
     photo.position[0] = 0.18;
     photo.retain(&mut p);
     assert_eq!(p.len(), 2);
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("views");
+    save_all(&p, &folder).unwrap();
+    assert!(save_all(&p, &folder).is_err());
+    let mut decoder = png::Decoder::new(std::fs::File::open(folder.join("depth-01.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut data = vec![0; decoder.output_buffer_size()];
+    decoder.next_frame(&mut data).unwrap();
+    assert_eq!(data, [0, 0, 4, 226]);
+    assert!(folder.join("aligned-02.png").is_file());
 }

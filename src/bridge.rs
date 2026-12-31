@@ -1,0 +1,346 @@
+//! Local WSL interop transport for a Windows-owned Kinect.
+
+use crate::Frame;
+#[cfg(any(windows, test))]
+use std::io::Write;
+use std::io::{self, Read};
+
+const MAGIC: &[u8; 8] = b"KINRGBD1";
+const WIDTH: usize = 640;
+const HEIGHT: usize = 480;
+const PIXELS: usize = WIDTH * HEIGHT;
+const HEADER: usize = 16;
+type Photo = Vec<[u8; 3]>;
+
+fn photo_size(hd: bool) -> usize {
+    if hd {
+        crate::hires::WIDTH * crate::hires::HEIGHT
+    } else {
+        PIXELS
+    }
+}
+
+#[cfg(any(windows, test))]
+fn write_frame(out: &mut impl Write, frame: Frame, photo: Photo, hd: bool) -> io::Result<()> {
+    if frame.width != WIDTH
+        || frame.height != HEIGHT
+        || frame.depth.len() != PIXELS
+        || frame.rgb.len() != PIXELS
+        || photo.len() != photo_size(hd)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected Kinect frame dimensions",
+        ));
+    }
+    let mut intrinsics = [0; HEADER];
+    for (field, value) in intrinsics
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([frame.fx, frame.fy, frame.cx, frame.cy])
+    {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+    out.write_all(&intrinsics)?;
+    let mut depth = vec![0; PIXELS * 2];
+    for (bytes, value) in depth.as_chunks_mut::<2>().0.iter_mut().zip(frame.depth) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    out.write_all(&depth)?;
+    out.write_all(bytemuck::cast_slice(&frame.rgb))?;
+    out.write_all(bytemuck::cast_slice(&photo))?;
+    out.flush()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_frame(input: &mut impl Read, hd: bool) -> io::Result<(Frame, Photo)> {
+    let mut header = [0; HEADER];
+    input.read_exact(&mut header)?;
+    let [fx, fy, cx, cy] =
+        std::array::from_fn(|i| f32::from_le_bytes(header[i * 4..i * 4 + 4].try_into().unwrap()));
+    if ![fx, fy, cx, cy].iter().all(|x| x.is_finite())
+        || fx <= 0.0
+        || fy <= 0.0
+        || !(0.0..WIDTH as f32).contains(&cx)
+        || !(0.0..HEIGHT as f32).contains(&cy)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Kinect bridge intrinsics",
+        ));
+    }
+    let mut depth_bytes = vec![0; PIXELS * 2];
+    let mut rgb = vec![[0; 3]; PIXELS];
+    let mut photo = vec![[0; 3]; photo_size(hd)];
+    input.read_exact(&mut depth_bytes)?;
+    input.read_exact(bytemuck::cast_slice_mut(&mut rgb))?;
+    input.read_exact(bytemuck::cast_slice_mut(&mut photo))?;
+    let depth = depth_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Ok((
+        Frame {
+            width: WIDTH,
+            height: HEIGHT,
+            depth,
+            rgb,
+            fx,
+            fy,
+            cx,
+            cy,
+        },
+        photo,
+    ))
+}
+
+#[cfg(windows)]
+pub fn serve(hd: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(handle: *mut c_void) -> u32;
+    }
+    const FILE_TYPE_PIPE: u32 = 3;
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    if unsafe { GetFileType(stdin.as_raw_handle()) } != FILE_TYPE_PIPE
+        || unsafe { GetFileType(stdout.as_raw_handle()) } != FILE_TYPE_PIPE
+    {
+        return Err("The Kinect bridge requires piped stdin and stdout.".into());
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let control = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let _ = stdin.lock().read(&mut [0]);
+        control.store(true, Ordering::Relaxed);
+    });
+    // The raw transport starts after validating both pipes. Camera startup
+    // diagnostics remain on stderr and are never serialized as frame bytes.
+    let mut output = io::BufWriter::with_capacity(1024 * 1024, stdout.lock());
+    output
+        .write_all(MAGIC)
+        .and_then(|_| output.flush())
+        .map_err(|error| error.to_string())?;
+    let mut output_error = None;
+    let emit = |frame, photo| {
+        if output_error.is_none() {
+            if let Err(error) = write_frame(&mut output, frame, photo, hd) {
+                output_error = Some(error);
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    let result = if hd {
+        crate::freenect::stream_hd(&stop, emit)
+    } else {
+        crate::freenect::stream_photos(&stop, emit)
+    };
+    match output_error {
+        Some(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Some(error) => Err(error.to_string()),
+        None => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    pub fn enabled() -> bool {
+        std::env::var_os("KINECTIC_WINDOWS_EXE").is_some()
+    }
+
+    fn command() -> Result<Command, String> {
+        let executable = std::env::var_os("KINECTIC_WINDOWS_EXE")
+            .map(PathBuf::from)
+            .ok_or("KINECTIC_WINDOWS_EXE is unset.")?;
+        if !executable.is_absolute()
+            || !executable.is_file()
+            || !executable
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err(
+                "KINECTIC_WINDOWS_EXE must name an existing absolute WSL path to kinectic.exe."
+                    .into(),
+            );
+        }
+        Ok(Command::new(executable))
+    }
+
+    struct Session(Child);
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            // EOF on stdin asks the Windows side to stop USB and release it.
+            drop(self.0.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
+    pub fn stream(
+        stop: &AtomicBool,
+        hd: bool,
+        mut emit: impl FnMut(Frame, Photo),
+    ) -> Result<(), String> {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut command = command()?;
+        command.arg("--bridge-stdio");
+        if hd {
+            command.arg("hd");
+        }
+        let mut session = Session(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|error| format!("Launch the Windows Kinect bridge: {error}"))?,
+        );
+        let mut stream =
+            io::BufReader::with_capacity(1024 * 1024, session.0.stdout.take().unwrap());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut magic = [0; MAGIC.len()];
+            let hello = stream.read_exact(&mut magic).and_then(|()| {
+                if &magic == MAGIC {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Incompatible Windows Kinect bridge protocol",
+                    ))
+                }
+            });
+            if let Err(error) = hello {
+                let _ = tx.send(Err(error));
+                return;
+            }
+            loop {
+                let frame = read_frame(&mut stream, hd);
+                let end = frame.is_err();
+                if tx.send(frame).is_err() || end {
+                    break;
+                }
+            }
+        });
+        let mut last = Instant::now();
+        let result = loop {
+            if stop.load(Ordering::Relaxed) {
+                break Ok(());
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok((frame, photo))) => {
+                    emit(frame, photo);
+                    last = Instant::now();
+                }
+                Ok(Err(error)) => break Err(format!("Read Windows Kinect bridge: {error}")),
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if last.elapsed() >= Duration::from_secs(15) =>
+                {
+                    break Err(
+                        "Timed out waiting for frames from the Windows Kinect bridge.".into(),
+                    )
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err("The Windows Kinect bridge disconnected.".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+        drop(rx);
+        drop(session);
+        let _ = reader.join();
+        result
+    }
+
+    pub fn tilt(degrees: Option<i32>) -> Result<f32, String> {
+        let mut command = command()?;
+        command.arg("--tilt");
+        if let Some(degrees) = degrees {
+            command.arg(degrees.to_string());
+        }
+        let output = command
+            .output()
+            .map_err(|error| format!("Launch Windows Kinect tilt: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Windows Kinect tilt failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let response = String::from_utf8_lossy(&output.stdout);
+        response
+            .trim()
+            .strip_prefix("Tilt ")
+            .and_then(|value| value.strip_suffix(" degrees"))
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|angle| angle.is_finite() && angle.abs() <= 32.0)
+            .ok_or_else(|| "Windows Kinect tilt returned an invalid response.".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::{enabled, stream, tilt};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_round_trip_in_both_modes() {
+        for hd in [false, true] {
+            let mut wire = Vec::new();
+            let mut depth = vec![0; PIXELS];
+            depth[17] = 1123;
+            let frame = Frame {
+                width: WIDTH,
+                height: HEIGHT,
+                depth: depth.clone(),
+                rgb: vec![[5, 50, 240]; PIXELS],
+                fx: 582.,
+                fy: 583.,
+                cx: 321.,
+                cy: 240.,
+            };
+            let photo = vec![[128, 240, 5]; photo_size(hd)];
+            write_frame(&mut wire, frame, photo.clone(), hd).unwrap();
+            let (decoded, received) = read_frame(&mut wire.as_slice(), hd).unwrap();
+            assert_eq!(decoded.depth, depth);
+            assert_eq!(decoded.rgb[12], [5, 50, 240]);
+            assert_eq!(
+                [decoded.fx, decoded.fy, decoded.cx, decoded.cy],
+                [582., 583., 321., 240.]
+            );
+            assert_eq!(received, photo);
+            assert!(read_frame(&mut &wire[..wire.len() - 1], hd).is_err());
+        }
+    }
+}

@@ -43,3 +43,21 @@ Keep `kinectic.exe`, `freenect.dll` and `libusb-1.0.dll` together. A Windows loa
 ## Check capture
 
 From the Kinectic project directory, run `cargo run --release -- --probe` to check frame capture or `cargo run --release` to open the viewer. The OpenKinect backend opens the first detected camera and streams 640×480 metric depth with color aligned to the depth image using the camera's calibration.
+
+## WSL2
+
+Kinectic can run the Linux viewer and reconstruction process under WSLg while Windows reads the Kinect. This path uses local process pipes. Keep the camera attached to Windows and close other live camera windows. USB/IP is unnecessary. On the tested PC, direct USB/IP enumeration worked but full frame delivery failed.
+
+Install the Windows build of the same version in the standard local Programs folder or set `KINECTIC_WINDOWS_EXE` to its absolute WSL path. In Ubuntu 24.04, from the source tree, run the following with a current Rust toolchain.
+
+```sh
+sudo apt install build-essential pkg-config libfreenect-dev libusb-1.0-0-dev libwayland-dev libegl-dev libxkbcommon-x11-0
+export CARGO_TARGET_DIR="$HOME/.cache/kinectic/target"
+cargo build --release --locked
+bash tools/wsl.sh --probe
+bash tools/wsl.sh --tilt
+bash tools/wsl.sh --verify-hd
+bash tools/wsl.sh
+```
+
+The optional `KINECTIC_WSL_NVIDIA=1` setting selects WSLg X11 and the Mesa D3D12 NVIDIA adapter. Use `KINECTIC_LINUX_EXE` to select an alternate Linux binary. To run the synthetic Linux camera tests without hardware, unset `KINECTIC_WINDOWS_EXE` and run `bash tools/check_linux.sh "$CARGO_TARGET_DIR/release/kinectic"`.

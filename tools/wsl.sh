@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Run the Linux Kinectic app with its camera owned by Windows.
+set -euo pipefail
+
+if [[ -z ${KINECTIC_WINDOWS_EXE:-} ]]; then
+    if ! localappdata=$(cmd.exe /d /c 'echo %LOCALAPPDATA%' | tr -d '\r'); then
+        printf 'Could not read Windows LOCALAPPDATA. Set KINECTIC_WINDOWS_EXE.\n' >&2
+        exit 1
+    fi
+    windows_data=$(wslpath -u "$localappdata")
+    for candidate in "$windows_data/Kinectic/kinectic.exe" "$windows_data/Programs/Kinectic/kinectic.exe"; do
+        if [[ -f "$candidate" ]]; then
+            KINECTIC_WINDOWS_EXE=$candidate
+            break
+        fi
+    done
+    if [[ -z ${KINECTIC_WINDOWS_EXE:-} ]]; then
+        printf 'Set KINECTIC_WINDOWS_EXE to the absolute WSL path of the Windows kinectic.exe.\n' >&2
+        exit 1
+    fi
+fi
+export KINECTIC_WINDOWS_EXE
+
+# With a hybrid-GPU machine, opt in to WSLg X11 and Mesa's NVIDIA adapter.
+if [[ ${KINECTIC_WSL_NVIDIA:-0} == 1 ]]; then
+    export WINIT_UNIX_BACKEND=x11
+    unset WAYLAND_DISPLAY WAYLAND_SOCKET
+    export GALLIUM_DRIVER=d3d12
+    export LD_LIBRARY_PATH=/usr/lib/wsl/lib:${LD_LIBRARY_PATH:-}
+    export MESA_LOADER_DRIVER_OVERRIDE=d3d12
+    export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA
+fi
+
+binary=${KINECTIC_LINUX_EXE:-"$HOME/.cache/kinectic/target/release/kinectic"}
+if [[ ! -x "$binary" ]]; then
+    printf 'Set KINECTIC_LINUX_EXE to the built Linux executable. Missing: %s\n' "$binary" >&2
+    exit 1
+fi
+exec "$binary" "$@"

@@ -7,8 +7,8 @@ pub const MUTED: Color32 = Color32::from_rgb(181, 178, 190);
 pub const LILAC: Color32 = Color32::from_rgb(194, 161, 255);
 pub const ROYAL: Color32 = Color32::from_rgb(102, 35, 220);
 pub const VIOLET: Color32 = Color32::from_rgb(151, 93, 255);
-pub fn pixel(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("Pixel".into()))
+pub fn title(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Title".into()))
 }
 
 fn bayer(x: usize, y: usize) -> f32 {
@@ -164,14 +164,14 @@ pub fn path_plot(ui: &mut Ui, path: &[Vec2], forward: Vec2) {
         r.left_top() + vec2(8., 6.),
         Align2::LEFT_TOP,
         "TOP VIEW",
-        FontId::monospace(11.),
+        FontId::proportional(11.),
         MUTED,
     );
     p.text(
         r.right_bottom() - vec2(8., 6.),
         Align2::RIGHT_BOTTOM,
         format!("{:.0} cm from start", last.length() * 100.),
-        FontId::monospace(11.),
+        FontId::proportional(11.),
         PALE,
     );
 }

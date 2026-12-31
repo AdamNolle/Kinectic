@@ -6,17 +6,17 @@ For a Windows download, extract the entire ZIP and open **Set up camera.cmd** be
 
 ## Your first scan
 
-1. Start Kinectic. Choose **Object**, **Room**, **Person** or **Close-up**. Use **Motor tilt → Read** to check elevation. Clear space around the head, choose an angle, then press **Move**. Leave the motor still during capture.
+1. Start Kinectic. Choose **Object**, **Room**, **Person** or **Close-up**. Use **Down 5°**, **Up 5°** or **Level** in Motor tilt. For a specific target, adjust the slider and press **Move**. The measured angle updates after the motor settles. While inspecting an existing scan, expand **Kinect controls** for the same controls. Leave the motor still during capture.
 2. Set **Near** and **Far** to isolate the surface. Object mode also crops the image around the center. Start around 0.8–1.2 m for a matte object. Avoid direct sun, mirrors and glass. Room mode starts at 0.7–4 m. The nominal sensor limits are more restrictive than the sliders.
 3. Use **Capture still** for a stationary nine-frame depth stack. For more coverage, choose **Start multi-view scan**, keep the subject still and move the sensor slowly. Maintain overlap with the last view and keep corners or curved geometry visible. The live image shows the camera view. Watch accepted and rejected frames. Retrace your last movement if tracking slips. Click **Finish scan**. Close-up mode stacks 21 frames and selects the central surface.
 4. In **Inspect**, drag to orbit, right-drag to pan, scroll to zoom and click two surface points for a distance. **Set scale from a known length** applies a uniform correction. Use a long physical reference in the scene, then verify a different reference at another depth. The scale correction does not repair local depth distortion.
-5. Save a **PLY** to reopen in Kinectic or use it with MCP. Choose **Blender + OpenSCAD** to generate a sibling CAD folder with the mesh, measurement JSON, a Blender setup script and an OpenSCAD file. See [CAD instructions](docs/cad.md). OBJ and PLY use meters. STL coordinates use millimeters.
+5. Save a **PLY** to reopen in Kinectic or use it with MCP. Use the MCP tool `export_cad_bundle` or the CLI option `--cad` to generate a CAD folder with the mesh, measurement JSON, a Blender setup script and an OpenSCAD file. See [CAD instructions](docs/cad.md). OBJ and PLY use meters. STL coordinates use millimeters.
 
 ### Color, missing surfaces and speed
 
 - **Fast color** streams 640 × 480 at up to 30 fps. Use this mode while walking. **High resolution** captured 1280 × 959 native color at about 12 fps with paired 640 × 480 depth on the tested Xbox 360 model 1473. Hold still or move very slowly. The camera delivers 960 Bayer rows on this unit. The USB library drops part of the last row, so Kinectic keeps the 959 intact rows. Use Fast color if your camera does not support this stream.
 - The live mesh uses all accepted frames. A bounded worker refreshes a coarser mesh up to four times a second. The GPU can redraw the same geometry faster while orbiting. **Highlight open edges** marks holes and outer boundaries in purple. **Find depth gaps** shows areas of missing depth between valid readings. Move slightly sideways while keeping corners in view. A real opening can also look like a gap. Unseen surfaces behind objects cannot be inferred.
-- **Inspect → Original photos** keeps up to 24 distinct views, preferring sharper images from similar viewpoints. Save these separately before starting another scan. They include the background, even when the mesh is cropped. PLY stores vertex colors only. No room images are sent to the assistant automatically.
+- **Inspect → Original photos** keeps up to 24 distinct views, preferring sharper images from similar viewpoints. Choose **Save photos + depth** before starting another scan. The folder includes full color originals, corresponding 16-bit depth PNGs in millimeters (zero means invalid), aligned RGB, depth intrinsics and camera poses in the original capture coordinate frame. The exported depth images reflect any masking applied before fusion. The exported source data stays in the original scale when you rescale a mesh. They include the background, even when the mesh is cropped. PLY stores vertex colors only. No room images are sent to the assistant automatically.
 - **Library** lists saved meshes from Kinectic Sessions and Kinectic Scans. Only the configured MCP root is shared with an MCP client.
 
 ### Scanning a person
@@ -27,7 +27,7 @@ The section slider measures a connected outline at a fraction of the trimmed upr
 
 ## AI and privacy
 
-**Assistant** works on a finished or reopened scan. Select OpenAI and enter your API key for this session, or set `OPENAI_API_KEY`. The low-cost default is configurable. API charges are separate from a ChatGPT subscription. Local Ollama uses an installed model on localhost port 11434. The image checkbox sends a color rendering of the current angle even when the viewport uses a different material. Each question is independent. Measurements accompany it, and the image option resets after each send.
+Run `kinectic --mcp-config` to print JSON for a local MCP client. The client launches Kinectic on demand and discovers the available tools, resources and prompt. No AI key or sign-in is needed in the desktop app. Save a PLY to **Kinectic Scans** to make it available to the default server. Keep private scans in **Kinectic Sessions**.
 
 The [MCP server](docs/mcp.md) runs over stdio. Keep meshes you want available to AI in the configured scan directory. A connected client can read those scans and request previews. Store private files elsewhere. Camera capture requires explicit opt-in through the server environment. Close live view before opening the same camera from another process.
 
@@ -35,7 +35,7 @@ The [MCP server](docs/mcp.md) runs over stdio. Keep meshes you want available to
 
 Use current stable Rust with the committed lockfile. The native viewport needs desktop OpenGL 3.3 or newer. Windows x64 uses Visual Studio 2022 C++ Build Tools, CMake, Git and Windows tar. Run `./tools/windows.ps1` in PowerShell. It downloads pinned libusb and OpenKinect sources, builds the app and places the DLLs in `target/release`. For a new compatible camera, review [driver setup](docs/freenect.md) before using the optional `-BindCamera` switch. The camera and [tilt motor](docs/motor.md) use different interfaces.
 
-On macOS or Linux install libfreenect and libusb, then run `cargo build --locked --release`. See [platform setup](docs/freenect.md). A native binary must be built for each operating system.
+On macOS or Linux install libfreenect and libusb, then run `cargo build --locked --release`. See [platform setup](docs/freenect.md). A native binary must be built for each operating system. Under WSL2, use the [Windows camera bridge](docs/freenect.md#wsl2) for real hardware.
 
 ```sh
 cargo test --locked --release

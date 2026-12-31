@@ -1,4 +1,5 @@
-mod advisor;
+#[cfg(any(windows, target_os = "linux"))]
+mod bridge;
 mod freenect;
 mod fusion;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +57,7 @@ mod motor;
 mod photos;
 mod pixels;
 mod render;
+mod studio;
 mod sweep;
 mod ui;
 use capture::Settings;
@@ -122,16 +124,18 @@ fn capture_file(path: &Path, preset_name: &str, hd: bool) -> Result<String, Stri
             capture::process(&mut f, s)
         } {
             Ok(()) => {
-                frames.push(f);
                 if hd {
                     photos::Photo {
-                        frame: frames.len(),
+                        frame: frames.len() + 1,
+                        observation: std::sync::Arc::new(f.clone()),
+                        up: [0., 1., 0.],
                         position: [0.; 3],
                         forward: [0., 0., -1.],
                         pixels: std::sync::Arc::new(raw),
                     }
                     .retain(&mut photos)
                 }
+                frames.push(f);
             }
             Err(e) => {
                 frames.clear();
@@ -272,6 +276,10 @@ fn verify(hd: bool, seconds: u64) -> Result<(), String> {
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("--bridge-stdio") if args.len() == 1 || (args.len() == 2 && args[1] == "hd") => {
+            bridge::serve(args.len() == 2)
+        }
         Some("--probe") => probe(),
         Some("--tilt") => {
             let angle = if let Some(arg) = args.get(1) {
@@ -282,6 +290,13 @@ fn main() -> Result<(), String> {
             println!("Tilt {angle:.1} degrees");
             Ok(())
         }
+        Some("--mcp-config") if args.len()==1 => {
+            let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+            let config=serde_json::json!({"mcpServers":{"kinectic":{"command":exe,"args":["--mcp",ui::scan_dir()]}}});
+            println!("{}",serde_json::to_string_pretty(&config).map_err(|e|e.to_string())?);
+            Ok(())
+        }
+        Some("--mcp") if args.len()==1=>mcp::serve(ui::scan_dir()),
         Some("--mcp") if args.len() == 2 => mcp::serve(args[1].clone().into()),
         Some("--cad") if args.len() == 3 => cad::bundle(Path::new(&args[1]), Path::new(&args[2])),
         Some("--sweep") if args.len()==4=>sweep::record(&args[1],args[2].parse().map_err(|_|"Use whole seconds")?,Path::new(&args[3])),
@@ -301,7 +316,7 @@ fn main() -> Result<(), String> {
         None => ui::launch(),
         _ => Err(concat!(
             "Usage: kinectic [--probe | --verify [SECONDS] | --verify-hd [SECONDS] | --tilt [DEGREES] | --benchmark FILE.ply | --open FILE.ply | ",
-            "--capture[-hd] close|object|room|body NEW.ply | --sweep PROFILE SECONDS NEW.ply | --mcp DIRECTORY | --cad FILE.ply NEW_DIRECTORY]"
+            "--capture[-hd] close|object|room|body NEW.ply | --sweep PROFILE SECONDS NEW.ply | --mcp [DIRECTORY] | --mcp-config | --cad FILE.ply NEW_DIRECTORY]"
         )
         .into()),
     }

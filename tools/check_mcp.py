@@ -29,7 +29,9 @@ with tempfile.TemporaryDirectory() as folder:
     for name, args in [
         ("list_scans", {}),
         ("inspect_scan", dict(scan=scan)),
-        ("measure_distance", dict(scan=scan,vertex_a=0,vertex_b=168*162)),
+        ("nearest_vertex",dict(scan=scan,point_m=[0,0,0])),
+    ("scan_boundaries",dict(scan=scan)),
+    ("measure_distance", dict(scan=scan,vertex_a=0,vertex_b=168*162)),
         ("section_at_height", dict(scan=scan,height_fraction=0.55)),
         ("preview_scan",dict(scan=scan)),
         ("export_scan",dict(scan=scan,output="mesh.obj")),
@@ -43,7 +45,7 @@ with tempfile.TemporaryDirectory() as folder:
     for r in responses:
         assert "result" in r and not r["result"].get("isError"),str(r)[:500]
     tools=responses[1]["result"]["tools"]
-    assert len(tools)==7 and all(t["name"]!="capture_scan" for t in tools)
+    assert len(tools)==9 and all(t["name"]!="capture_scan" for t in tools)
     picture=responses[-3]["result"]["content"][0]
     assert base64.b64decode(picture["data"]).startswith(b"\x89PNG")
     assert (Path(folder)/"mesh.obj").stat().st_size>1000

@@ -295,9 +295,9 @@ impl Camera {
                     .count() as f32
                     / (f.depth.len() / 8) as f32;
                 let mut message = String::new();
-                let prev_good = good;
-                let was = mode;
+
                 let mut map = None;
+                let mut observation = None;
                 let model = match if s.detail && mode == Mode::Burst {
                     Ok(())
                 } else {
@@ -322,6 +322,9 @@ impl Camera {
                         }
                         match mode {
                             Mode::Burst => {
+                                if interactive && burst.len() + 1 == s.samples() {
+                                    observation = Some(Arc::new(f.clone()));
+                                }
                                 burst.push(f);
                                 good = burst.len();
                                 if good == s.samples() {
@@ -348,6 +351,9 @@ impl Camera {
                                 match fusion.integrate(&f, s.near, s.far) {
                                     Ok(()) => {
                                         good += 1;
+                                        if interactive {
+                                            observation = Some(Arc::new(f));
+                                        }
                                         if interactive
                                             && last_snapshot.elapsed() >= Duration::from_millis(250)
                                             && mesher.as_ref().is_none_or(|task| task.is_finished())
@@ -382,14 +388,15 @@ impl Camera {
                         }
                     }
                 };
-                if interactive
-                    && good > prev_good
-                    && (was == Mode::Fuse || (was == Mode::Burst && mode == Mode::Review))
+                if let Some(observation) =
+                    observation.filter(|_| matches!(mode, Mode::Review | Mode::Fuse))
                 {
                     *accepted_photo.lock().unwrap() = Some((
                         sequence,
                         crate::photos::Photo {
                             frame: good,
+                            up: fusion.up(),
+                            observation,
                             position: fusion.position(),
                             forward: fusion.orientation(),
                             pixels: raw,
