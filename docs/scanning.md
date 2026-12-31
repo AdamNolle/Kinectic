@@ -149,6 +149,8 @@ For one timed portrait, choose **Person → Still**, keep the **15-second timer*
 
 **Closer views.** Center the torso and use the vertical span shown beside the preview. At about 1 m the camera sees roughly 0.83 m from top to bottom. To keep the full figure, start farther back and move in gradually with overlapping views. If tracking pauses, return to the last part of the person you scanned. The app checks each new view against earlier body surfaces before adding it to the mesh.
 
+Start with a clear view of the torso before moving toward a hand or foot. During handheld capture and replay, a partial view can extend an established body surface when enough depth samples match it. The mask follows narrow edges across short breaks in depth and checks the floor near the feet. It keeps the measured pixels on either side of a gap. A missing fingertip or the underside of a shoe still needs another angle.
+
 **Saving.** Handheld and Still save a colored PLY in **Kinectic Sessions** when you finish. Open **Library** to find it. Clear **Save body mesh on finish** before scanning to keep the mesh in memory. **Save as…** makes a copy. To save original photos too, choose **Export → Save mesh with HD photos** and keep the private photo folder beside the PLY.
 
 **After a USB interruption.** Leave the Kinect powered. Kinectic retries for up to 90 seconds while holding your scan. If retries stop, choose **Reconnect** to resume in the same mesh or **Finish partial scan** to keep the surface already captured.
@@ -182,6 +184,24 @@ Drag to orbit, right-drag to pan and scroll to zoom. Select several files with *
 - Click two points for their straight-line separation. Use a long reference at the same depth and check another length along a different axis. **Apply scale** changes the entire mesh. It cannot correct local distortion. Source photos, recorded depths and camera poses retain their original scale.
 - **Horizontal cross-section** traces a connected contour at the selected fraction of the trimmed vertical range. Width and depth are visible spans along the model axes. Perimeter requires a closed, sufficiently reliable outline. A single view rarely captures the full circumference.
 - Click a surface and open **Material hints**. Local color, coverage and deviation from a plane can suggest a wood-like or fabric-like appearance. Lighting, curved edges and sensor noise can give similar readings.
+
+## Smooth a copy
+
+In Review, open **Export → Smooth a copy**. Choose the subject, then **Save smoothed PLY…**. Use a new filename. The app writes the displayed orientation and vertex colors to a separate mesh. The original and its photo folder stay in place.
+
+| Profile | Maximum movement per vertex | Use it for |
+| --- | --- | --- |
+| Object | 1 mm | Fine surface noise on small parts |
+| Room | 4 mm | Ripples on large surfaces near corners and openings |
+| Person | 8 mm | Broad ripples on a body or clothing |
+
+These limits describe how far the filter may move a vertex. They say nothing about measurement accuracy. The filter follows connected triangles, holds open edges and sharp creases in place and leaves holes open. A tiny fragment may stay unchanged. Compare both meshes in **Clay** and verify dimensions on the original before using the copy for a fit.
+
+```sh
+kinectic --smooth object part.ply part-smooth.ply
+kinectic --smooth room studio.ply studio-smooth.ply
+kinectic --smooth body person.ply person-smooth.ply
+```
 
 ## Keep and recover data
 
@@ -242,6 +262,12 @@ kinectic --recover-sections Recording-123456 Sections 10
 kinectic --benchmark-scan Recording-123456 1
 ```
 
-The recovery folder includes a JSON manifest with poses by section and skipped views. The benchmark replays 120 saved depth and aligned-color pairs at a target of 12 per second from a one-based starting view. It exercises the tracker, live surface and viewport without opening the camera. USB transfer, HD decoding and archive writing are outside this test.
+Recovery tries to match the last good room view across up to three missed views. A longer tracking break starts a separate section. If you finish a live scan while the previous section is still saving, Kinectic waits for that save and keeps the next section once tracking has verified it.
+
+**Close details.** Recovery checks consecutive rejected views for depth between 450 and 699 mm. When two or more views align, it saves a separate `Detail-…ply` with voxel spacing of at most 4 mm. The room uses the normal 700–4000 mm range. Each detail has its own origin. Check the fit against a known reference before placing it in a room. These short distances can produce unreliable depth, so start farther back when recording.
+
+The recovery folder includes `sections.json` with each mesh's depth range, voxel spacing, poses and a list of skipped views. Views that yield no mesh stay on the skipped list unless the close pass recovers them.
+
+The benchmark replays 120 saved depth and aligned-color pairs at a target of 12 per second from a one-based starting view. It exercises the tracker, live surface and viewport without opening the camera. USB transfer, HD decoding and archive writing are outside this test.
 
 [Back to Kinectic](../README.md)
