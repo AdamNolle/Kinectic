@@ -46,6 +46,8 @@ with tempfile.TemporaryDirectory() as folder:
         assert "result" in r and not r["result"].get("isError"),str(r)[:500]
     tools=responses[1]["result"]["tools"]
     assert len(tools)==9 and all(t["name"]!="capture_scan" for t in tools)
+    nearest = responses[-7]["result"]["structuredContent"]
+    assert nearest["material_hint"] and not nearest["material_identification_verified"]
     picture=responses[-3]["result"]["content"][0]
     assert base64.b64decode(picture["data"]).startswith(b"\x89PNG")
     assert (Path(folder)/"mesh.obj").stat().st_size>1000

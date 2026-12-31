@@ -181,7 +181,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                     "serverInfo": {"name": "Kinectic", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Start with list_scans. Use inspect_scan for bounds, preview_scan for color, nearest_vertex for zero-based measurement IDs and scan_boundaries for open edges. Paths are single filenames relative to the configured scan directory. Only create exports on request."
+                    "instructions": "Start with list_scans. Use inspect_scan for bounds, preview_scan for color, nearest_vertex for local appearance hints and zero-based measurement IDs and scan_boundaries for open edges. Paths are single filenames relative to the configured scan directory. Only create exports on request."
                 }));
             }
             _ => {}
@@ -264,7 +264,7 @@ impl Server {
         let mut tools = vec![
             tool("list_scans", "List local Kinectic PLY files.", json!({ "cursor": { "type": "string" } }), &[], true),
             tool("inspect_scan", "Get mesh counts, world-space bounds and dimensions.", json!({"scan":scan()}), &["scan"], true),
-            tool("nearest_vertex","Find the closest observed vertex to a point in model meters. Use its ID to measure distances.",json!({
+            tool("nearest_vertex","Find the closest observed vertex to a point in model meters. Use its ID to measure distances. The material hint describes local appearance only and can be uncertain.",json!({
                 "scan":scan(),"point_m":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}
             }),&["scan","point_m"],true),
             tool("scan_boundaries","Count open edges and measure their total length, including outer rims and real openings.",json!({"scan":scan()}),&["scan"],true),
@@ -336,7 +336,11 @@ impl Server {
                     })
                     .min_by(|a, b| a.2.total_cmp(&b.2))
                     .ok_or("Empty model")?;
-                json!({"vertex_id":id,"point_m":pos.to_array(),"offset_mm":dist.sqrt()*1000.})
+                json!({
+                    "vertex_id":id, "point_m":pos.to_array(), "offset_mm":dist.sqrt()*1000.,
+                    "material_hint": crate::material::inspect(&model, pos.as_vec3()),
+                    "material_identification_verified": false
+                })
             }
             "scan_boundaries" => {
                 let model = self.load(scan)?;

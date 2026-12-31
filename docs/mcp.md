@@ -27,7 +27,7 @@ The server negotiates MCP versions 2025-11-25, 2025-06-18, 2025-03-26, and 2024-
 | --- | --- |
 | `list_scans` | Lists PLY filenames. Pass the returned `nextCursor` as `cursor` to continue a long list. |
 | `inspect_scan` | Takes `scan`. Returns vertex and triangle counts, bounds, dimensions in millimeters, and the valid range of vertex IDs. |
-| `nearest_vertex` | Takes `scan` and a three-number `point_m` in mesh coordinates. Returns the nearest measured vertex ID, its position and offset in millimeters. |
+| `nearest_vertex` | Takes `scan` and a three-number `point_m` in mesh coordinates. Returns the nearest measured vertex ID, its position in meters, offset in millimeters and a local `material_hint`. The hint uses color and geometry around the returned vertex. Check the offset before interpreting it. Material identity is unverified. |
 | `scan_boundaries` | Counts edges belonging to one triangle and reports their combined length. Includes real openings and the outside rim. |
 | `measure_distance` | Takes `scan`, `vertex_a`, and `vertex_b`. IDs are zero-based PLY vertex indices. Reports the straight-line distance in millimeters. |
 | `section_at_height` | Takes `scan` and either `height_m` in scan coordinates or `height_fraction` from 0 to 1. Reports the resulting section height, width, depth, and perimeter if the contour closes. |
