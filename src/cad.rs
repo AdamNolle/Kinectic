@@ -141,8 +141,8 @@ pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()
     use std::ffi::{c_char, c_int, c_uint, CString};
     use std::os::unix::ffi::OsStrExt;
 
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let dest = CString::new(dest.as_os_str().as_bytes())?;
+    let source_c = CString::new(source.as_os_str().as_bytes())?;
+    let dest_c = CString::new(dest.as_os_str().as_bytes())?;
     #[cfg(target_os = "linux")]
     let result = {
         const AT_FDCWD: c_int = -100;
@@ -160,9 +160,9 @@ pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()
         unsafe {
             renameat2(
                 AT_FDCWD,
-                source.as_ptr(),
+                source_c.as_ptr(),
                 AT_FDCWD,
-                dest.as_ptr(),
+                dest_c.as_ptr(),
                 RENAME_NOREPLACE,
             )
         }
@@ -174,13 +174,51 @@ pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()
             fn renamex_np(old: *const c_char, new: *const c_char, flags: c_uint) -> c_int;
         }
         // Both C strings live through the call.
-        unsafe { renamex_np(source.as_ptr(), dest.as_ptr(), RENAME_EXCL) }
+        unsafe { renamex_np(source_c.as_ptr(), dest_c.as_ptr(), RENAME_EXCL) }
     };
     if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        return Ok(());
     }
+    let error = io::Error::last_os_error();
+    // WSL's Windows mounts reject RENAME_NOREPLACE with EINVAL.
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(22 | 38 | 95)) {
+        return publish_reserved(source, dest);
+    }
+    Err(error)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_reserved(source: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    // mkdir atomically claims a new name. Only an empty reservation is
+    // visible before rename publishes all the files at once.
+    fs::DirBuilder::new().mode(0o700).create(dest)?;
+    if let Err(error) = fs::rename(source, dest) {
+        let _ = fs::remove_dir(dest);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn reserved_publication_requires_a_fresh_name_and_moves_all_files() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("stage");
+    let existing = root.path().join("existing");
+    let dest = root.path().join("views");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("views.json"), "[]").unwrap();
+    fs::create_dir(&existing).unwrap();
+    assert_eq!(
+        publish_reserved(&source, &existing).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read_dir(&existing).unwrap().count(), 0);
+    publish_reserved(&source, &dest).unwrap();
+    assert_eq!(fs::read_to_string(dest.join("views.json")).unwrap(), "[]");
+    assert!(!source.exists());
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
