@@ -37,6 +37,46 @@ cl.exe /EHsc /MT /O2 tools/winusb.cpp /Fo:target/winusb.obj /Fe:target/winusb.ex
 
 The packaging script writes `dist/Kinectic-Windows-x64.zip` and prints its SHA-256. It checks the assembled x64 binaries, the pinned OpenKinect checkout and DLL, and the libusb binary and source hashes. It packages the required files from explicit paths. It looks up `vcruntime140.dll` in the Visual Studio x64 redistributable directory. Use `-VCRuntime <path>` to give it that file directly. Packaging does not launch Kinectic or run camera setup. [OpenKinect source revision](https://github.com/OpenKinect/libfreenect/tree/09a1f098040d00e6070c18174904547ec31d2774) · [libusb 1.0.30 source and binaries](https://github.com/libusb/libusb/releases/tag/v1.0.30)
 
-## macOS and Linux
+## Linux x64
 
-The Windows ZIP is for Windows x64. Build a native executable and install libusb and optionally libfreenect for macOS or Linux. Linux may require OpenKinect's udev rules and reconnecting the sensor. Model 1473 tilt has the same device-side firmware requirement after power loss. [Platform setup](freenect.md)
+The [release downloads](https://github.com/AdamNolle/Kinectic/releases/latest) target x86-64 computers with glibc 2.39 or newer. Use the Debian package on Ubuntu 24.04. It installs a desktop launcher and a udev rule for active local users of the two Kinect v1 camera models and the dedicated motor on model 1414.
+
+```sh
+sudo apt install ./Kinectic-Linux-x64.deb
+```
+
+Reconnect the powered Kinect after installation. Start **Kinectic** from Applications or run `kinectic` in a terminal. Model 1473 uses a separate audio control interface for tilt. See [motor setup](motor.md) for firmware and permission requirements.
+
+### Portable archive
+
+Install libusb 1.0, OpenGL and the desktop libraries for X11 or Wayland. The example below uses an existing Ubuntu 24.04 desktop.
+
+```sh
+sudo apt install libusb-1.0-0
+tar -xzf Kinectic-Linux-x64.tar.gz
+./Kinectic/kinectic
+```
+
+If the camera appears in `./Kinectic/kinectic --device-info` but the desktop user cannot open it, review the included rule. On a system using systemd-logind, install it and reconnect the sensor.
+
+```sh
+sudo install -m 644 Kinectic/70-kinectic.rules /etc/udev/rules.d/70-kinectic.rules
+sudo udevadm control --reload-rules
+```
+
+Use a matching [Windows bridge](freenect.md#wsl2) for WSL2. For older distributions, [build from source](../README.md#build-and-test) against the local system libraries.
+
+### Build the Linux packages
+
+Run the following on Ubuntu x64 with stable Rust, Python 3, binutils and dpkg installed.
+
+```sh
+cargo build --release --locked
+bash tools/package-linux.sh
+```
+
+The script reads the minimum glibc version from the executable. It stages both packages, extracts them, compares the binaries and tests the MCP server before writing the files to `dist/`. Pass the release binary path as the first argument if you use a custom target directory.
+
+## macOS
+
+Build the native executable with libusb and optionally libfreenect. See the [macOS setup guide](freenect.md#macos).

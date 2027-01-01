@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Kinectic</title>
+  <linearGradient id="purple" x2="0" y2="1">
+    <stop stop-color="#8d4af0"/>
+    <stop offset="1" stop-color="#5320c0"/>
+  </linearGradient>
+  <path fill="url(#purple)" d="M36 6H220L250 36V220L220 250H36L6 220V36Z"/>
+  <path fill="#faf9ff" fill-rule="evenodd" d="M44 92H212V104H224V152H212V164H44V152H32V104H44Z
+    M56 116H80V140H56Z M104 116H128V140H104Z M164 116H188V140H164Z"/>
+</svg>

@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, macos-latest, ubuntu-latest]
+        os: [windows-2022, macos-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -23,6 +23,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y libfreenect-dev
           bash tools/check_linux.sh target/release/kinectic
+          bash tools/package-linux.sh
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Kinectic-Linux-x64
+          path: |
+            dist/Kinectic-Linux-x64.tar.gz
+            dist/Kinectic-Linux-x64.deb
+          if-no-files-found: error
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
