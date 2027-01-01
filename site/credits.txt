@@ -1,18 +1,15 @@
 Kinectic
 https://github.com/AdamNolle/Kinectic
 
-The interactive study uses a cropped and simplified copy of Ephebe from
-Oliver Laric’s Three D Scans. The original is held by the Museo Archeologico
-Nazionale in Florence. The 2014 scan was made with a Creaform Go!SCAN 3D.
-The website renders its own lighting, wireframe and point effects. The study
-illustrates ways of viewing geometry. It is independent of Kinect capture
-quality and the measurements shown on this page.
+Xbox 360 Kinect photograph
+Evan-Amos released the photograph into the public domain. The page displays
+the full 3820 × 1320 PNG. The labels and background are separate layers.
+https://commons.wikimedia.org/wiki/File:Xbox-360-Kinect-Standalone.png
+https://upload.wikimedia.org/wikipedia/commons/6/67/Xbox-360-Kinect-Standalone.png
 
-Model and source archive
-https://threedscans.com/museo-archeologico-nazionale/efebo/
-https://threedscans.com/wp-content/uploads/2016/02/Ephebe.obj.zip
-The archive permits reuse without copyright restrictions.
-https://dam.org/museum/artists_ui/artists/laric-oliver/
+Front sensor layout
+See Figure 1a for the infrared projector, color camera and infrared camera.
+https://www.mva-org.jp/Proceedings/2011CD/papers/09-31.pdf
 
 App icon and Review screenshot from Kinectic
 https://github.com/AdamNolle/Kinectic/blob/main/assets/kinectic.png

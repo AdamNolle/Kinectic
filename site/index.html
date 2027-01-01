@@ -8,8 +8,8 @@
   <meta name="theme-color" content="#0b0a0e">
   <meta property="og:title" content="Kinectic — 3D scanning for Xbox 360 Kinect">
   <meta property="og:description" content="Watch a 3D model take shape as you move. Scan, measure and export on your desktop.">
-  <meta property="og:image" content="https://adamnolle.github.io/Kinectic/media/share.png">
-  <meta property="og:image:alt" content="Kinectic's interactive sculpture with a shaded surface and violet point cloud">
+  <meta property="og:image" content="https://adamnolle.github.io/Kinectic/media/kinect-preview.png">
+  <meta property="og:image:alt" content="The original Xbox 360 Kinect with its infrared projector and camera labeled">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://adamnolle.github.io/Kinectic/">
   <meta name="twitter:card" content="summary_large_image">
@@ -21,7 +21,6 @@
   <link rel="preload" href="media/archivo.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
   <script defer src="page.js"></script>
-  <script defer src="viewer.js"></script>
 </head>
 <body id="top">
   <a class="skip" href="#main">Skip to content</a>
@@ -52,22 +51,36 @@
         <p class="availability">Windows and Linux <span>·</span> macOS from source</p>
       </div>
 
-      <figure class="viewer" data-mode="0" aria-label="Interactive example of a scanned sculpture">
+      <figure class="sensor" data-part="depth" aria-label="Explore the Xbox 360 Kinect">
         <div class="stage">
-          <img class="poster" src="media/study.webp" alt="Head and shoulders of a classical sculpture dissolving into violet points" width="1140" height="1000" fetchpriority="high">
-          <canvas role="img" tabindex="-1" aria-label="3D sculpture. Drag or press arrow keys to rotate. Home resets the angle." aria-describedby="model-credit"></canvas>
-          <div class="beam" aria-hidden="true"></div>
           <div class="guide" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-          <button class="reset" aria-label="Reset angle" title="Reset angle"><svg class="icon i-rotate-ccw" aria-hidden="true"><use href="media/icons.svg#rotate-ccw"/></svg></button>
-          <span class="hint" aria-hidden="true"><svg class="icon i-rotate-3d" aria-hidden="true"><use href="media/icons.svg#rotate-3d"/></svg> Drag to rotate</span>
+          <div class="light-table" aria-hidden="true"></div>
+          <a class="hardware-photo" href="media/xbox-360-kinect.png" aria-label="Enlarge the Xbox 360 Kinect photograph">
+            <img src="media/xbox-360-kinect.png" width="3820" height="1320" fetchpriority="high"
+              alt="Original black Xbox 360 Kinect with three optical windows and its motorized stand">
+            <span><svg class="icon i-expand" aria-hidden="true"><use href="media/icons.svg#expand"/></svg></span>
+          </a>
+          <div class="labels">
+            <div data-for="depth">
+              <span class="projector">IR projector</span>
+              <span class="infrared">IR camera</span>
+            </div>
+            <span data-for="color" class="rgb">Color camera</span>
+            <span data-for="tilt" class="tilt">Tilt motor</span>
+          </div>
         </div>
-        <div class="toolbar" role="group" aria-label="Display model as">
-          <button data-view="0" aria-pressed="true"><svg class="icon i-scan-line" aria-hidden="true"><use href="media/icons.svg#scan-line"/></svg> Scan</button>
-          <button data-view="2" aria-pressed="false"><svg class="icon i-grip" aria-hidden="true"><use href="media/icons.svg#grip"/></svg> Points</button>
-          <button data-view="3" aria-pressed="false"><svg class="icon i-waypoints" aria-hidden="true"><use href="media/icons.svg#waypoints"/></svg> Wireframe</button>
-          <button data-view="1" aria-pressed="false"><svg class="icon i-box" aria-hidden="true"><use href="media/icons.svg#box"/></svg> Solid</button>
-        </div>
-        <figcaption id="model-credit">Reference model from <a href="https://threedscans.com/museo-archeologico-nazionale/efebo/">Three D Scans</a></figcaption>
+        <figcaption>
+          <div class="toolbar" role="group" aria-label="Explore the hardware">
+            <button data-part="depth" aria-pressed="true"><svg class="icon i-scan-line" aria-hidden="true"><use href="media/icons.svg#scan-line"/></svg> Depth</button>
+            <button data-part="color" aria-pressed="false"><svg class="icon i-aperture" aria-hidden="true"><use href="media/icons.svg#aperture"/></svg> Color</button>
+            <button data-part="tilt" aria-pressed="false"><svg class="icon i-move-vertical" aria-hidden="true"><use href="media/icons.svg#move-vertical"/></svg> Tilt</button>
+          </div>
+          <div class="explain" aria-live="polite" aria-atomic="true">
+            <p data-for="depth">The projector casts a pattern of infrared dots. The IR camera reads the pattern to measure depth.</p>
+            <p data-for="color">The center camera captures color photos. Kinectic lines them up with the depth map to texture the mesh.</p>
+            <p data-for="tilt">The motor in the base tilts the sensor up and down. Use Solo mode to scan yourself hands-free.</p>
+          </div>
+        </figcaption>
       </figure>
     </section>
 
@@ -215,14 +228,14 @@
       <a href="#top">Back to top <svg class="icon i-arrow-up" aria-hidden="true"><use href="media/icons.svg#arrow-up"/></svg></a>
     </div>
     <div class="credit">
-      <span>3D study adapted from <a href="https://threedscans.com/museo-archeologico-nazionale/efebo/">Ephebe, Three D Scans</a> by Oliver Laric. Captured with a Creaform Go!SCAN 3D.</span>
+      <span>Xbox 360 Kinect photograph by <a href="https://commons.wikimedia.org/wiki/File:Xbox-360-Kinect-Standalone.png">Evan-Amos</a>.</span>
       <a href="credits.txt">Site credits</a>
     </div>
   </footer>
 
-  <dialog aria-label="Kinectic Review screenshot">
-    <button aria-label="Close screenshot"><svg class="icon i-x" aria-hidden="true"><use href="media/icons.svg#x"/></svg></button>
-    <img src="media/review.png" loading="lazy" alt="Kinectic Review sample model with dimensions and export options">
+  <dialog aria-label="Enlarged image">
+    <button aria-label="Close enlarged image"><svg class="icon i-x" aria-hidden="true"><use href="media/icons.svg#x"/></svg></button>
+    <img alt="">
   </dialog>
 </body>
 </html>
