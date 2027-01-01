@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/kinectic.svg" width="100" height="100" alt="Kinectic">
+  <img src="assets/kinectic.png" width="100" height="100" alt="Kinectic">
 </p>
 
 **Kinectic turns an Xbox 360 Kinect into a desktop 3D scanner.** Walk around a person, capture a room or inspect the lettering on a small object. Watch the mesh grow in real time, revisit missing surfaces and take measurements before you export.
@@ -9,8 +9,8 @@
 | Platform | Get Kinectic | Start the app |
 | --- | --- | --- |
 | Windows x64 | [Download ZIP](https://github.com/AdamNolle/Kinectic/releases/latest/download/Kinectic-Windows-x64.zip) | Extract the folder and run `kinectic.exe`. [Camera setup](docs/distribution.md#windows-x64-download) |
-| Ubuntu 24.04 x64 | [Download DEB](https://github.com/AdamNolle/Kinectic/releases/latest/download/Kinectic-Linux-x64.deb) | Install the package and open **Kinectic** from Applications. |
-| Linux x64 · glibc 2.39+ | [Download tar.gz](https://github.com/AdamNolle/Kinectic/releases/latest/download/Kinectic-Linux-x64.tar.gz) | Extract and run `./Kinectic/kinectic`. [Dependencies and USB access](docs/distribution.md#linux-x64) |
+| Linux x64 | [Portable download](https://github.com/AdamNolle/Kinectic/releases/latest/download/Kinectic-Linux-x64-portable.tar.gz) | Extract and run `./Kinectic/kinectic`. Supports glibc 2.17+ and musl 1.2. [Desktop and USB setup](docs/distribution.md#linux-x64) |
+| Debian / Ubuntu x64 | [Download DEB](https://github.com/AdamNolle/Kinectic/releases/latest/download/kinectic_0.1.0-2_amd64.deb) | Install the package and open **Kinectic** from Applications. |
 | macOS | [Build from source](#build-and-test) | Install `libusb` with Homebrew and follow [macOS setup](docs/freenect.md#macos). |
 
 [Release notes and checksums](https://github.com/AdamNolle/Kinectic/releases/latest) · [WSL2 setup](docs/freenect.md#wsl2) · [Troubleshooting](docs/freenect.md#check-capture)

@@ -39,43 +39,66 @@ The packaging script writes `dist/Kinectic-Windows-x64.zip` and prints its SHA-2
 
 ## Linux x64
 
-The [release downloads](https://github.com/AdamNolle/Kinectic/releases/latest) target x86-64 computers with glibc 2.39 or newer. Use the Debian package on Ubuntu 24.04. It installs a desktop launcher and a udev rule for active local users of the two Kinect v1 camera models and the dedicated motor on model 1414.
+Download [the portable archive](https://github.com/AdamNolle/Kinectic/releases/latest/download/Kinectic-Linux-x64-portable.tar.gz) for an x86-64 desktop. It includes native glibc and musl builds. The launcher selects the runtime used by your system. Keep the extracted directory together. No installer or FUSE is required.
 
 ```sh
-sudo apt install ./Kinectic-Linux-x64.deb
-```
-
-Reconnect the powered Kinect after installation. Start **Kinectic** from Applications or run `kinectic` in a terminal. Model 1473 uses a separate audio control interface for tilt. See [motor setup](motor.md) for firmware and permission requirements.
-
-### Portable archive
-
-Install libusb 1.0, OpenGL and the desktop libraries for X11 or Wayland. The example below uses an existing Ubuntu 24.04 desktop.
-
-```sh
-sudo apt install libusb-1.0-0
-tar -xzf Kinectic-Linux-x64.tar.gz
+tar -xzf Kinectic-Linux-x64-portable.tar.gz
 ./Kinectic/kinectic
 ```
 
-If the camera appears in `./Kinectic/kinectic --device-info` but the desktop user cannot open it, review the included rule. On a system using systemd-logind, install it and reconnect the sensor.
+Use a desktop with OpenGL 3.3 or newer, X11 or Wayland, and glibc 2.17+ or musl 1.2. The app uses your system's graphics driver and libusb 1.0. A desktop portal supplies file dialogs. The portable build supports x86-64. For another architecture, [build from source](../README.md#build-and-test) with a native Rust toolchain and desktop libraries.
+
+### Debian and Ubuntu
+
+The [Debian package](https://github.com/AdamNolle/Kinectic/releases/latest/download/kinectic_0.1.0-2_amd64.deb) installs the desktop launcher, dependencies and a USB rule for the camera and dedicated tilt motor. The package revision is 2. The application version is 0.1.0.
+
+```sh
+sudo apt install ./kinectic_0.1.0-2_amd64.deb
+```
+
+Reconnect the powered sensor and open **Kinectic** from Applications. For a quick device check, use `kinectic --device-info`.
+
+### Desktop libraries
+
+Start with your distribution's working graphics stack. These commands cover the USB library and common missing keyboard dependencies on an existing desktop.
+
+| Desktop distribution | Packages |
+| --- | --- |
+| Debian, Ubuntu, Mint, Pop!_OS | `sudo apt install libusb-1.0-0 libxkbcommon-x11-0` |
+| Fedora and related distributions | `sudo dnf install libusb1 libxkbcommon-x11` |
+| Arch and derivatives | `sudo pacman -S --needed libusb libxkbcommon-x11` |
+| openSUSE | `sudo zypper install libusb-1_0-0 libxkbcommon-x11-0` |
+| Alpine | `apk add libusb libxkbcommon-x11` as root |
+
+For a minimal Alpine desktop with Mesa, the viewer test also used `libx11 libxkbcommon libxcursor libxi libxrandr mesa-gl mesa-egl mesa-dri-gallium libxinerama wayland-libs-client wayland-libs-cursor`. Choose the graphics drivers for your GPU.
+
+On **NixOS**, run `nix-build ./Kinectic` in the directory containing the extracted folder, then `./result/bin/kinectic`. The included Nix expression sets the interpreter and library paths for the GNU executable. It requires a configured nixpkgs channel. Configure USB permissions separately.
+
+### USB access
+
+If `./Kinectic/kinectic --device-info` lists the sensor but the desktop user cannot open it, review `Kinectic/70-kinectic.rules`. On a system with udev and logind, install the rule and reconnect the sensor.
 
 ```sh
 sudo install -m 644 Kinectic/70-kinectic.rules /etc/udev/rules.d/70-kinectic.rules
 sudo udevadm control --reload-rules
 ```
 
-Use a matching [Windows bridge](freenect.md#wsl2) for WSL2. For older distributions, [build from source](../README.md#build-and-test) against the local system libraries.
+On systems without logind, use your distribution's device manager to grant your user access to the Kinect USB interfaces. The rule covers the two v1 cameras and the dedicated 1414 motor. Model 1473 has a separate audio control interface with its own [firmware and permission requirements](motor.md). WSL2 users can use the [Windows USB bridge](freenect.md#wsl2).
 
 ### Build the Linux packages
 
-Run the following on Ubuntu x64 with stable Rust, Python 3, binutils and dpkg installed.
+For redistribution, build on an Ubuntu 24.04 x86-64 host with stable Rust. For local use, a regular `cargo build --release --locked` is sufficient.
 
 ```sh
-cargo build --release --locked
-bash tools/package-linux.sh
+sudo apt install build-essential binutils dpkg musl-tools python3-venv
+rustup target add x86_64-unknown-linux-musl
+python3 -m venv target/zig
+. target/zig/bin/activate
+pip install 'ziglang==0.14.1' 'cargo-zigbuild==0.25.1'
+bash tools/build-portable.sh
 ```
 
-The script reads the minimum glibc version from the executable. It stages both packages, extracts them, compares the binaries and tests the MCP server before writing the files to `dist/`. Pass the release binary path as the first argument if you use a custom target directory.
+The build checks the glibc baseline, the musl loader and runtime dependencies. It tests both packaged runtimes with the MCP client and writes the archive, DEB and `SHA256SUMS-Linux.txt` to `dist/`. To verify downloaded files, keep both Linux packages and the checksum file together and run `sha256sum -c SHA256SUMS-Linux.txt`.
 
 ## macOS
 

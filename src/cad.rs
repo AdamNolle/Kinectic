@@ -136,38 +136,27 @@ pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use rustix::io::Errno;
+
+    // Use the kernel operation even on systems predating the glibc wrapper.
+    match renameat_with(CWD, source, CWD, dest, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        // Older filesystems and WSL mounts may reject RENAME_NOREPLACE.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => publish_reserved(source, dest),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()> {
     use std::ffi::{c_char, c_int, c_uint, CString};
     use std::os::unix::ffi::OsStrExt;
 
     let source_c = CString::new(source.as_os_str().as_bytes())?;
     let dest_c = CString::new(dest.as_os_str().as_bytes())?;
-    #[cfg(target_os = "linux")]
-    let result = {
-        const AT_FDCWD: c_int = -100;
-        const RENAME_NOREPLACE: c_uint = 1;
-        unsafe extern "C" {
-            fn renameat2(
-                old_dir: c_int,
-                old: *const c_char,
-                new_dir: c_int,
-                new: *const c_char,
-                flags: c_uint,
-            ) -> c_int;
-        }
-        // Both C strings live through the call. Renaming siblings stays on the same filesystem.
-        unsafe {
-            renameat2(
-                AT_FDCWD,
-                source_c.as_ptr(),
-                AT_FDCWD,
-                dest_c.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        }
-    };
-    #[cfg(target_os = "macos")]
     let result = {
         const RENAME_EXCL: c_uint = 4;
         unsafe extern "C" {
@@ -179,13 +168,7 @@ pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> io::Result<()
     if result == 0 {
         return Ok(());
     }
-    let error = io::Error::last_os_error();
-    // WSL's Windows mounts reject RENAME_NOREPLACE with EINVAL.
-    #[cfg(target_os = "linux")]
-    if matches!(error.raw_os_error(), Some(22 | 38 | 95)) {
-        return publish_reserved(source, dest);
-    }
-    Err(error)
+    Err(io::Error::last_os_error())
 }
 
 #[cfg(target_os = "linux")]

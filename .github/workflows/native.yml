@@ -21,16 +21,30 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libfreenect-dev
+          sudo apt-get install -y libfreenect-dev musl-tools python3-venv
           bash tools/check_linux.sh target/release/kinectic
-          bash tools/package-linux.sh
+          rustup target add x86_64-unknown-linux-musl
+          python3 -m venv "$RUNNER_TEMP/zig"
+          source "$RUNNER_TEMP/zig/bin/activate"
+          pip install 'ziglang==0.14.1' 'cargo-zigbuild==0.25.1'
+          bash tools/build-portable.sh
+          tar -xzf dist/Kinectic-Linux-x64-portable.tar.gz -C "$RUNNER_TEMP"
+          bash tools/check_linux.sh "$RUNNER_TEMP/Kinectic/kinectic"
+          python3 tools/fixture.py "$RUNNER_TEMP/part.ply"
+          docker run --rm --network none -v "$RUNNER_TEMP/Kinectic:/app:ro" \
+            -v "$RUNNER_TEMP/part.ply:/part.ply:ro" alpine:3.22 \
+            /app/kinectic --smooth object /part.ply /tmp/clean.ply
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' |
+            docker run --rm -i --network none -v "$RUNNER_TEMP/Kinectic:/app:ro" \
+              alpine:3.22 /app/kinectic --mcp /tmp | grep -F '"serverInfo"'
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
           name: Kinectic-Linux-x64
           path: |
-            dist/Kinectic-Linux-x64.tar.gz
-            dist/Kinectic-Linux-x64.deb
+            dist/Kinectic-Linux-x64-portable.tar.gz
+            dist/kinectic_*_amd64.deb
+            dist/SHA256SUMS-Linux.txt
           if-no-files-found: error
       - if: runner.os == 'Windows'
         shell: pwsh
