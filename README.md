@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/kinectic.png" width="100" height="100" alt="Kinectic">
+  <a href="https://adamnolle.github.io/Kinectic/"><img src="assets/kinectic.png" width="100" height="100" alt="Kinectic"></a>
 </p>
 
 **Kinectic turns an Xbox 360 Kinect into a desktop 3D scanner.** Walk around a person, capture a room or inspect the lettering on a small object. Watch the mesh grow in real time, revisit missing surfaces and take measurements before you export.
@@ -13,7 +13,7 @@
 | Debian / Ubuntu x64 | [Download DEB](https://github.com/AdamNolle/Kinectic/releases/latest/download/kinectic_0.1.0-2_amd64.deb) | Install the package and open **Kinectic** from Applications. |
 | macOS | [Build from source](#build-and-test) | Install `libusb` with Homebrew and follow [macOS setup](docs/freenect.md#macos). |
 
-[Release notes and checksums](https://github.com/AdamNolle/Kinectic/releases/latest) · [WSL2 setup](docs/freenect.md#wsl2) · [Troubleshooting](docs/freenect.md#check-capture)
+[Interactive demo](https://adamnolle.github.io/Kinectic/) · [Release notes and checksums](https://github.com/AdamNolle/Kinectic/releases/latest) · [WSL2 setup](docs/freenect.md#wsl2) · [Troubleshooting](docs/freenect.md#check-capture)
 
 ## First scan
 

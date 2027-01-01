@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kinectic — 3D scanning for Xbox 360 Kinect</title>
+  <meta name="description" content="Turn an Xbox 360 Kinect into a desktop 3D scanner. Capture rooms, objects and people, check measurements and export a mesh to Blender or CAD.">
+  <meta name="theme-color" content="#0b0a0e">
+  <meta property="og:title" content="Kinectic — 3D scanning for Xbox 360 Kinect">
+  <meta property="og:description" content="Watch a 3D model take shape as you move. Scan, measure and export on your desktop.">
+  <meta property="og:image" content="https://adamnolle.github.io/Kinectic/media/share.png">
+  <meta property="og:image:alt" content="Kinectic's interactive sculpture with a shaded surface and violet point cloud">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://adamnolle.github.io/Kinectic/">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="media/kinectic.png">
+  <link rel="apple-touch-icon" href="media/kinectic.png">
+  <link rel="canonical" href="https://adamnolle.github.io/Kinectic/">
+  <link rel="preload" href="media/instrument.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="media/italic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="media/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="page.js"></script>
+  <script defer src="viewer.js"></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap masthead">
+    <a class="brand" href="#top"><img src="media/kinectic.png" width="38" height="38" alt="">Kinectic</a>
+    <nav aria-label="Primary" id="navigation">
+      <a href="#how">How it works</a>
+      <a href="#modes">Scan modes</a>
+      <a href="#faq">FAQ</a>
+      <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/scanning.md">Docs <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+    </nav>
+    <div class="nav-end">
+      <a class="git" href="https://github.com/AdamNolle/Kinectic"><svg class="icon i-github" aria-hidden="true"><use href="media/icons.svg#github"/></svg> GitHub <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+      <button class="menu" aria-label="Menu" aria-controls="navigation" aria-expanded="false"><svg class="icon i-menu" aria-hidden="true"><use href="media/icons.svg#menu"/></svg><svg class="icon i-x" aria-hidden="true"><use href="media/icons.svg#x"/></svg></button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="headline">
+      <div class="intro">
+        <a class="release micro" href="https://github.com/AdamNolle/Kinectic/releases/tag/v0.1.0"><span></span> Version 0.1.0 <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+        <h1 id="headline">Turn your Kinect<br>into a <em>3D scanner.</em></h1>
+        <p>Scan rooms, objects and people with your Xbox&nbsp;360 Kinect. Watch the mesh take shape, measure it and bring it into Blender.</p>
+        <div class="calls">
+          <a class="button" href="#download"><svg class="icon i-download" aria-hidden="true"><use href="media/icons.svg#download"/></svg> Download Kinectic</a>
+          <a class="action" href="#how">How it works <svg class="icon i-arrow-down" aria-hidden="true"><use href="media/icons.svg#arrow-down"/></svg></a>
+        </div>
+        <p class="availability">Windows and Linux <span>·</span> macOS from source</p>
+      </div>
+
+      <figure class="viewer" data-mode="0" aria-label="Interactive example of a scanned sculpture">
+        <div class="stage">
+          <img class="poster" src="media/study.webp" alt="Head and shoulders of a classical sculpture dissolving into violet points" width="1140" height="1000" fetchpriority="high">
+          <canvas role="img" tabindex="-1" aria-label="3D sculpture. Drag or press arrow keys to rotate. Home resets the angle." aria-describedby="model-credit"></canvas>
+          <div class="beam" aria-hidden="true"></div>
+          <div class="guide" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <button class="reset" aria-label="Reset angle" title="Reset angle"><svg class="icon i-rotate-ccw" aria-hidden="true"><use href="media/icons.svg#rotate-ccw"/></svg></button>
+          <span class="hint" aria-hidden="true"><svg class="icon i-rotate-3d" aria-hidden="true"><use href="media/icons.svg#rotate-3d"/></svg> Drag to rotate</span>
+        </div>
+        <div class="toolbar" role="group" aria-label="Display model as">
+          <button data-view="0" aria-pressed="true"><svg class="icon i-scan-line" aria-hidden="true"><use href="media/icons.svg#scan-line"/></svg> Scan</button>
+          <button data-view="2" aria-pressed="false"><svg class="icon i-grip" aria-hidden="true"><use href="media/icons.svg#grip"/></svg> Points</button>
+          <button data-view="3" aria-pressed="false"><svg class="icon i-waypoints" aria-hidden="true"><use href="media/icons.svg#waypoints"/></svg> Wireframe</button>
+          <button data-view="1" aria-pressed="false"><svg class="icon i-box" aria-hidden="true"><use href="media/icons.svg#box"/></svg> Solid</button>
+        </div>
+        <figcaption id="model-credit">Reference model from <a href="https://threedscans.com/museo-archeologico-nazionale/efebo/">Three D Scans</a></figcaption>
+      </figure>
+    </section>
+
+    <section class="paper section" id="how" aria-labelledby="process">
+      <div class="wrap">
+        <div class="chapter micro">01 <span></span> How it works</div>
+        <h2 id="process">From depth to <em>detail.</em></h2>
+        <div class="walkthrough">
+          <div class="steps">
+            <article>
+              <svg class="icon i-scan" aria-hidden="true"><use href="media/icons.svg#scan"/></svg>
+              <div><h3>Connect the sensor</h3>
+              <p>Plug the Kinect into its powered USB adapter, choose a scan mode and check the depth map. Kinectic starts with the sensor’s factory calibration.</p></div>
+            </article>
+            <article>
+              <svg class="icon i-layers" aria-hidden="true"><use href="media/icons.svg#layers"/></svg>
+              <div><h3>Build the mesh</h3>
+              <p>Press <kbd>Space</kbd> and move slowly. Kinectic lines up overlapping depth frames, merges them into a surface and projects color photos onto it. Revisit open edges from a new angle.</p></div>
+            </article>
+            <article>
+              <svg class="icon i-ruler" aria-hidden="true"><use href="media/icons.svg#ruler"/></svg>
+              <div><h3>Measure and export</h3>
+              <p>Press <kbd>Space</kbd> again to finish. Pick two points for a distance or take a cross-section. Save a PLY with photos, an OBJ for modeling or an STL in millimeters.</p></div>
+            </article>
+          </div>
+          <figure class="screen">
+            <a href="media/review.png" aria-label="Enlarge Kinectic Review screenshot">
+              <img loading="lazy" src="media/review.png" width="2680" height="1700" alt="Kinectic Review displaying a fluted vessel, its three dimensions and mesh export controls">
+              <span><svg class="icon i-expand" aria-hidden="true"><use href="media/icons.svg#expand"/></svg></span>
+            </a>
+            <figcaption>Review mode <span>Sample vessel · 54,432 triangles</span></figcaption>
+          </figure>
+        </div>
+        <div class="stats">
+          <div><strong>29.5<small> /s</small></strong>Depth frames fused</div>
+          <div><strong>1280 × 960</strong>HD color resolution</div>
+          <div><strong>17.8<small> /s</small></strong>Live mesh updates</div>
+          <p>Measured over 105 seconds with a stationary Kinect 1473 on Windows 11. Motion and hardware affect results.<br><a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/performance.md">Test conditions <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="paper section modes" id="modes" aria-labelledby="subjects">
+      <div class="wrap">
+        <div class="chapter micro">02 <span></span> Scan modes</div>
+        <div class="two-col">
+          <h2 id="subjects">What are<br>you <em>scanning?</em></h2>
+          <div class="rows">
+            <details open>
+              <summary><svg class="icon i-armchair" aria-hidden="true"><use href="media/icons.svg#armchair"/></svg> Rooms <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Start in a furnished corner and pan slowly, keeping familiar surfaces in view. Check the coverage ring as you turn. At a doorway, choose <b>New room</b> to start a separate section.</p>
+              <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/scanning.md#move-through-a-room">Room guide <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+            </details>
+            <details>
+              <summary><svg class="icon i-box" aria-hidden="true"><use href="media/icons.svg#box"/></svg> Objects <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Frame the whole object from 0.8–1.2 m away. Move in a shallow arc and come back at a different height. For a stationary setup, use motor tilt to capture three angles with a compatible sensor.</p>
+              <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/scanning.md#use-the-tilt-motor">Tilt controls <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+            </details>
+            <details>
+              <summary><svg class="icon i-scan-face" aria-hidden="true"><use href="media/icons.svg#scan-face"/></svg> People <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Start about 2.5–3 m back so the head and feet fit. Walk around a still subject, then come closer for clothing and hands. For a self-scan, <b>Solo</b> uses sound cues and motor tilt to guide eight turns.</p>
+              <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/scanning.md#scan-a-person">Person guide <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+            </details>
+            <details>
+              <summary><svg class="icon i-focus" aria-hidden="true"><use href="media/icons.svg#focus"/></svg> Close-ups <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Choose <b>Sharper color</b> and pause over a label or a surface detail. In Review, click the mesh to inspect the matching photo. Back up if the depth signal drops out.</p>
+              <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/scanning.md#inspect-print-and-surface-shading">Detail guide <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="section downloads" id="download" aria-labelledby="get">
+      <div class="wrap">
+        <div class="chapter micro">03 <span></span> Download</div>
+        <div class="two-col">
+          <div>
+            <h2 id="get">Get <em>Kinectic.</em></h2>
+            <p class="requirements">You’ll need an Xbox 360 Kinect (v1), a powered USB adapter and a computer with OpenGL 3.3 or newer.</p>
+            <a class="action" href="https://github.com/AdamNolle/Kinectic/releases/tag/v0.1.0">v0.1.0 release notes and checksums <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+          </div>
+          <div class="packages">
+            <div>
+              <div><h3>Windows</h3><a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/distribution.md#windows-x64-download">Camera setup <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a></div>
+              <a href="https://github.com/AdamNolle/Kinectic/releases/download/v0.1.0/Kinectic-Windows-x64.zip" aria-label="Download Windows x64 ZIP">ZIP · x64 <svg class="icon i-download" aria-hidden="true"><use href="media/icons.svg#download"/></svg></a>
+            </div>
+            <div>
+              <div><h3>Linux</h3><a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/distribution.md#linux-x64">Portable setup <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a></div>
+              <a href="https://github.com/AdamNolle/Kinectic/releases/download/v0.1.0/Kinectic-Linux-x64-portable.tar.gz" aria-label="Download Linux x64 portable tar.gz">TAR.GZ · x64 <svg class="icon i-download" aria-hidden="true"><use href="media/icons.svg#download"/></svg></a>
+            </div>
+            <div>
+              <div><h3>Debian / Ubuntu</h3><a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/distribution.md#debian-and-ubuntu">Install guide <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a></div>
+              <a href="https://github.com/AdamNolle/Kinectic/releases/download/v0.1.0/kinectic_0.1.0-2_amd64.deb" aria-label="Download Debian or Ubuntu x64 package">DEB · x64 <svg class="icon i-download" aria-hidden="true"><use href="media/icons.svg#download"/></svg></a>
+            </div>
+            <div>
+              <div><h3>macOS</h3><a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/freenect.md#macos">USB setup <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a></div>
+              <a href="https://github.com/AdamNolle/Kinectic#build-and-test">Build from source <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section faq" id="faq" aria-labelledby="questions">
+      <div class="wrap">
+        <div class="chapter micro">04 <span></span> FAQ</div>
+        <div class="two-col">
+          <h2 id="questions">Before you <em>scan.</em></h2>
+          <div class="rows">
+            <details>
+              <summary>Which Kinect do I need? <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Kinectic supports the original Xbox 360 Kinect. The Xbox One Kinect and Azure Kinect use different hardware. On Windows the camera uses WinUSB. Motor control on model 1473 also needs compatible firmware on the audio interface.</p>
+              <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/motor.md">Motor setup <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+            </details>
+            <details>
+              <summary>How accurate are the measurements? <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Distance, surface finish, motion and the angle of view all affect depth readings. Shiny, transparent and very dark areas can leave gaps. Include a known length in the scene and verify any critical fit with a physical measurement.</p>
+            </details>
+            <details>
+              <summary>Can I recover a missed section? <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Turn on <b>Record color and depth</b> before you start. If tracking slips, return to a familiar view. Afterward you can replay the saved views and recover additional sections as separate meshes.</p>
+              <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/scanning.md#recover-more-of-a-room">Recovery steps <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+            </details>
+            <details>
+              <summary>Where do my scans go? <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Kinectic processes scans on your computer. You choose where to save meshes and recordings. The original photos can include people and the room behind your subject, so review them before sharing.</p>
+            </details>
+            <details>
+              <summary>How do I use Blender, OpenSCAD or an AI assistant? <svg class="icon i-plus" aria-hidden="true"><use href="media/icons.svg#plus"/></svg></summary>
+              <p>Export a CAD project for a Blender setup script, an OpenSCAD reference and measurements. The local MCP server lets a compatible assistant inspect meshes in a folder you choose. Camera access is off by default.</p>
+              <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/cad.md">CAD guide <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+              <a href="https://github.com/AdamNolle/Kinectic/blob/main/docs/mcp.md">MCP setup <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <div class="end">
+      <a class="brand" href="#top"><img src="media/kinectic.png" width="34" height="34" alt="">Kinectic</a>
+      <a href="https://github.com/AdamNolle/Kinectic">GitHub <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+      <a href="https://github.com/AdamNolle/Kinectic/issues">Report an issue <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg></a>
+      <a href="#top">Back to top <svg class="icon i-arrow-up" aria-hidden="true"><use href="media/icons.svg#arrow-up"/></svg></a>
+    </div>
+    <div class="credit">
+      <span>3D study adapted from <a href="https://threedscans.com/museo-archeologico-nazionale/efebo/">Ephebe, Three D Scans</a> by Oliver Laric. Captured with a Creaform Go!SCAN 3D.</span>
+      <a href="credits.txt">Site credits</a>
+    </div>
+  </footer>
+
+  <dialog aria-label="Kinectic Review screenshot">
+    <button aria-label="Close screenshot"><svg class="icon i-x" aria-hidden="true"><use href="media/icons.svg#x"/></svg></button>
+    <img src="media/review.png" loading="lazy" alt="Kinectic Review sample model with dimensions and export options">
+  </dialog>
+</body>
+</html>

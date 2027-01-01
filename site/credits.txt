@@ -1,0 +1,32 @@
+Kinectic
+https://github.com/AdamNolle/Kinectic
+
+The interactive study uses a cropped and simplified copy of Ephebe from
+Oliver Laric’s Three D Scans. The original is held by the Museo Archeologico
+Nazionale in Florence. The 2014 scan was made with a Creaform Go!SCAN 3D.
+The website renders its own lighting, wireframe and point effects. The study
+illustrates ways of viewing geometry. It is independent of Kinect capture
+quality and the measurements shown on this page.
+
+Model and source archive
+https://threedscans.com/museo-archeologico-nazionale/efebo/
+https://threedscans.com/wp-content/uploads/2016/02/Ephebe.obj.zip
+The archive permits reuse without copyright restrictions.
+https://dam.org/museum/artists_ui/artists/laric-oliver/
+
+App icon and Review screenshot from Kinectic
+https://github.com/AdamNolle/Kinectic/blob/main/assets/kinectic.png
+https://github.com/AdamNolle/Kinectic/blob/main/docs/review.png
+The fluted vessel is a generated example mesh.
+
+Type
+Archivo by Omnibus-Type and Instrument Serif by the Instrument Serif
+Project Authors. The font files are self-hosted WOFF2 conversions.
+https://github.com/google/fonts/tree/main/ofl/archivo
+https://github.com/google/fonts/tree/main/ofl/instrumentserif
+See media/archivo-OFL.txt and media/instrumentserif-OFL.txt.
+
+Icons
+Lucide 0.468.0, assembled into an SVG sprite.
+https://lucide.dev/
+See media/lucide-license.txt.
