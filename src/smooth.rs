@@ -25,7 +25,7 @@ impl Profile {
     fn limits(self) -> (f32, f32, f32, usize) {
         match self {
             Self::Body => (0.020, 0.008, 0.58, 160),
-            Self::Room => (0.012, 0.004, 0.85, 10),
+            Self::Room => (0.012, 0.004, 0.85, 28),
             Self::Object => (0.004, 0.001, 0.90, 12),
         }
     }
@@ -93,7 +93,7 @@ fn smooth(model: &mut Model, profile: Profile) -> Result<usize, String> {
     for i in 1..=n {
         start[i] += start[i - 1];
     }
-    let mut edges = vec![0u32; start[n]];
+    let mut edges = vec![(0u32, 0f32); start[n]];
     let mut cursor = start[..n].to_vec();
     let mut factor = vec![1.0_f32; n];
     for tri in triangles {
@@ -103,12 +103,21 @@ fn smooth(model: &mut Model, profile: Profile) -> Result<usize, String> {
             if normal.dot(normals[i]) < threshold {
                 factor[i] = 0.;
             }
-            edges[cursor[i]] = tri[(j + 1) % 3];
-            edges[cursor[i] + 1] = tri[(j + 2) % 3];
+            // Mean value coordinates reproduce a plane even with uneven
+            // spacing. Both adjoining angles contribute to an edge.
+            let a = tri[(j + 1) % 3];
+            let b = tri[(j + 2) % 3];
+            let u = points[a as usize] - points[i];
+            let v = points[b as usize] - points[i];
+            let (lu, lv) = (u.length(), v.length());
+            let tangent = u.cross(v).length() / (lu * lv + u.dot(v)).max(1e-18);
+            edges[cursor[i]] = (a, tangent / lu.max(1e-9));
+            edges[cursor[i] + 1] = (b, tangent / lv.max(1e-9));
             cursor[i] += 2;
         }
     }
     drop(cursor);
+    drop(normals);
     // Each interior edge appears exactly twice. Pin open rims, seams,
     // irregular fans and creases so a missing patch cannot contract.
     for i in 0..n {
@@ -117,25 +126,29 @@ fn smooth(model: &mut Model, profile: Profile) -> Result<usize, String> {
             factor[i] = 0.;
             continue;
         }
-        neighbors.sort_unstable();
-        if neighbors.chunks(2).any(|p| p[0] != p[1])
+        neighbors.sort_unstable_by_key(|e| e.0);
+        if neighbors.chunks(2).any(|p| p[0].0 != p[1].0)
             || neighbors
                 .chunks(2)
                 .zip(neighbors.chunks(2).skip(1))
-                .any(|(a, b)| a[0] == b[0])
+                .any(|(a, b)| a[0].0 == b[0].0)
         {
             factor[i] = 0.;
             continue;
         }
-        let mean_square = neighbors
-            .iter()
-            .step_by(2)
-            .map(|&j| points[i].distance_squared(points[j as usize]))
-            .sum::<f32>()
-            * 2.
-            / neighbors.len() as f32;
-        factor[i] = (2. * radius * radius / (mean_square * steps as f32)).min(0.8) * 2.
-            / neighbors.len() as f32;
+        let mut sum = 0.;
+        let mut square = 0.;
+        for pair in neighbors.as_chunks_mut::<2>().0 {
+            pair[0].1 += pair[1].1;
+            let (j, w) = pair[0];
+            sum += w;
+            square += w * points[i].distance_squared(points[j as usize]);
+        }
+        factor[i] = if sum.is_finite() && sum > 0. && square > 0. {
+            (2. * radius * radius / (square * steps as f32)).min(0.65 / sum)
+        } else {
+            0.
+        };
     }
     // Work on triangle neighbors, never spatial nearest neighbors. The two
     // successive blurs give 2H - H², suppressing ripple with less shrinkage.
@@ -149,8 +162,8 @@ fn smooth(model: &mut Model, profile: Profile) -> Result<usize, String> {
                 }
                 let p = current[i];
                 let mut delta = Vec3::ZERO;
-                for &j in edges[start[i]..start[i + 1]].iter().step_by(2) {
-                    delta += current[j as usize] - p;
+                for &(j, weight) in edges[start[i]..start[i + 1]].iter().step_by(2) {
+                    delta += (current[j as usize] - p) * weight;
                 }
                 *out = p + delta * factor[i];
             }
@@ -163,8 +176,7 @@ fn smooth(model: &mut Model, profile: Profile) -> Result<usize, String> {
     let mut moved = 0;
     for i in 0..n {
         let shift = (once[i] - points[i]) - (current[i] - once[i]);
-        let offset = shift.dot(normals[i]).clamp(-limit, limit);
-        next[i] = points[i] + offset * normals[i];
+        next[i] = points[i] + shift.clamp_length_max(limit);
     }
     // Retain the original local surface wherever a correction folds a thin triangle.
     for _ in 0..8 {
@@ -242,6 +254,37 @@ mod tests {
             }
         }
         assert!(after < before * 0.6);
+    }
+
+    #[test]
+    fn uneven_spacing_preserves_flat_areas_and_reduces_bends_between_slivers() {
+        let mut m = sheet();
+        for (i, v) in m.vertices.iter_mut().enumerate() {
+            let x = i % 21;
+            // Mimic a grid edge crossing very close to a voxel corner.
+            let mm = (x / 2) as f32 * 8. + (x % 2) as f32 * 0.2;
+            v.position[0] = mm * 0.001;
+            v.position[2] = 0.0015 * (mm * 0.16).sin();
+        }
+        let bending = |model: &Model| {
+            model.vertices[210..231]
+                .windows(3)
+                .map(|triple| {
+                    let a = Vec3::from(triple[0].position);
+                    let b = Vec3::from(triple[1].position);
+                    let c = Vec3::from(triple[2].position);
+                    (b - a).angle_between(c - b).powi(2)
+                })
+                .sum::<f32>()
+        };
+        let mut flat = m.clone();
+        for v in &mut flat.vertices {
+            v.position[2] = 0.5 * v.position[0];
+        }
+        assert_eq!(smooth(&mut flat, Profile::Room).unwrap(), 0);
+        let before = bending(&m);
+        smooth(&mut m, Profile::Room).unwrap();
+        assert!(bending(&m) < before * 0.8);
     }
 
     #[test]
